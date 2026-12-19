@@ -1,8 +1,10 @@
 # Scanner Benchmark & Differential Harness
 
 This directory contains the TSRS reference scanner driver, a focused ASCII
-scanner corpus, and a pure Python stdlib differential + benchmark runner for
-comparing:
+scanner corpus, and a pure Python stdlib differential + benchmark runner. See
+[RESULTS.md](RESULTS.md) for the recorded 3-way benchmark results.
+
+Engines compared:
 
 - `tsrs`: upstream `tsrs_scanner` (pinned clone under `.tools/tsrs` at commit
   `9551cbe0ec390411cd563b46068ea008ab336dfb`)
