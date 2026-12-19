@@ -2,13 +2,75 @@
 
 Comparison of the plain skip-trivia TypeScript scanner (`kind`, `start`, `end`
 byte spans; no rescans) across upstream `tsrs`, host `rustc -O`, and native
-Rattle builds. The current confirmed run (`b8b3bc3`) is directly below; the
-`043e783` dispatch run and Sections 1–3 are preserved as **historical runs**
-(Sections 1–3 predate `bench/corpus/dispatch_boundaries.ts`, added in `043e783`).
+Rattle builds. The current confirmed run (`b399fc0`) is directly below; the
+`b8b3bc3` span run, the `043e783` dispatch run, and Sections 1–3 are preserved
+as **historical runs** (Sections 1–3 predate `bench/corpus/dispatch_boundaries.ts`,
+added in `043e783`).
 
 ---
 
-## Current Confirmation — 3-State Ident Table + Slice Loop (`b8b3bc3`, 64 MiB × 6 workloads)
+## Current Confirmation — Packed Keyword Lookup Tables (`b399fc0`, 64 MiB × 6 workloads)
+
+- **Repo commit**: `b399fc0272b6fba4978825508c93701e8d10ce52` (atop `b8b3bc38ebfc4fc3633eed37ba6be5d07d317fb5`; Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `--unproved -O3 --whole-program --no-fallback --threads 2`, `o3_declined_note=none`, `elapsed_s=1.440`)
+- **TSRS commit**: `9551cbe0ec390411cd563b46068ea008ab336dfb` (keyword tables generated and verified by `scripts/gen_kw_tables.py`)
+- **Benchmark JSON**: `build/bench-packed-final.json` (local untracked artifact, `ok=True`, exit status `0`, 64 MiB/run, 2 warmups, 9 trials, **pinned CPU `7`**, `rss_source=c_wait4_shim`)
+- **Wall time**: `67.396 s` total command wall time (`exit_status=0`); sum of timed trials = **`49.418 s`** (6 workloads × 4 engines × 9 trials); `loadavg` `0.86 1.27 1.55` before → `1.46 1.39 1.58` after.
+- **Environment**: `Linux-7.3.6-17-omarchy-x86_64-with-glibc2.44`, `Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz` (z440).
+- **Engines & SHA-256** (prior `b8b3bc3` builds preserved as `build/rts-o3-span`, `build/rts-o3-span.meta`, `build/rts-host-span`):
+  - **`tsrs`**: `build/tsrs-scan` (`48a83065416f1ab9ec51bdf9fecf3f34e6026e45cb0f7f0d8098cfd5a66722d4`)
+  - **`pre-o3`**: `build/rts-o3-pre-dispatch` (`bacee8e068f0be48d190a5b2be24cd8464bf99e7b1982a6f3d5f0fe6b7139198`)
+  - **`host`**: `build/rts-host` (`c48b2b674c1c8c557028912ba50e162d21e8e3b3fce5e71655924e6f5493027e`, warning-free)
+  - **`rts-o3`**: `build/rts-o3` (`5e75c9e361515d811b7e6c801ff9589a9ae76cc26b17209b16daf460fa4aac02`)
+
+### Commands
+
+```sh
+python3 scripts/gen_kw_tables.py --check
+./scripts/test-host.sh
+THREADS=2 ./scripts/build-o3.sh
+python3 tests/differential.py --compiler build/rts-o3
+python3 tests/test_keywords.py --engine build/rts-o3 --error-ref build/rts-o3-span
+python3 tests/test_keywords.py --engine build/rts-host --error-ref build/rts-host-span
+python3 bench/bench.py \
+  --engine tsrs="$PWD/build/tsrs-scan" \
+  --engine pre-o3="$PWD/build/rts-o3-pre-dispatch" \
+  --engine host="$PWD/build/rts-host" \
+  --engine rts-o3="$PWD/build/rts-o3" \
+  --reference tsrs \
+  --arena-check \
+  --workloads small,medium,large,comment_heavy,identifier_keyword,crlf \
+  --target-mib 64 \
+  --warmups 2 \
+  --trials 9 \
+  --cpu 7 \
+  --json build/bench-packed-final.json
+```
+
+### 64 MiB 4-engine results (2 warmups + 9 trials, rotated order, CPU `7`)
+
+| Workload | `tsrs` MiB/s (wall ms) | `pre-o3` MiB/s (wall ms) | `host` MiB/s (wall ms) | **`rts-o3` MiB/s (IQR, wall ms)** | vs `pre-o3` | vs `host` | vs `tsrs` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `small` | 210.6 (303.94) | 200.6 (319.16) | 290.2 (220.58) | **355.2 (4.4, 180.23)** | **1.77x** | **1.22x** | **1.69x** |
+| `medium` | 213.7 (299.58) | 203.8 (314.08) | 293.3 (218.24) | **360.0 (1.3, 177.80)** | **1.77x** | **1.23x** | **1.68x** |
+| `large` | 213.4 (299.89) | 203.2 (315.00) | 289.6 (221.02) | **354.8 (0.8, 180.41)** | **1.75x** | **1.23x** | **1.66x** |
+| `comment_heavy` | 726.2 (88.13) | 588.3 (108.78) | 704.6 (90.84) | **715.4 (2.1, 89.47)** | **1.22x** | **1.02x** | **0.99x** |
+| `identifier_keyword` | 258.4 (247.73) | 131.4 (487.11) | 344.8 (185.67) | **431.1 (1.4, 148.50)** | **3.28x** | **1.25x** | **1.67x** |
+| `crlf` | 218.6 (292.87) | 206.9 (309.32) | 294.7 (217.17) | **362.9 (0.3, 176.38)** | **1.75x** | **1.23x** | **1.66x** |
+
+Peak RSS (`rts-o3` vs `host` vs `tsrs`): `small` `0.50 / 2.15 / 2.64` MiB, `medium` `0.88 / 3.24 / 3.75` MiB, `large` `7.88 / 10.26 / 10.74` MiB, `comment_heavy` `1.97 / 4.14 / 4.62` MiB, `identifier_keyword` `1.97 / 4.12 / 4.61` MiB, `crlf` `1.97 / 4.12 / 4.62` MiB.
+
+### Correctness, arena & scope
+
+- `scripts/gen_kw_tables.py --check`: `OK` (85 keywords, 0 collisions, pinned TSRS `9551cbe0ec390411cd563b46068ea008ab336dfb`).
+- `./scripts/test-host.sh` and `python3 tests/differential.py --compiler build/rts-o3`: `Checked 3 unsupported inputs`, `13 fixtures, 0 failures`.
+- 4-way scanner differential (`bench/bench.py`, including `bench/corpus/dispatch_boundaries.ts`): **PASS (20/20)**.
+- `tests/test_keywords.py` (against `tsrs` with `--error-ref` against `*-span`): **PASS (1,846 cases)** on both `build/rts-o3` and `build/rts-host` (85 keywords, 85/85 same-slot collisions, 87 cross-length collisions, 20 near misses, `0..=12` byte EOF tails, 4/4 error parity).
+- Arena check (`bench/corpus/arena_alloc.ts`, `r=1 → 100 → 1000`): `tsrs` `2,716 → 2,712 → 2,688 KiB (-28 KiB)`, `pre-o3` `512 → 496 → 508 KiB (-4 KiB)`, `host` `2,232 → 2,192 → 2,232 KiB (+0 KiB)`, `rts-o3` `508 → 508 → 516 KiB (+8 KiB)`.
+- **Scope & limits**: plain skip-trivia ASCII subset only (`kind`, `start`, `end` byte spans; no rescans, Unicode identifiers/escapes, or cooked values); native Rattle build is `--unproved`; fast path guards with overflow-free `bytes.len() - start >= 12` (zero `unsafe`, zero overreads; cold `lookup_keyword_tail` handles `< 12` remaining bytes); `comment_heavy` remains `0.99x` TSRS (`715.4` vs `726.2` MiB/s); `large` skips Python `REPEATS=0` dump re-parse (still checked via `REPEATS=1` and cumulative checksums). Packed arrays are generated from pinned `.tools/tsrs` via `scripts/gen_kw_tables.py` (no duplicate `KEYWORDS`/`KEYWORD_SLOTS` fallback).
+
+---
+
+## Historical Confirmation — 3-State Ident Table + Slice Loop (`b8b3bc3`, 64 MiB × 6 workloads)
 
 - **Repo commit**: `b8b3bc38ebfc4fc3633eed37ba6be5d07d317fb5` (Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `--unproved -O3 --whole-program --no-fallback --threads 2`, `o3_declined_note=none`)
 - **Benchmark JSON**: `build/lab-span/build/bench-integrated-confirm.json` (local untracked artifact, `ok=True`, 64 MiB/run, 2 warmups, 9 trials, **pinned CPU `5`**)
