@@ -1,0 +1,525 @@
+#![dialect(Rust)]
+
+use std::process::ExitCode;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Word,
+    Number,
+    String,
+    Symbol,
+    End,
+}
+
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    kind: Kind,
+    text: &'a str,
+    line: usize,
+    column: usize,
+}
+
+fn unsupported(line: usize, column: usize, reason: &str) -> ! {
+    eprintln!("{}:{} unsupported: {}", line, column, reason);
+    std::process::exit(1)
+}
+
+fn lex(source: &str) -> Vec<Token<'_>> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let mut line = 1;
+    let mut start = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\n' || c == b'\r' {
+            i += 1;
+            if c == b'\r' && bytes.get(i) == Some(&b'\n') {
+                i += 1;
+            }
+            line += 1;
+            start = i;
+            continue;
+        }
+        if c == b' ' || c == b'\t' {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        let column = i - start + 1;
+        i += 1;
+        let kind = if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            Kind::Word
+        } else if c.is_ascii_digit() {
+            if c == b'0' && i < bytes.len() && bytes[i].is_ascii_digit() {
+                unsupported(line, column, "leading zero");
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            Kind::Number
+        } else if c == b'"' || c == b'\'' {
+            while i < bytes.len() && bytes[i] != c {
+                if bytes[i] == b'\\' || !bytes[i].is_ascii_graphic() && bytes[i] != b' ' {
+                    unsupported(line, column, "only simple ASCII strings");
+                }
+                i += 1;
+            }
+            if i == bytes.len() {
+                unsupported(line, column, "unterminated string");
+            }
+            i += 1;
+            Kind::String
+        } else {
+            if !b"(){}:;,=+-*/%<>!".contains(&c) {
+                unsupported(line, column, "character outside grammar");
+            }
+            if b"=<>!".contains(&c) && bytes.get(i) == Some(&b'=') {
+                i += 1;
+                if (c == b'=' || c == b'!') && bytes.get(i) == Some(&b'=') {
+                    i += 1;
+                }
+            } else if (c == b'-' || c == b'+') && bytes.get(i) == Some(&c) {
+                unsupported(line, column, "increment or decrement");
+            }
+            Kind::Symbol
+        };
+        tokens.push(Token {
+            kind,
+            text: &source[from..i],
+            line,
+            column,
+        });
+    }
+    tokens.push(Token {
+        kind: Kind::End,
+        text: "",
+        line,
+        column: i - start + 1,
+    });
+    tokens
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Type {
+    Number,
+    String,
+    Boolean,
+    Any,
+    Function,
+}
+
+struct Binding<'a> {
+    name: Token<'a>,
+    ty: Type,
+}
+
+struct Function<'a> {
+    name: Token<'a>,
+    params: Vec<Binding<'a>>,
+    result: Option<Type>,
+    body: usize,
+    end: usize,
+}
+
+struct Compiler<'a> {
+    tokens: Vec<Token<'a>>,
+    pos: usize,
+    globals: Vec<Binding<'a>>,
+    functions: Vec<Function<'a>>,
+    scope: Option<usize>,
+    errors: Vec<(usize, usize, u32)>,
+    js: String,
+}
+
+fn precedence(op: &str) -> u8 {
+    match op {
+        "==" | "!=" | "===" | "!==" => 1,
+        "<" | ">" | "<=" | ">=" => 2,
+        "+" | "-" => 3,
+        "*" | "/" | "%" => 4,
+        _ => 0,
+    }
+}
+
+impl<'a> Compiler<'a> {
+    fn peek(&self) -> Token<'a> {
+        self.tokens[self.pos]
+    }
+
+    fn take(&mut self) -> Token<'a> {
+        let t = self.peek();
+        if t.kind == Kind::End {
+            unsupported(t.line, t.column, "unexpected end of file");
+        }
+        self.pos += 1;
+        t
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        if self.peek().text != text {
+            return false;
+        }
+        self.pos += 1;
+        true
+    }
+
+    fn expect(&mut self, text: &str) {
+        if !self.eat(text) {
+            let t = self.peek();
+            unsupported(t.line, t.column, &format!("expected {}", text));
+        }
+    }
+
+    fn identifier(&mut self) -> Token<'a> {
+        let t = self.take();
+        let reserved = "break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield";
+        if t.kind != Kind::Word || reserved.split_whitespace().any(|w| w == t.text) {
+            unsupported(t.line, t.column, "expected identifier");
+        }
+        t
+    }
+
+    fn annotation(&mut self) -> Option<Type> {
+        if !self.eat(":") {
+            return None;
+        }
+        let t = self.take();
+        Some(match t.text {
+            "string" => Type::String,
+            "number" => Type::Number,
+            "boolean" => Type::Boolean,
+            _ => unsupported(t.line, t.column, "type annotation"),
+        })
+    }
+
+    fn error(&mut self, t: Token<'a>, code: u32) {
+        self.errors.push((t.line, t.column, code));
+    }
+
+    fn check(&mut self, t: Token<'a>, want: Type, got: Type, code: u32) {
+        if want != got && want != Type::Any && got != Type::Any {
+            self.error(t, code);
+        }
+    }
+
+    fn function_id(&self, name: &str) -> Option<usize> {
+        self.functions.iter().position(|f| f.name.text == name)
+    }
+
+    fn lookup(&mut self, t: Token<'a>) -> Type {
+        if let Some(id) = self.scope {
+            for p in &self.functions[id].params {
+                if p.name.text == t.text {
+                    return p.ty;
+                }
+            }
+        }
+        for g in &self.globals {
+            if g.name.text == t.text {
+                return g.ty;
+            }
+        }
+        if self.function_id(t.text).is_some() {
+            return Type::Function;
+        }
+        self.error(t, 2304);
+        Type::Any
+    }
+
+    fn call(&mut self, callee: Token<'a>, ty: Type) -> Type {
+        let id = if ty == Type::Function {
+            self.function_id(callee.text)
+        } else {
+            if ty != Type::Any {
+                self.error(callee, 2349);
+            }
+            None
+        };
+        self.js.push('(');
+        let mut args = Vec::new();
+        if !self.eat(")") {
+            loop {
+                let t = self.peek();
+                let arg = self.expression(1);
+                args.push((t, arg));
+                if self.eat(")") {
+                    break;
+                }
+                self.expect(",");
+                self.js.push_str(", ");
+            }
+        }
+        self.js.push(')');
+        if let Some(i) = id {
+            let count = self.functions[i].params.len();
+            if args.len() < count {
+                self.error(callee, 2554);
+            } else if args.len() > count {
+                self.error(args[count].0, 2554);
+            } else {
+                for (j, &(t, arg)) in args.iter().enumerate() {
+                    let want = self.functions[i].params[j].ty;
+                    self.check(t, want, arg, 2345);
+                }
+            }
+            match self.functions[i].result {
+                Some(result) => result,
+                None => unsupported(
+                    callee.line,
+                    callee.column,
+                    "forward or recursive call needs a return type",
+                ),
+            }
+        } else {
+            Type::Any
+        }
+    }
+
+    fn primary(&mut self) -> Type {
+        let t = self.peek();
+        if self.eat("(") {
+            self.js.push('(');
+            let ty = self.expression(1);
+            self.expect(")");
+            self.js.push(')');
+            return ty;
+        }
+        self.js.push_str(t.text);
+        if self.eat("!") || self.eat("-") || self.eat("+") {
+            self.primary();
+            return if t.text == "!" {
+                Type::Boolean
+            } else {
+                Type::Number
+            };
+        }
+        if self.eat("true") || self.eat("false") {
+            return Type::Boolean;
+        }
+        if t.kind == Kind::String || t.kind == Kind::Number {
+            self.take();
+            return if t.kind == Kind::String {
+                Type::String
+            } else {
+                Type::Number
+            };
+        }
+        self.identifier();
+        let ty = self.lookup(t);
+        if self.eat("(") {
+            return self.call(t, ty);
+        }
+        if ty == Type::Function {
+            unsupported(t.line, t.column, "function value");
+        }
+        ty
+    }
+
+    // Precedence climbing. Emit from the same parse that computes the type.
+    fn expression(&mut self, min: u8) -> Type {
+        let start = self.peek();
+        let mut left = self.primary();
+        while precedence(self.peek().text) >= min {
+            let op = self.take();
+            self.js.push(' ');
+            self.js.push_str(op.text);
+            self.js.push(' ');
+            let rhs = self.peek();
+            let right = self.expression(precedence(op.text) + 1);
+            let unknown = left == Type::Any || right == Type::Any;
+            if precedence(op.text) <= 2 {
+                if !unknown && left != right {
+                    self.error(start, if precedence(op.text) == 1 { 2367 } else { 2365 });
+                }
+                left = Type::Boolean;
+            } else if op.text == "+" {
+                if left == Type::String || right == Type::String {
+                    left = Type::String;
+                } else if unknown {
+                    left = Type::Any;
+                } else if left != Type::Number || right != Type::Number {
+                    self.error(start, 2365);
+                    left = Type::Any;
+                }
+            } else {
+                self.check(start, Type::Number, left, 2362);
+                self.check(rhs, Type::Number, right, 2363);
+                left = Type::Number;
+            }
+        }
+        left
+    }
+
+    // Collect signatures before checking expressions so annotated calls may precede definitions.
+    fn signatures(&mut self) {
+        while self.peek().kind != Kind::End {
+            if !self.eat("function") {
+                self.take();
+                continue;
+            }
+            let name = self.identifier();
+            if self.function_id(name.text).is_some() {
+                unsupported(name.line, name.column, "duplicate function");
+            }
+            self.expect("(");
+            let mut params: Vec<Binding> = Vec::new();
+            if !self.eat(")") {
+                loop {
+                    let p = self.identifier();
+                    if params.iter().any(|b| b.name.text == p.text) {
+                        unsupported(p.line, p.column, "duplicate parameter");
+                    }
+                    let ty = match self.annotation() {
+                        Some(ty) => ty,
+                        None => {
+                            self.error(p, 7006);
+                            Type::Any
+                        }
+                    };
+                    params.push(Binding { name: p, ty });
+                    if self.eat(")") {
+                        break;
+                    }
+                    self.expect(",");
+                }
+            }
+            let result = self.annotation();
+            self.expect("{");
+            let body = self.pos;
+            while !self.eat("}") {
+                self.take();
+            }
+            self.functions.push(Function {
+                name,
+                params,
+                result,
+                body,
+                end: self.pos,
+            });
+        }
+        self.pos = 0;
+    }
+
+    fn function(&mut self, id: usize) {
+        let f = &self.functions[id];
+        self.js.push_str("function ");
+        self.js.push_str(f.name.text);
+        self.js.push('(');
+        for (i, p) in f.params.iter().enumerate() {
+            if i != 0 {
+                self.js.push_str(", ");
+            }
+            self.js.push_str(p.name.text);
+        }
+        self.pos = f.body;
+        let multiline = self.tokens[f.body - 1].line != self.tokens[f.end - 1].line;
+        self.js.push_str(if multiline {
+            ") {\n    return "
+        } else {
+            ") { return "
+        });
+        let ret = self.peek();
+        self.expect("return");
+        if self.peek().line != ret.line {
+            unsupported(ret.line, ret.column, "newline after return");
+        }
+        self.scope = Some(id);
+        let value = self.expression(1);
+        self.scope = None;
+        self.eat(";");
+        self.expect("}");
+        self.js.push_str(if multiline { ";\n}\n" } else { "; }\n" });
+        if let Some(want) = self.functions[id].result {
+            self.check(ret, want, value, 2322);
+        } else {
+            self.functions[id].result = Some(value);
+        }
+    }
+
+    fn statement(&mut self) {
+        let keyword = self.peek().text;
+        if self.eat("let") || self.eat("const") || self.eat("var") {
+            let name = self.identifier();
+            if self.globals.iter().any(|b| b.name.text == name.text)
+                || self.function_id(name.text).is_some()
+            {
+                unsupported(name.line, name.column, "duplicate declaration");
+            }
+            let declared = self.annotation();
+            self.expect("=");
+            self.js.push_str(keyword);
+            self.js.push(' ');
+            self.js.push_str(name.text);
+            self.js.push_str(" = ");
+            let value = self.expression(1);
+            let ty = declared.unwrap_or(value);
+            self.check(name, ty, value, 2322);
+            self.globals.push(Binding { name, ty });
+        } else {
+            self.expression(1);
+        }
+        if !self.eat(";")
+            && self.peek().kind != Kind::End
+            && self.tokens[self.pos - 1].line == self.peek().line
+        {
+            self.expect(";");
+        }
+        self.js.push_str(";\n");
+    }
+
+    fn compile(&mut self) -> ExitCode {
+        self.signatures();
+        let mut id = 0;
+        while self.peek().kind != Kind::End {
+            if self.peek().text == "function" {
+                self.function(id);
+                id += 1;
+            } else {
+                self.statement();
+            }
+        }
+        print!("{}", self.js);
+        self.errors.sort();
+        for &(line, column, code) in &self.errors {
+            eprintln!("{}:{} TS{}", line, column, code);
+        }
+        ExitCode::from(if self.errors.is_empty() { 0u8 } else { 2u8 })
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 || !args[1].ends_with(".ts") {
+        eprintln!("usage: rts FILE.ts");
+        return ExitCode::FAILURE;
+    }
+    let source = match std::fs::read_to_string(args[1].as_str()) {
+        Ok(source) => source,
+        Err(_) => {
+            eprintln!("cannot read {}", args[1]);
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut compiler = Compiler {
+        tokens: lex(&source),
+        pos: 0,
+        globals: Vec::new(),
+        functions: Vec::new(),
+        scope: None,
+        errors: Vec::new(),
+        js: String::from("\"use strict\";\n"),
+    };
+    compiler.compile()
+}

@@ -40,12 +40,13 @@ def reference(source, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference-only", action="store_true")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build/rts")
     args = parser.parse_args()
     if not TSC.exists():
         parser.error("Install TypeScript with (cd tests && nub ci)")
     if subprocess.check_output([TSC, "--version"]).strip() != b"Version 7.1.2":
         parser.error("Expected TypeScript 7.1.2")
-    if not args.reference_only and not (ROOT / "build/rts").is_file():
+    if not args.reference_only and not args.compiler.is_file():
         parser.error("Build ./build/rts first")
 
     sources = sorted((TESTS / "fixtures").glob("*.ts"))
@@ -59,7 +60,7 @@ def main():
                 print(source.name, expected[2].decode().strip() or "OK")
                 continue
             result = subprocess.run(
-                ["./build/rts", source.relative_to(ROOT)], cwd=ROOT, capture_output=True
+                [args.compiler.resolve(), source.relative_to(ROOT)], cwd=ROOT, capture_output=True
             )
             actual = result.returncode, result.stdout, result.stderr
             if actual != expected:
