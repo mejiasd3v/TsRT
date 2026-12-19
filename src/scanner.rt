@@ -203,114 +203,195 @@ const MIN_KEYWORD_LENGTH: usize = 2;
 const MAX_KEYWORD_LENGTH: usize = 11;
 const KEYWORD_HASH_MULTIPLIER: u32 = 0x9E68_67BF;
 
-// Index 0 is the empty sentinel for unused hash slots.
-const KEYWORDS: [(&str, Kind); 86] = [
-    ("", Kind::Unknown),
-    ("abstract", Kind::AbstractKeyword),
-    ("accessor", Kind::AccessorKeyword),
-    ("any", Kind::AnyKeyword),
-    ("as", Kind::AsKeyword),
-    ("asserts", Kind::AssertsKeyword),
-    ("assert", Kind::AssertKeyword),
-    ("bigint", Kind::BigIntKeyword),
-    ("boolean", Kind::BooleanKeyword),
-    ("break", Kind::BreakKeyword),
-    ("case", Kind::CaseKeyword),
-    ("catch", Kind::CatchKeyword),
-    ("class", Kind::ClassKeyword),
-    ("continue", Kind::ContinueKeyword),
-    ("const", Kind::ConstKeyword),
-    ("constructor", Kind::ConstructorKeyword),
-    ("debugger", Kind::DebuggerKeyword),
-    ("declare", Kind::DeclareKeyword),
-    ("default", Kind::DefaultKeyword),
-    ("defer", Kind::DeferKeyword),
-    ("delete", Kind::DeleteKeyword),
-    ("do", Kind::DoKeyword),
-    ("else", Kind::ElseKeyword),
-    ("enum", Kind::EnumKeyword),
-    ("export", Kind::ExportKeyword),
-    ("extends", Kind::ExtendsKeyword),
-    ("false", Kind::FalseKeyword),
-    ("finally", Kind::FinallyKeyword),
-    ("for", Kind::ForKeyword),
-    ("from", Kind::FromKeyword),
-    ("function", Kind::FunctionKeyword),
-    ("get", Kind::GetKeyword),
-    ("if", Kind::IfKeyword),
-    ("implements", Kind::ImplementsKeyword),
-    ("import", Kind::ImportKeyword),
-    ("in", Kind::InKeyword),
-    ("infer", Kind::InferKeyword),
-    ("instanceof", Kind::InstanceOfKeyword),
-    ("interface", Kind::InterfaceKeyword),
-    ("intrinsic", Kind::IntrinsicKeyword),
-    ("is", Kind::IsKeyword),
-    ("keyof", Kind::KeyOfKeyword),
-    ("let", Kind::LetKeyword),
-    ("module", Kind::ModuleKeyword),
-    ("namespace", Kind::NamespaceKeyword),
-    ("never", Kind::NeverKeyword),
-    ("new", Kind::NewKeyword),
-    ("null", Kind::NullKeyword),
-    ("number", Kind::NumberKeyword),
-    ("object", Kind::ObjectKeyword),
-    ("package", Kind::PackageKeyword),
-    ("private", Kind::PrivateKeyword),
-    ("protected", Kind::ProtectedKeyword),
-    ("public", Kind::PublicKeyword),
-    ("override", Kind::OverrideKeyword),
-    ("out", Kind::OutKeyword),
-    ("readonly", Kind::ReadonlyKeyword),
-    ("require", Kind::RequireKeyword),
-    ("global", Kind::GlobalKeyword),
-    ("return", Kind::ReturnKeyword),
-    ("satisfies", Kind::SatisfiesKeyword),
-    ("set", Kind::SetKeyword),
-    ("source", Kind::SourceKeyword),
-    ("static", Kind::StaticKeyword),
-    ("string", Kind::StringKeyword),
-    ("super", Kind::SuperKeyword),
-    ("switch", Kind::SwitchKeyword),
-    ("symbol", Kind::SymbolKeyword),
-    ("this", Kind::ThisKeyword),
-    ("throw", Kind::ThrowKeyword),
-    ("true", Kind::TrueKeyword),
-    ("try", Kind::TryKeyword),
-    ("type", Kind::TypeKeyword),
-    ("typeof", Kind::TypeOfKeyword),
-    ("undefined", Kind::UndefinedKeyword),
-    ("unique", Kind::UniqueKeyword),
-    ("unknown", Kind::UnknownKeyword),
-    ("using", Kind::UsingKeyword),
-    ("var", Kind::VarKeyword),
-    ("void", Kind::VoidKeyword),
-    ("while", Kind::WhileKeyword),
-    ("with", Kind::WithKeyword),
-    ("yield", Kind::YieldKeyword),
-    ("async", Kind::AsyncKeyword),
-    ("await", Kind::AwaitKeyword),
-    ("of", Kind::OfKeyword),
+// BEGIN GENERATED KEYWORD TABLES (scripts/gen_kw_tables.py)
+// Source: .tools/tsrs/crates/tsrs_scanner/src/scanner.rs @ 9551cbe0ec390411cd563b46068ea008ab336dfb (Apache-2.0)
+// Count: 85 keywords, len 2..=11, multiplier 0x9E6867BF (0 collisions).
+// Encoding: KW_LO = bytes[0..min(len,8)] LE; KW_HI = bytes[8..len] LE | (len << 24) (0 => empty).
+// Regenerate/verify: python3 scripts/gen_kw_tables.py --write|--check
+const KW_LO: [u64; 256] = [
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x6e6f6974636e7566, 0x0000007373616c63, 0x0000000000000000, 0x00007265626d756e,
+    0x0000000000000000, 0x0000000000000000, 0x65746365746f7270, 0x0000000000000000,
+    0x00006c61626f6c67, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x000074726f707865, 0x0000000000000000, 0x000000000074756f, 0x0000006b61657262,
+    0x63617073656d616e, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0065726975716572, 0x0000000000000000, 0x0000000000000000, 0x000000636e797361,
+    0x000000656c696877, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000068746977,
+    0x0000666f65707974, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000065707974, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000064696f76, 0x0000000000000000, 0x0000000000007361,
+    0x0000000000000000, 0x00006e7275746572, 0x0000000000000000, 0x0000000000000000,
+    0x63757274736e6f63, 0x0000000000000000, 0x00006c6f626d7973, 0x0000000000000000,
+    0x0000000000746573, 0x0000000000000000, 0x00007463656a626f, 0x0000000000000000,
+    0x0000000000000000, 0x000074726f706d69, 0x0000000000000000, 0x000000676e697375,
+    0x0000000000000000, 0x0000000000796e61, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0073747265737361,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x6361667265746e69,
+    0x000000006c6c756e, 0x000000776f726874, 0x0000000065757274, 0x0000000000746567,
+    0x0000000000726176, 0x0000000000000000, 0x006e61656c6f6f62, 0x00000065736c6166,
+    0x0000657571696e75, 0x0000000000000000, 0x0000000000000000, 0x0000006863746163,
+    0x0000000000000000, 0x000000000074656c, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x656469727265766f, 0x006572616c636564, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000747265737361, 0x0000007469617761, 0x0000686374697773, 0x000000000077656e,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000007265707573, 0x0000000000007369,
+    0x0000676e69727473, 0x656e696665646e75, 0x0000000000000000, 0x0000000000000000,
+    0x0000636974617473, 0x0000000000000000, 0x0000000000726f66, 0x0000000000006669,
+    0x0000000000000000, 0x0000656c75646f6d, 0x0000000000000000, 0x0000000000000000,
+    0x0000000065736163, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000007265666e69, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0065746176697270, 0x000000006d756e65, 0x0000000000000000, 0x0000000000000000,
+    0x6569667369746173, 0x0000000000000000, 0x0000000000000000, 0x00746c7561666564,
+    0x0000000000000000, 0x000000006d6f7266, 0x000000646c656979, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000797274, 0x0000000000000000, 0x796c6e6f64616572, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x65756e69746e6f63, 0x000063696c627570,
+    0x006567616b636170, 0x0000000000000000, 0x0000000000000000, 0x726f737365636361,
+    0x65636e6174736e69, 0x0000000000000000, 0x006e776f6e6b6e75, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000006e69, 0x0000000000000000, 0x0000000000000000,
+    0x7265676775626564, 0x0000000000000000, 0x0000000000000000, 0x0000000073696874,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x00796c6c616e6966, 0x000000666f79656b,
+    0x0000000000000000, 0x7463617274736261, 0x0000000000000000, 0x0000746e69676962,
+    0x00006574656c6564, 0x0000000000000000, 0x0000000065736c65, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000006f64, 0x0000000000000000,
+    0x0000000000000000, 0x69736e6972746e69, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000007265666564, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x000000726576656e, 0x000000000000666f, 0x0000000000000000, 0x0000656372756f73,
+    0x0073646e65747865, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x6e656d656c706d69,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x00000074736e6f63,
 ];
-
-const KEYWORD_SLOTS: [u8; 256] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 30, 12, 0, 48, 0, 0, 52, 0,
-    58, 0, 0, 0, 24, 0, 55, 9, 44, 0, 0, 0, 57, 0, 0, 83,
-    80, 0, 0, 0, 0, 0, 0, 81, 73, 0, 0, 0, 72, 0, 0, 0,
-    0, 79, 0, 4, 0, 59, 0, 0, 15, 0, 67, 0, 61, 0, 49, 0,
-    0, 34, 0, 77, 0, 3, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0,
-    0, 0, 0, 38, 47, 69, 70, 31, 78, 0, 8, 26, 75, 0, 0, 11,
-    0, 42, 0, 0, 0, 54, 17, 0, 0, 0, 0, 0, 6, 84, 66, 46,
-    0, 0, 0, 0, 0, 0, 65, 40, 64, 74, 0, 0, 63, 0, 28, 32,
-    0, 43, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0,
-    51, 23, 0, 0, 60, 0, 0, 18, 0, 29, 82, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 71, 0, 56, 0, 0, 0, 13, 53, 50, 0, 0, 2,
-    37, 0, 76, 0, 0, 35, 0, 0, 16, 0, 0, 68, 0, 0, 0, 0,
-    0, 0, 27, 41, 0, 1, 0, 7, 20, 0, 22, 0, 0, 0, 0, 0,
-    0, 0, 21, 0, 0, 39, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    45, 85, 0, 62, 25, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0, 14,
+const KW_HI: [u32; 256] = [
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x08000000, 0x05000000, 0x00000000, 0x06000000,
+    0x00000000, 0x00000000, 0x09000064, 0x00000000, 0x06000000, 0x00000000,
+    0x00000000, 0x00000000, 0x06000000, 0x00000000, 0x03000000, 0x05000000,
+    0x09000065, 0x00000000, 0x00000000, 0x00000000, 0x07000000, 0x00000000,
+    0x00000000, 0x05000000, 0x05000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x04000000, 0x06000000, 0x00000000,
+    0x00000000, 0x00000000, 0x04000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x04000000, 0x00000000, 0x02000000, 0x00000000, 0x06000000,
+    0x00000000, 0x00000000, 0x0b726f74, 0x00000000, 0x06000000, 0x00000000,
+    0x03000000, 0x00000000, 0x06000000, 0x00000000, 0x00000000, 0x06000000,
+    0x00000000, 0x05000000, 0x00000000, 0x03000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x07000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x09000065,
+    0x04000000, 0x05000000, 0x04000000, 0x03000000, 0x03000000, 0x00000000,
+    0x07000000, 0x05000000, 0x06000000, 0x00000000, 0x00000000, 0x05000000,
+    0x00000000, 0x03000000, 0x00000000, 0x00000000, 0x00000000, 0x08000000,
+    0x07000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x06000000, 0x05000000, 0x06000000, 0x03000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x05000000, 0x02000000,
+    0x06000000, 0x09000064, 0x00000000, 0x00000000, 0x06000000, 0x00000000,
+    0x03000000, 0x02000000, 0x00000000, 0x06000000, 0x00000000, 0x00000000,
+    0x04000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x05000000, 0x00000000, 0x00000000, 0x00000000,
+    0x07000000, 0x04000000, 0x00000000, 0x00000000, 0x09000073, 0x00000000,
+    0x00000000, 0x07000000, 0x00000000, 0x04000000, 0x05000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x03000000, 0x00000000, 0x08000000, 0x00000000,
+    0x00000000, 0x00000000, 0x08000000, 0x06000000, 0x07000000, 0x00000000,
+    0x00000000, 0x08000000, 0x0a00666f, 0x00000000, 0x07000000, 0x00000000,
+    0x00000000, 0x02000000, 0x00000000, 0x00000000, 0x08000000, 0x00000000,
+    0x00000000, 0x04000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x07000000, 0x05000000, 0x00000000, 0x08000000,
+    0x00000000, 0x06000000, 0x06000000, 0x00000000, 0x04000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x02000000, 0x00000000, 0x00000000, 0x09000063, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x05000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x05000000, 0x02000000, 0x00000000, 0x06000000, 0x07000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0a007374,
+    0x00000000, 0x00000000, 0x00000000, 0x05000000,
 ];
+const KW_KIND: [Kind; 256] = [
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::FunctionKeyword, Kind::ClassKeyword, Kind::Identifier, Kind::NumberKeyword,
+    Kind::Identifier, Kind::Identifier, Kind::ProtectedKeyword, Kind::Identifier,
+    Kind::GlobalKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::ExportKeyword, Kind::Identifier, Kind::OutKeyword, Kind::BreakKeyword,
+    Kind::NamespaceKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::RequireKeyword, Kind::Identifier, Kind::Identifier, Kind::AsyncKeyword,
+    Kind::WhileKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::WithKeyword,
+    Kind::TypeOfKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::TypeKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::VoidKeyword, Kind::Identifier, Kind::AsKeyword,
+    Kind::Identifier, Kind::ReturnKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::ConstructorKeyword, Kind::Identifier, Kind::SymbolKeyword, Kind::Identifier,
+    Kind::SetKeyword, Kind::Identifier, Kind::ObjectKeyword, Kind::Identifier,
+    Kind::Identifier, Kind::ImportKeyword, Kind::Identifier, Kind::UsingKeyword,
+    Kind::Identifier, Kind::AnyKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::AssertsKeyword,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::InterfaceKeyword,
+    Kind::NullKeyword, Kind::ThrowKeyword, Kind::TrueKeyword, Kind::GetKeyword,
+    Kind::VarKeyword, Kind::Identifier, Kind::BooleanKeyword, Kind::FalseKeyword,
+    Kind::UniqueKeyword, Kind::Identifier, Kind::Identifier, Kind::CatchKeyword,
+    Kind::Identifier, Kind::LetKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::OverrideKeyword, Kind::DeclareKeyword, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::AssertKeyword, Kind::AwaitKeyword, Kind::SwitchKeyword, Kind::NewKeyword,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::SuperKeyword, Kind::IsKeyword,
+    Kind::StringKeyword, Kind::UndefinedKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::StaticKeyword, Kind::Identifier, Kind::ForKeyword, Kind::IfKeyword,
+    Kind::Identifier, Kind::ModuleKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::CaseKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::InferKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::PrivateKeyword, Kind::EnumKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::SatisfiesKeyword, Kind::Identifier, Kind::Identifier, Kind::DefaultKeyword,
+    Kind::Identifier, Kind::FromKeyword, Kind::YieldKeyword, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::TryKeyword, Kind::Identifier, Kind::ReadonlyKeyword, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::ContinueKeyword, Kind::PublicKeyword,
+    Kind::PackageKeyword, Kind::Identifier, Kind::Identifier, Kind::AccessorKeyword,
+    Kind::InstanceOfKeyword, Kind::Identifier, Kind::UnknownKeyword, Kind::Identifier,
+    Kind::Identifier, Kind::InKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::DebuggerKeyword, Kind::Identifier, Kind::Identifier, Kind::ThisKeyword,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::FinallyKeyword, Kind::KeyOfKeyword,
+    Kind::Identifier, Kind::AbstractKeyword, Kind::Identifier, Kind::BigIntKeyword,
+    Kind::DeleteKeyword, Kind::Identifier, Kind::ElseKeyword, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::DoKeyword, Kind::Identifier,
+    Kind::Identifier, Kind::IntrinsicKeyword, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::DeferKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::NeverKeyword, Kind::OfKeyword, Kind::Identifier, Kind::SourceKeyword,
+    Kind::ExtendsKeyword, Kind::Identifier, Kind::Identifier, Kind::Identifier,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::ImplementsKeyword,
+    Kind::Identifier, Kind::Identifier, Kind::Identifier, Kind::ConstKeyword,
+];
+const KW_MASK_LO: [u64; 12] = [
+    0x0000000000000000, 0x00000000000000ff, 0x000000000000ffff, 0x0000000000ffffff, 0x00000000ffffffff, 0x000000ffffffffff, 0x0000ffffffffffff, 0x00ffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+];
+const KW_MASK_HI: [u32; 12] = [
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x000000ff, 0x0000ffff, 0x00ffffff,
+];
+// END GENERATED KEYWORD TABLES (scripts/gen_kw_tables.py)
 
 // Three-state ASCII identifier continuation table:
 // 0 = identifier part [A-Za-z0-9_$], 1 = non-ident ASCII terminator, 2 = '\\' or >= 0x80 (error).
@@ -397,32 +478,73 @@ pub struct ScanError {
 }
 
 #[inline(always)]
-fn keyword_hash(bytes: &[u8]) -> usize {
-    let len = bytes.len();
-    let x = (len as u32)
-        | ((bytes[0] as u32) << 8)
-        | ((bytes[1] as u32) << 16)
-        | ((bytes[len - 1] as u32) << 24);
-    (x.wrapping_mul(KEYWORD_HASH_MULTIPLIER) >> 24) as usize
+fn read_u32_le(bytes: &[u8], i: usize) -> u32 {
+    (bytes[i] as u32)
+        | ((bytes[i + 1] as u32) << 8)
+        | ((bytes[i + 2] as u32) << 16)
+        | ((bytes[i + 3] as u32) << 24)
 }
 
 #[inline(always)]
-pub fn lookup_keyword(bytes: &[u8]) -> Kind {
-    let len = bytes.len();
-    if len >= MIN_KEYWORD_LENGTH
-        && len <= MAX_KEYWORD_LENGTH
-        && bytes[0] >= b'a'
-        && bytes[0] <= b'z'
-    {
-        let slot = KEYWORD_SLOTS[keyword_hash(bytes)] as usize;
-        if slot != 0 {
-            let (text, kind) = KEYWORDS[slot];
-            if text.as_bytes() == bytes {
-                return kind;
+fn read_u64_le(bytes: &[u8], i: usize) -> u64 {
+    (bytes[i] as u64)
+        | ((bytes[i + 1] as u64) << 8)
+        | ((bytes[i + 2] as u64) << 16)
+        | ((bytes[i + 3] as u64) << 24)
+        | ((bytes[i + 4] as u64) << 32)
+        | ((bytes[i + 5] as u64) << 40)
+        | ((bytes[i + 6] as u64) << 48)
+        | ((bytes[i + 7] as u64) << 56)
+}
+
+// Cold EOF tail verifier when fewer than 12 bytes remain from `start`.
+// Reads strictly within `bytes[start..start + len]`.
+#[inline(never)]
+fn lookup_keyword_tail(bytes: &[u8], start: usize, len: usize, slot: usize) -> Kind {
+    let mut lo = 0u64;
+    let mut hi = (len as u32) << 24;
+    let mut i = 0usize;
+    while i < len && i < 8 {
+        lo |= (bytes[start + i] as u64) << (i * 8);
+        i += 1;
+    }
+    while i < len {
+        hi |= (bytes[start + i] as u32) << ((i - 8) * 8);
+        i += 1;
+    }
+    if lo == KW_LO[slot] && hi == KW_HI[slot] {
+        KW_KIND[slot]
+    } else {
+        Kind::Identifier
+    }
+}
+
+#[inline(always)]
+fn lookup_keyword_span(bytes: &[u8], start: usize, len: usize) -> Kind {
+    if len >= MIN_KEYWORD_LENGTH && len <= MAX_KEYWORD_LENGTH {
+        let b0 = bytes[start];
+        if b0 >= b'a' && b0 <= b'z' {
+            let x = (len as u32)
+                | ((b0 as u32) << 8)
+                | ((bytes[start + 1] as u32) << 16)
+                | ((bytes[start + len - 1] as u32) << 24);
+            let slot = (x.wrapping_mul(KEYWORD_HASH_MULTIPLIER) >> 24) as usize;
+            if bytes.len() - start >= 12 {
+                let lo = read_u64_le(bytes, start) & KW_MASK_LO[len];
+                let hi = (read_u32_le(bytes, start + 8) & KW_MASK_HI[len]) | ((len as u32) << 24);
+                let diff = (lo ^ KW_LO[slot]) | ((hi ^ KW_HI[slot]) as u64);
+                return if diff == 0 { KW_KIND[slot] } else { Kind::Identifier };
             }
+            return lookup_keyword_tail(bytes, start, len, slot);
         }
     }
     Kind::Identifier
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+pub fn lookup_keyword(bytes: &[u8]) -> Kind {
+    lookup_keyword_span(bytes, 0, bytes.len())
 }
 
 #[inline(always)]
@@ -942,7 +1064,7 @@ impl<'a> Scanner<'a> {
                 },
             );
         }
-        lookup_keyword(&bytes[start..pos])
+        lookup_keyword_span(bytes, start, pos - start)
     }
 
     #[inline(never)]
