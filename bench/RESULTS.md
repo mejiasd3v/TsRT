@@ -2,13 +2,37 @@
 
 Comparison of the plain skip-trivia TypeScript scanner (`kind`, `start`, `end`
 byte spans; no rescans) across upstream `tsrs`, host `rustc -O`, and native
-Rattle builds. The current confirmed run is directly below; Sections 1–3 are
-preserved as **historical pre-dispatch runs** (their `19/19` differential counts
-predate `bench/corpus/dispatch_boundaries.ts`, added in `043e783`).
+Rattle builds. The current confirmed run (`b8b3bc3`) is directly below; the
+`043e783` dispatch run and Sections 1–3 are preserved as **historical runs**
+(Sections 1–3 predate `bench/corpus/dispatch_boundaries.ts`, added in `043e783`).
 
 ---
 
-## Current Confirmation — Dispatch / Trivia / Inlining (`043e783`, 64 MiB × 6 workloads)
+## Current Confirmation — 3-State Ident Table + Slice Loop (`b8b3bc3`, 64 MiB × 6 workloads)
+
+- **Repo commit**: `b8b3bc38ebfc4fc3633eed37ba6be5d07d317fb5` (Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `--unproved -O3 --whole-program --no-fallback --threads 2`, `o3_declined_note=none`)
+- **Benchmark JSON**: `build/lab-span/build/bench-integrated-confirm.json` (local untracked artifact, `ok=True`, 64 MiB/run, 2 warmups, 9 trials, **pinned CPU `5`**)
+- **Wall time**: `44.184 s` total command wall time (includes 11 error edge-case checks before `bench.py`); sum of timed trials = **`32.259 s`** (6 workloads × 3 engines × 9 trials).
+- **Root binaries refreshed at `b8b3bc3`** (verified **20/20** differential pass vs `tsrs`, `./scripts/test-host.sh` `13 fixtures, 0 failures`, `3 unsupported inputs`; prior `043e783` copies preserved as `build/rts-o3-dispatch`, `build/rts-o3-dispatch.meta`, `build/rts-host-dispatch`):
+  - `build/rts-o3`: `e8811e70afd3c3a463274a00cb90d0f96c098a576e49e087155d088f71cc2ac3` (`1.439 s`, `o3_declined_note=none`)
+  - `build/rts-host`: `1458e94d152ad8527b8aa10c1486c51de5ab1951f1bb274b66d254a8205a0cdc`
+  - Benchmarked lab builds differed only in embedded source/temp paths: `rts-o3-integrated` `1ebf87f65709d344f254b68b909ffc937de3b97cab19a4c21914041c8375aafd`, `rts-host-integrated` `b75ca2b4fa7fefed6e450b4cc4b414cd035542d6507e18e797215073a6de2d0c`.
+- **Engines compared**: `tsrs` (`48a83065416f`), `dispatch` (`build/lab-span/build/ref-dispatch/rts-o3` = `build/rts-o3-dispatch`, `c1f5286ae165`), `integrated` (`build/lab-span/build/rts-o3-integrated`, `1ebf87f65709`).
+
+| Workload | `tsrs` MiB/s (wall ms) | `dispatch` MiB/s (wall ms) | **`integrated` MiB/s (IQR, wall ms)** | vs `dispatch` | vs `tsrs` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `identifier_keyword` | 257.6 (248.56) | 368.4 (173.77) | **403.2 (1.1, 158.77)** | **1.09x** | **1.57x** |
+| `medium` | 213.0 (300.49) | 333.3 (192.01) | **348.7 (1.4, 183.54)** | **1.05x** | **1.64x** |
+| `small` | 211.0 (303.37) | 327.6 (195.41) | **344.6 (1.1, 185.76)** | **1.05x** | **1.63x** |
+| `large` | 213.6 (299.69) | 327.1 (195.67) | **342.8 (1.2, 186.70)** | **1.05x** | **1.60x** |
+| `comment_heavy` | 726.5 (88.10) | 696.8 (91.85) | **690.1 (3.4, 92.74)** | **0.99x** | **0.95x** |
+| `crlf` | 214.7 (298.15) | 328.3 (194.95) | **349.3 (4.1, 183.27)** | **1.06x** | **1.63x** |
+
+- **Scope & limits**: plain skip-trivia ASCII subset only (`kind`, `start`, `end` byte spans; no rescans, Unicode identifiers/escapes, or cooked values); native Rattle build is `--unproved`; `large` skipped full Python `REPEATS=0` dump re-parse (still verified via `REPEATS=1` and cumulative checksums); root `build/rts-o3` was rebuilt after the lab confirmation run (`1.439 s`, `20/20` differential pass, not separately re-timed).
+
+---
+
+## Historical Confirmation — Dispatch / Trivia / Inlining (`043e783`, 64 MiB × 6 workloads)
 
 - **Repo commit**: `043e7838b0239080f4bdedf26e71b451a6342f44` (Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `o3_declined_note=none`, `elapsed_s=1.494`)
 - **Build & run JSON**: `build/bench-dispatch-all.json` (local untracked artifact, `ok=True`, exit status `0`)
