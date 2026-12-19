@@ -1,0 +1,75 @@
+"""Compare each standalone script with the pinned TypeScript compiler."""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parent
+TSC = TESTS / "node_modules/.bin/tsc"
+FLAGS = [
+    "--ignoreConfig", "--strict", "--target", "esnext", "--module", "esnext",
+    "--moduleDetection", "legacy", "--newLine", "lf", "--pretty", "false",
+    "--skipLibCheck", "--types", "",
+]
+
+
+def reference(source, output):
+    result = subprocess.run(
+        [TSC, *FLAGS, "--outDir", output, source], cwd=TESTS, capture_output=True
+    )
+    errors = []
+    for line in result.stdout.decode().splitlines():
+        match = re.fullmatch(r".+\.ts\((\d+),(\d+)\): error (TS\d+): .*", line)
+        if not match:
+            raise SystemExit(f"Unexpected tsc output for {source.name}: {line}")
+        row, column, code = match.groups()
+        errors.append(f"{row}:{column} {code}\n")
+
+    invalid = source.name.endswith(".errors.ts")
+    if result.stderr or result.returncode != (2 if invalid else 0) or bool(errors) != invalid:
+        raise SystemExit(f"Unexpected reference result for {source.name}: {result}")
+    js = (output / source.with_suffix(".js").name).read_bytes()
+    if not js.startswith(b'"use strict";\n') or b"\r" in js or not js.endswith(b"\n"):
+        raise SystemExit(f"Unexpected reference emit for {source.name}: {js!r}")
+    return result.returncode, js, "".join(errors).encode()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference-only", action="store_true")
+    args = parser.parse_args()
+    if not TSC.exists():
+        parser.error("Install TypeScript with (cd tests && nub ci)")
+    if subprocess.check_output([TSC, "--version"]).strip() != b"Version 7.1.2":
+        parser.error("Expected TypeScript 7.1.2")
+    if not args.reference_only and not (ROOT / "build/rts").is_file():
+        parser.error("Build ./build/rts first")
+
+    sources = sorted((TESTS / "fixtures").glob("*.ts"))
+    if not sources:
+        parser.error("No fixtures found")
+    failures = 0
+    with tempfile.TemporaryDirectory() as output:
+        for source in sources:
+            expected = reference(source, Path(output))
+            if args.reference_only:
+                print(source.name, expected[2].decode().strip() or "OK")
+                continue
+            result = subprocess.run(
+                ["./build/rts", source.relative_to(ROOT)], cwd=ROOT, capture_output=True
+            )
+            actual = result.returncode, result.stdout, result.stderr
+            if actual != expected:
+                failures += 1
+                for field, want, got in zip(("exit", "JS", "diagnostics"), expected, actual):
+                    if want != got:
+                        print(f"{source.name} {field}\n  expected {want!r}\n  received {got!r}")
+    print(f"{len(sources)} fixtures, {failures} failures")
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

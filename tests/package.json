@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "devDependencies": {
+    "typescript": "7.1.2"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.9.6",
+      "onFail": "ignore"
+    }
+  }
+}
