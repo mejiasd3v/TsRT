@@ -49,6 +49,16 @@ This early build uses `--unproved`. Stage 0 does not check all language rules
 or prove the program safe. A successful test run covers only these fixtures.
 The full self-hosting bootstrap is separate and is not required by the script.
 
+### Verified behavior at the first milestone
+
+On x86-64 Linux, the stage 0 executable from commit `5448162` matched
+TypeScript 7.1.2 on all 13 fixtures for emitted JavaScript bytes, diagnostic
+codes and positions, and exit status. It also rejected three unsupported inputs
+without emitting partial JavaScript. The build used `JOBS=10`. The reference
+front end skipped 146 items in upstream library crates and none in TsRT.
+The backend reported zero uncompiled functions in the resulting executable.
+These results do not cover the self-hosted compiler or a proof of TsRT.
+
 ### Fast host check
 
 While Rattle bootstraps, a separate check compiles the same source with rustc
