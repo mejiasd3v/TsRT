@@ -2,13 +2,17 @@
 
 Comparison of the plain skip-trivia TypeScript scanner (`kind`, `start`, `end`
 byte spans; no rescans) across upstream `tsrs`, host `rustc -O`, and native
-Rattle builds. Two separate native Rattle runs are recorded below:
+Rattle builds. Three separate native Rattle runs are recorded below:
 
 - **Section 1 — Stage 0 (unoptimized)** (`build/rts`, repo commit `b8fabb8`,
   baseline JSON `build/bench-3way-results.json`).
 - **Section 2 — Stage 2 `-O3` (whole-program, `--unproved`)** (`build/rts-o3`,
-  repo commit `593c049`, original 6-workload JSON `build/bench-o3-results.json`,
+  preserved as `build/rts-o3-stage2`, repo commit `593c049`, original
+  6-workload JSON `build/bench-o3-stage2-results.json` / `build/bench-o3-results.json`,
   64 MiB confirmation JSON `build/bench-o3-confirm.json`).
+- **Section 3 — Final `build/rattle` (Stage 4 == Stage 5) `-O3` run**
+  (`build/rts-o3`, byte-for-byte identical to Stage 2 `-O3`, bootstrap idle,
+  6-workload JSON `build/bench-o3-final.json`).
 
 ---
 
@@ -244,3 +248,67 @@ as allocation savings over `host` or `tsrs`**:
 - **Build & proof limitations**: built with **`--unproved`** (no Rattle safety/proof verdict) using **`stage2/rattle`** (not yet `stage3+`). `o3_declined_note=none`.
 - **Scope limit**: plain skip-trivia `(kind, start, end)` subset only (no regex/template/JSX/JSDoc rescans, no parser/binder/checker, no Unicode identifiers/escapes, no cooked token values).
 - **Measurement limits**: shared host running an active `stage2` → `stage3` bootstrap (`load avg ~2.4`, `schedutil` `1.2–2.6 GHz`, though pinned to CPU `1` with tight IQRs in the 64 MiB confirmation). `large` (`8 MiB`, `r=2`) skipped full Python `REPEATS=0` dump re-parse (still verified `REPEATS=1` and cumulative `REPEATS=2`). `ru_maxrss` is underreported on short-lived static runs (see above).
+
+---
+
+## 3. Final `build/rattle` (Stage 4 == Stage 5) `-O3` run — `build/rts-o3`
+
+Full bootstrap exited `0` and verified Stage 4 and Stage 5 are equal byte-for-byte
+(`.tools/bootstrap.log`: `Stages 4 and 5 are equal. The compiler is build/rattle, and no theorem covers it.`).
+Prior Stage 2 artifacts were preserved under `build/rts-o3-stage2`,
+`build/rts-o3-stage2.meta`, and `build/bench-o3-stage2-results.json` before rebuilding.
+
+### Compiler & build verification
+
+- **Repo commit**: `1ac605be7516d1a66bc509e59f2de800bd77f87b`
+- **Rattle revision**: `3237c1496bb7566637d2bacf51c67d8c984d4e56`
+- **Bootstrap timeline** (`.tools/bootstrap.log`, ~4h 35m total): Stage 0 `antt` `20:20:03`, Stage 1 `bootstrap` `22:42:29` (`110,821,376` B), Stage 2 `rattle` `23:48:03` (`133,769,472` B), Stage 3 `rattle` `00:01:17` (`108,797,104` B), Stage 4 `rattle` `00:05:05` (`111,869,920` B), Stage 5 `rattle` `00:07:26` (`111,869,920` B), installed `build/rattle` `00:07:26` (`111,869,920` B).
+- **Final compiler SHA-256** (`build/rattle`, `stage5/rattle`, `stage4/rattle` all identical): `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`
+- **Rebuild command / flags**: `THREADS=4 ./scripts/build-o3.sh` (`build --unproved -O3 --whole-program --no-fallback --notes --crate-name rts --library-crates core,os,access,heap,global,alloc,std --threads 4 --output .../build/rts-o3`)
+- **Build time / optimizer notes**: **`elapsed_s=0.987`** (`987 ms`, **29.1× faster** than Stage 2's `28.687 s`), `compiler_stage=stage5-installed`, `o3_declined_note=none` (zero retries under `--no-fallback`).
+- **Stage 2 vs final binary comparison**: **byte-for-byte identical** (`cmp -s` equal, `208,136` B, static-pie ELF x86-64, not stripped, `BuildID[xxHash]=ed5c59e493f5c812`, `sha256: bacee8e068f0be48d190a5b2be24cd8464bf99e7b1982a6f3d5f0fe6b7139198`).
+- **Metadata**: `build/rts-o3.meta`; logs: `.tools/build-o3-final.log`, `.tools/bench-o3-final.log`.
+
+### Environment, correctness & arena safety (bootstrap idle)
+
+- **Host**: `Linux-7.3.6-17-omarchy-x86_64-with-glibc2.44`, `Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz` (pinned CPU `1`), Python `3.14.10`, `rss_source=c_wait4_shim` (parent RSS `43,552 KiB`).
+- **Bootstrap / load**: no bootstrap processes running; load average `2.91, 3.29, 2.80` before and `3.02, 3.29, 2.81` after (other host background load remained).
+- **Exact benchmark command**: `JSON_OUT=build/bench-o3-final.json ./bench/run-o3.sh` (1 warmup, 7 trials, 16 MiB/run, rotated engine order, pinned CPU `1`).
+- **Differential checks**: `tests/differential.py --compiler build/rts-o3`: **PASS** (`13 fixtures, 0 failures`, `Checked 3 unsupported inputs`); 3-way scanner differential (`tests/fixtures/*.ts` + `bench/corpus/*.ts`): **PASS (19/19)**; all warmup/trial cumulative checksums matched.
+- **Repeated-scan arena check** (`bench/corpus/arena_alloc.ts`):
+  - `tsrs`: r=1 `2,732 KiB` (`1.25 ms`), r=100 `2,680 KiB` (`9.51 ms`), r=1000 `2,744 KiB` (`85.21 ms`), delta `+12 KiB`
+  - `host`: r=1 `2,076 KiB` (`1.06 ms`), r=100 `2,060 KiB` (`3.89 ms`), r=1000 `2,204 KiB` (`29.53 ms`), delta `+128 KiB`
+  - `rattle-o3`: r=1 `484 KiB` (`0.53 ms`), r=100 `536 KiB` (`3.49 ms`), r=1000 `516 KiB` (`30.00 ms`), delta `+32 KiB`
+
+### 6-workload 3-way results (Final `build/rattle` `-O3`, 16 MiB/run, 1+7 trials)
+
+Source: `build/bench-o3-final.json` (local untracked artifact).
+
+| Workload | File / repeats / tokens | Engine | MiB/s med [min, max] (IQR) | Mtok/s | Wall ms med | CPU ms (u/s) | Peak RSS MiB med (max) [KiB] | vs `tsrs` | vs `host` | vs Stage 0 | vs Stage 2 `-O3` |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `small` (mixed LF) | 64.1 KiB, r=256, 14,755 tok/pass | `tsrs` | 206.2 [204.9, 208.1] (1.8) | 48.63 | 77.68 | 77.21 (76.6/1.0) | 2.66 (2.71) [2,728] | 1.00x | 0.97x | — | — |
+| | | `rattle-o3` | 199.1 [197.4, 200.1] (2.0) | 46.95 | 80.46 | 79.95 (79.7/0.0) | 0.50 (0.53) [512] | 0.97x | 0.94x | 50.5x | 1.00x |
+| | | `host` | 212.2 [210.1, 213.6] (0.8) | 50.03 | 75.50 | 75.01 (74.9/0.0) | 2.16 (2.20) [2,208] | 1.03x | 1.00x | — | — |
+| `medium` (mixed LF) | 1,024.1 KiB, r=16, 232,588 tok/pass | `tsrs` | 210.1 [205.0, 211.6] (1.9) | 48.87 | 76.16 | 75.64 (74.5/1.0) | 3.75 (3.81) [3,844] | 1.00x | 0.99x | — | — |
+| | | `rattle-o3` | 201.7 [199.5, 202.6] (2.5) | 46.90 | 79.35 | 78.88 (78.7/1.0) | 1.09 (1.09) [1,120] | 0.96x | 0.95x | 51.5x | 1.00x |
+| | | `host` | 213.3 [205.9, 214.2] (3.0) | 49.60 | 75.03 | 74.55 (73.4/2.0) | 3.05 (3.24) [3,124] | 1.02x | 1.00x | — | — |
+| `large` (mixed LF) | 8,192.5 KiB, r=2, 1,840,584 tok/pass | `tsrs` | 198.3 [196.1, 201.7] (3.8) | 45.62 | 80.69 | 80.13 (74.5/5.0) | 10.75 (10.79) [11,004] | 1.00x | 0.98x | — | — |
+| | | `rattle-o3` | 192.0 [112.2, 192.7] (2.3) | 44.17 | 83.34 | 82.78 (77.7/5.0) | 7.88 (8.09) [8,064] | 0.97x | 0.95x | 55.7x | 0.99x |
+| | | `host` | 202.0 [176.9, 203.4] (3.6) | 46.48 | 79.20 | 78.68 (73.1/6.0) | 10.04 (10.24) [10,276] | 1.02x | 1.00x | — | — |
+| `comment_heavy` (LF) | 2,048.0 KiB, r=8, 35,119 tok/pass | `tsrs` | 672.0 [644.9, 674.1] (19.1) | 11.80 | 23.81 | 23.49 (21.8/2.0) | 4.62 (4.66) [4,736] | 1.00x | 1.20x | — | — |
+| | | `rattle-o3` | 563.2 [560.1, 565.3] (4.5) | 9.89 | 28.41 | 28.07 (27.1/1.0) | 1.97 (1.97) [2,016]\* | 0.84x | 1.00x | 58.9x | 1.00x |
+| | | `host` | 561.5 [559.5, 561.8] (1.0) | 9.86 | 28.50 | 28.20 (26.3/1.9) | 3.93 (4.11) [4,020] | 0.84x | 1.00x | — | — |
+| `identifier_keyword` (LF) | 2,048.5 KiB, r=8, 426,132 tok/pass | `tsrs` | 250.6 [247.1, 251.2] (3.8) | 53.37 | 63.88 | 63.44 (62.2/2.0) | 4.62 (4.70) [4,736] | 1.00x | 1.06x | — | — |
+| | | `rattle-o3` | 136.9 [127.7, 159.5] (16.7) | 29.17 | 116.87 | 116.16 (114.7/1.0) | 1.97 (1.97) [2,016]\* | 0.55x | 0.58x | 32.9x | 1.06x |
+| | | `host` | 235.4 [234.6, 237.0] (1.0) | 50.14 | 67.99 | 67.44 (65.5/2.0) | 3.91 (3.93) [4,008] | 0.94x | 1.00x | — | — |
+| `crlf` (mixed CRLF) | 2,048.3 KiB, r=8, 449,831 tok/pass | `tsrs` | 212.3 [202.3, 214.8] (3.2) | 47.73 | 75.39 | 74.87 (72.8/2.0) | 4.64 (4.66) [4,748] | 1.00x | 0.98x | — | — |
+| | | `rattle-o3` | 201.9 [197.0, 203.0] (2.2) | 45.41 | 79.25 | 78.69 (77.7/1.0) | 1.97 (1.97) [2,016]\* | 0.95x | 0.94x | 51.4x | 1.00x |
+| | | `host` | 215.5 [212.8, 217.5] (1.8) | 48.47 | 74.25 | 73.66 (71.9/2.0) | 3.93 (4.11) [4,020] | 1.02x | 1.00x | — | — |
+
+\*Reported `ru_maxrss` is below the 2 MiB input file size (deferred Linux split-RSS accounting; see Section 2 anomaly note). Note also `rattle-o3` had one low outlier on `large` (`112.2 MiB/s` min, IQR `2.3`) and `identifier_keyword` showed the same bimodal 16 MiB spread (`[130.6, 137.6, 147.3, 130.6, 136.9, 127.7, 159.5] MiB/s`, IQR `16.7`; see Section 2's 64 MiB confirmation at `129.4 MiB/s`, IQR `1.7`).
+
+### Summary & caveats (Final `build/rattle` `-O3`)
+
+- **Determinism & compile speed**: final `build/rattle` reproduces the exact same `208,136` B binary as Stage 2 (`bacee8e068f0`) in **`0.987 s`** (vs `28.687 s` with Stage 2, **29.1× faster**), with `o3_declined_note=none` and zero `--no-fallback` retries.
+- **Throughput**: matches Stage 2 `-O3` (`0.99x–1.00x` on 5 workloads, `1.06x` median on noisy 16 MiB `identifier_keyword`), hits **`32.9x–58.9x` vs Stage 0**, sits within **3–5% of `tsrs`** and **5–6% of `host`** on `small`/`medium`/`large`/`crlf`, matches `host` on `comment_heavy` (`563.2` vs `561.5 MiB/s`, `0.84x` `tsrs`), and trails on `identifier_keyword` (`0.55x` `tsrs`, `0.58x` `host`; 64 MiB confirm in Section 2 is `0.50x`/`0.54x`).
+- **Caveats**: `--unproved` build (no Rattle proof verdict); plain skip-trivia ASCII subset only (no rescans/Unicode/parser); `large` skipped full Python `REPEATS=0` dump re-parse (still verified `REPEATS=1` and `REPEATS=2` checksums); `ru_maxrss` underreports short static-pie runs due to deferred split-RSS accounting; non-zero host load average (`~2.9–3.0`) remained after bootstrap exited.
