@@ -1,15 +1,14 @@
 #![dialect(Rust)]
 
-use std::process::ExitCode;
+mod scanner;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Word,
-    Number,
-    String,
-    Symbol,
-    End,
-}
+use scanner::{
+    Kind, Scanner, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING,
+    FLAG_CONTAINS_ESCAPE, FLAG_CONTAINS_LEADING_ZERO, FLAG_CONTAINS_SEPARATOR,
+    FLAG_HEX_SPECIFIER, FLAG_OCTAL, FLAG_OCTAL_SPECIFIER, FLAG_SCIENTIFIC,
+    FLAG_UNTERMINATED,
+};
+use std::process::ExitCode;
 
 #[derive(Clone, Copy)]
 struct Token<'a> {
@@ -19,95 +18,136 @@ struct Token<'a> {
     column: usize,
 }
 
+impl<'a> Token<'a> {
+    fn is_word(&self) -> bool {
+        self.kind == Kind::Identifier || self.kind as u8 >= Kind::BreakKeyword as u8
+    }
+}
+
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
     std::process::exit(1)
 }
 
+fn advance_line_col(
+    bytes: &[u8],
+    pos: &mut usize,
+    line: &mut usize,
+    line_start: &mut usize,
+    target: usize,
+) {
+    let limit = if target < bytes.len() { target } else { bytes.len() };
+    while *pos < limit {
+        let b = bytes[*pos];
+        if b == b'\n' || b == b'\r' {
+            *pos += 1;
+            if b == b'\r' && *pos < limit && bytes[*pos] == b'\n' {
+                *pos += 1;
+            }
+            *line += 1;
+            *line_start = *pos;
+        } else {
+            *pos += 1;
+        }
+    }
+}
+
 fn lex(source: &str) -> Vec<Token<'_>> {
     let bytes = source.as_bytes();
+    let mut scanner = Scanner::new(source);
     let mut tokens = Vec::new();
-    let mut i = 0;
-    let mut line = 1;
-    let mut start = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'\n' || c == b'\r' {
-            i += 1;
-            if c == b'\r' && bytes.get(i) == Some(&b'\n') {
-                i += 1;
-            }
-            line += 1;
-            start = i;
-            continue;
+    let mut cursor = 0usize;
+    let mut line = 1usize;
+    let mut line_start = 0usize;
+    loop {
+        let mut kind = scanner.scan();
+        if let Some(err) = scanner.error() {
+            let (err_line, err_col) = scanner::line_and_column(bytes, err.pos as usize);
+            unsupported(err_line, err_col, err.reason);
         }
-        if c == b' ' || c == b'\t' {
-            i += 1;
-            continue;
+        if kind == Kind::GreaterThanToken {
+            kind = scanner.re_scan_greater_than_token();
         }
-        let from = i;
-        let column = i - start + 1;
-        i += 1;
-        let kind = if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            Kind::Word
-        } else if c.is_ascii_digit() {
-            if c == b'0' && i < bytes.len() && bytes[i].is_ascii_digit() {
-                unsupported(line, column, "leading zero");
-            }
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
+        let start = scanner.token_start() as usize;
+        let end = scanner.token_end() as usize;
+        advance_line_col(bytes, &mut cursor, &mut line, &mut line_start, start);
+        let column = start - line_start + 1;
+        if kind == Kind::EndOfFile {
+            tokens.push(Token {
+                kind: Kind::EndOfFile,
+                text: "",
+                line,
+                column,
+            });
+            break;
+        }
+        let flags = scanner.token_flags();
+        match kind {
+            Kind::NumericLiteral => {
+                if flags & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO) != 0 {
+                    unsupported(line, column, "leading zero");
+                }
+                if flags
+                    & (FLAG_HEX_SPECIFIER
+                        | FLAG_BINARY_SPECIFIER
+                        | FLAG_OCTAL_SPECIFIER
+                        | FLAG_CONTAINS_SEPARATOR
+                        | FLAG_SCIENTIFIC)
+                    != 0
+                    || bytes[start] == b'.'
+                    || bytes[end - 1] == b'.'
+                {
+                    unsupported(line, column, "unsupported numeric literal");
                 }
             }
-            Kind::Number
-        } else if c == b'"' || c == b'\'' {
-            while i < bytes.len() && bytes[i] != c {
-                if bytes[i] == b'\\' || !bytes[i].is_ascii_graphic() && bytes[i] != b' ' {
+            Kind::BigIntLiteral => unsupported(line, column, "bigint literal"),
+            Kind::StringLiteral => {
+                if flags & (FLAG_CONTAINS_ESCAPE | FLAG_CONTAINS_CONTROL_IN_STRING) != 0 {
                     unsupported(line, column, "only simple ASCII strings");
                 }
-                i += 1;
-            }
-            if i == bytes.len() {
-                unsupported(line, column, "unterminated string");
-            }
-            i += 1;
-            Kind::String
-        } else {
-            if !b"(){}:;,.=+-*/%<>!".contains(&c) {
-                unsupported(line, column, "character outside grammar");
-            }
-            if b"=<>!".contains(&c) && bytes.get(i) == Some(&b'=') {
-                i += 1;
-                if (c == b'=' || c == b'!') && bytes.get(i) == Some(&b'=') {
-                    i += 1;
+                if flags & FLAG_UNTERMINATED != 0 {
+                    unsupported(line, column, "unterminated string");
                 }
-            } else if (c == b'-' || c == b'+') && bytes.get(i) == Some(&c) {
+            }
+            Kind::PlusPlusToken | Kind::MinusMinusToken => {
                 unsupported(line, column, "increment or decrement");
             }
-            Kind::Symbol
-        };
+            Kind::OpenParenToken
+            | Kind::CloseParenToken
+            | Kind::OpenBraceToken
+            | Kind::CloseBraceToken
+            | Kind::ColonToken
+            | Kind::SemicolonToken
+            | Kind::CommaToken
+            | Kind::DotToken
+            | Kind::EqualsToken
+            | Kind::EqualsEqualsToken
+            | Kind::EqualsEqualsEqualsToken
+            | Kind::ExclamationToken
+            | Kind::ExclamationEqualsToken
+            | Kind::ExclamationEqualsEqualsToken
+            | Kind::LessThanToken
+            | Kind::LessThanEqualsToken
+            | Kind::GreaterThanToken
+            | Kind::GreaterThanEqualsToken
+            | Kind::PlusToken
+            | Kind::MinusToken
+            | Kind::AsteriskToken
+            | Kind::SlashToken
+            | Kind::PercentToken => {}
+            _ => {
+                if kind != Kind::Identifier && (kind as u8) < (Kind::BreakKeyword as u8) {
+                    unsupported(line, column, "character outside grammar");
+                }
+            }
+        }
         tokens.push(Token {
             kind,
-            text: &source[from..i],
+            text: scanner.token_text(),
             line,
             column,
         });
     }
-    tokens.push(Token {
-        kind: Kind::End,
-        text: "",
-        line,
-        column: i - start + 1,
-    });
     tokens
 }
 
@@ -162,7 +202,7 @@ impl<'a> Compiler<'a> {
 
     fn take(&mut self) -> Token<'a> {
         let t = self.peek();
-        if t.kind == Kind::End {
+        if t.kind == Kind::EndOfFile {
             unsupported(t.line, t.column, "unexpected end of file");
         }
         self.pos += 1;
@@ -186,8 +226,7 @@ impl<'a> Compiler<'a> {
 
     fn identifier(&mut self) -> Token<'a> {
         let t = self.take();
-        let reserved = "break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield";
-        if t.kind != Kind::Word || reserved.split_whitespace().any(|w| w == t.text) {
+        if !t.is_word() || scanner::is_reserved_word(t.kind) {
             unsupported(t.line, t.column, "expected identifier");
         }
         t
@@ -323,9 +362,9 @@ impl<'a> Compiler<'a> {
         if self.eat("true") || self.eat("false") {
             return Type::Boolean;
         }
-        if t.kind == Kind::String || t.kind == Kind::Number {
+        if t.kind == Kind::StringLiteral || t.kind == Kind::NumericLiteral {
             self.take();
-            return if t.kind == Kind::String {
+            return if t.kind == Kind::StringLiteral {
                 Type::String
             } else {
                 Type::Number
@@ -387,7 +426,7 @@ impl<'a> Compiler<'a> {
 
     // Collect signatures before checking expressions so annotated calls may precede definitions.
     fn signatures(&mut self) {
-        while self.peek().kind != Kind::End {
+        while self.peek().kind != Kind::EndOfFile {
             if !self.eat("function") {
                 self.take();
                 continue;
@@ -494,7 +533,7 @@ impl<'a> Compiler<'a> {
             self.expression(1);
         }
         if !self.eat(";")
-            && self.peek().kind != Kind::End
+            && self.peek().kind != Kind::EndOfFile
             && self.tokens[self.pos - 1].line == self.peek().line
         {
             self.expect(";");
@@ -505,7 +544,7 @@ impl<'a> Compiler<'a> {
     fn compile(&mut self) -> ExitCode {
         self.signatures();
         let mut id = 0;
-        while self.peek().kind != Kind::End {
+        while self.peek().kind != Kind::EndOfFile {
             if self.peek().text == "function" {
                 self.function(id);
                 id += 1;
@@ -522,10 +561,93 @@ impl<'a> Compiler<'a> {
     }
 }
 
+fn parse_repeats(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        value = value.checked_mul(10)?.checked_add(digit)?;
+    }
+    Some(value)
+}
+
+fn scan_bench(source: &str, repeats: u64) -> ExitCode {
+    let bytes = source.as_bytes();
+    if repeats == 0 {
+        let mut scanner = Scanner::new(source);
+        loop {
+            let kind = scanner.scan();
+            if let Some(err) = scanner.error() {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+            if kind == Kind::EndOfFile {
+                break;
+            }
+            println!(
+                "{} {} {}",
+                kind as u8,
+                scanner.token_start(),
+                scanner.token_end()
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    let mut total = 0u64;
+    let mut checksum = 0u64;
+    let mut iter = 0u64;
+    while iter < repeats {
+        let mut scanner = Scanner::new(source);
+        loop {
+            let kind = scanner.scan();
+            if let Some(err) = scanner.error() {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+            if kind == Kind::EndOfFile {
+                break;
+            }
+            total = total.wrapping_add(1);
+            checksum = checksum
+                .wrapping_mul(31)
+                .wrapping_add(kind as u8 as u64)
+                .wrapping_mul(31)
+                .wrapping_add(scanner.token_start() as u64)
+                .wrapping_mul(31)
+                .wrapping_add(scanner.token_end() as u64);
+        }
+        iter += 1;
+    }
+    println!("{} {}", total, checksum);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 {
+        let Some(repeats) = parse_repeats(args[2].as_str()) else {
+            eprintln!("usage: rts FILE.ts [REPEATS]");
+            return ExitCode::FAILURE;
+        };
+        let source = match std::fs::read_to_string(args[1].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[1]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return scan_bench(&source, repeats);
+    }
     if args.len() != 2 || !args[1].ends_with(".ts") {
-        eprintln!("usage: rts FILE.ts");
+        eprintln!("usage: rts FILE.ts [REPEATS]");
         return ExitCode::FAILURE;
     }
     let source = match std::fs::read_to_string(args[1].as_str()) {
