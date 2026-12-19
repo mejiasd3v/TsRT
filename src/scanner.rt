@@ -332,6 +332,42 @@ const ASCII_IDENT_PART: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+// Maps unconditional single-byte tokens to their Kind; Kind::Unknown otherwise.
+const SINGLE_CHAR_TOKEN: [Kind; 256] = [
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::OpenParenToken, Kind::CloseParenToken, Kind::Unknown, Kind::Unknown, Kind::CommaToken, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::ColonToken, Kind::SemicolonToken, Kind::Unknown, Kind::Unknown, Kind::GreaterThanToken, Kind::Unknown,
+    Kind::AtToken, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::OpenBracketToken, Kind::Unknown, Kind::CloseBracketToken, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::OpenBraceToken, Kind::Unknown, Kind::CloseBraceToken, Kind::TildeToken, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+    Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown, Kind::Unknown,
+];
+
 const HEX_DIGIT: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -403,9 +439,9 @@ fn is_hex_digit(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn is_line_separator_utf8(bytes: &[u8], pos: usize, end: usize) -> bool {
+fn is_line_separator_utf8(bytes: &[u8], pos: usize) -> bool {
     bytes[pos] == 0xE2
-        && pos + 2 < end
+        && pos + 2 < bytes.len()
         && bytes[pos + 1] == 0x80
         && (bytes[pos + 2] == 0xA8 || bytes[pos + 2] == 0xA9)
 }
@@ -434,7 +470,6 @@ pub fn line_and_column(bytes: &[u8], pos: usize) -> (usize, usize) {
 pub struct Scanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
-    end: usize,
     pos: usize,
     full_start_pos: usize,
     token_start: usize,
@@ -445,21 +480,21 @@ pub struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     pub fn new(text: &'a str) -> Scanner<'a> {
-        let bytes = text.as_bytes();
-        let mut error = None;
-        let end = if bytes.len() > u32::MAX as usize {
-            error = Some(ScanError {
-                pos: 0,
-                reason: "source exceeds u32 byte limit",
-            });
-            0
+        let raw = text.as_bytes();
+        let (bytes, error) = if raw.len() > u32::MAX as usize {
+            (
+                &raw[0..0],
+                Some(ScanError {
+                    pos: 0,
+                    reason: "source exceeds u32 byte limit",
+                }),
+            )
         } else {
-            bytes.len()
+            (raw, None)
         };
         Scanner {
             text,
             bytes,
-            end,
             pos: 0,
             full_start_pos: 0,
             token_start: 0,
@@ -509,15 +544,18 @@ impl<'a> Scanner<'a> {
     #[inline(always)]
     fn byte_at(&self, offset: usize) -> u8 {
         let idx = self.pos + offset;
-        if idx < self.end { self.bytes[idx] } else { 0 }
+        let bytes = self.bytes;
+        if idx < bytes.len() { bytes[idx] } else { 0 }
     }
 
     #[inline(always)]
     fn has_byte_at(&self, offset: usize, expected: u8) -> bool {
         let idx = self.pos + offset;
-        idx < self.end && self.bytes[idx] == expected
+        let bytes = self.bytes;
+        idx < bytes.len() && bytes[idx] == expected
     }
 
+    #[inline(never)]
     fn set_error(&mut self, pos: usize, reason: &'static str) -> Kind {
         self.error = Some(ScanError {
             pos: pos as u32,
@@ -531,310 +569,291 @@ impl<'a> Scanner<'a> {
 
     /// Plain scan with `skip_trivia = true`, Standard language variant, and no rescans
     /// (for example, `>` is always returned as a single `GreaterThanToken`).
+    #[inline(always)]
     pub fn scan(&mut self) -> Kind {
         if self.error.is_some() {
             self.token = Kind::Unknown;
             return Kind::Unknown;
         }
-        self.full_start_pos = self.pos;
-        self.token_flags = FLAG_NONE;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        self.full_start_pos = pos;
+        let mut flags = FLAG_NONE;
         loop {
-            let mut pos = self.pos;
-            let bytes = self.bytes;
-            let end = self.end;
             let byte = loop {
-                if pos >= end {
+                if pos >= len {
                     self.pos = pos;
                     self.token_start = pos;
+                    self.token_flags = flags;
                     self.token = Kind::EndOfFile;
                     return Kind::EndOfFile;
                 }
                 let b = bytes[pos];
-                match b {
-                    b' ' | b'\t' | 0x0B | 0x0C => {}
-                    b'\r' | b'\n' => self.token_flags |= FLAG_PRECEDING_LINE_BREAK,
-                    0xE2 => {
-                        if is_line_separator_utf8(bytes, pos, end) {
-                            self.token_flags |= FLAG_PRECEDING_LINE_BREAK;
-                            pos += 3;
-                            continue;
-                        }
-                        break b;
-                    }
-                    _ => break b,
+                if b == b' ' {
+                    pos += 1;
+                    continue;
                 }
-                pos += 1;
+                if b > b' ' && b < 0x80 {
+                    break b;
+                }
+                if b == b'\n' || b == b'\r' {
+                    flags |= FLAG_PRECEDING_LINE_BREAK;
+                    pos += 1;
+                    continue;
+                }
+                if b == b'\t' || b == 0x0B || b == 0x0C {
+                    pos += 1;
+                    continue;
+                }
+                if b == 0xE2 && is_line_separator_utf8(bytes, pos) {
+                    flags |= FLAG_PRECEDING_LINE_BREAK;
+                    pos += 3;
+                    continue;
+                }
+                break b;
             };
             self.pos = pos;
             self.token_start = pos;
+            self.token_flags = flags;
 
-            let token = match byte {
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => self.scan_identifier(),
-                b'0'..=b'9' => self.scan_byte_number(byte),
-                b'"' | b'\'' => self.scan_string(byte),
-                b'(' => {
-                    self.pos = pos + 1;
-                    Kind::OpenParenToken
-                }
-                b')' => {
-                    self.pos = pos + 1;
-                    Kind::CloseParenToken
-                }
-                b'{' => {
-                    self.pos = pos + 1;
-                    Kind::OpenBraceToken
-                }
-                b'}' => {
-                    self.pos = pos + 1;
-                    Kind::CloseBraceToken
-                }
-                b'[' => {
-                    self.pos = pos + 1;
-                    Kind::OpenBracketToken
-                }
-                b']' => {
-                    self.pos = pos + 1;
-                    Kind::CloseBracketToken
-                }
-                b',' => {
-                    self.pos = pos + 1;
-                    Kind::CommaToken
-                }
-                b';' => {
-                    self.pos = pos + 1;
-                    Kind::SemicolonToken
-                }
-                b':' => {
-                    self.pos = pos + 1;
-                    Kind::ColonToken
-                }
-                b'~' => {
-                    self.pos = pos + 1;
-                    Kind::TildeToken
-                }
-                b'@' => {
-                    self.pos = pos + 1;
-                    Kind::AtToken
-                }
-                b'!' => {
-                    if self.has_byte_at(1, b'=') {
-                        if self.has_byte_at(2, b'=') {
-                            self.pos = pos + 3;
-                            Kind::ExclamationEqualsEqualsToken
-                        } else {
-                            self.pos = pos + 2;
-                            Kind::ExclamationEqualsToken
-                        }
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::ExclamationToken
-                    }
-                }
-                b'%' => {
-                    if self.has_byte_at(1, b'=') {
-                        self.pos = pos + 2;
-                        Kind::PercentEqualsToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::PercentToken
-                    }
-                }
-                b'&' => {
-                    let next = self.byte_at(1);
-                    if next == b'&' {
-                        if self.has_byte_at(2, b'=') {
-                            self.pos = pos + 3;
-                            Kind::AmpersandAmpersandEqualsToken
-                        } else {
-                            self.pos = pos + 2;
-                            Kind::AmpersandAmpersandToken
-                        }
-                    } else if next == b'=' {
-                        self.pos = pos + 2;
-                        Kind::AmpersandEqualsToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::AmpersandToken
-                    }
-                }
-                b'*' => {
-                    let next = self.byte_at(1);
-                    if next == b'=' {
-                        self.pos = pos + 2;
-                        Kind::AsteriskEqualsToken
-                    } else if next == b'*' {
-                        if self.has_byte_at(2, b'=') {
-                            self.pos = pos + 3;
-                            Kind::AsteriskAsteriskEqualsToken
-                        } else {
-                            self.pos = pos + 2;
-                            Kind::AsteriskAsteriskToken
-                        }
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::AsteriskToken
-                    }
-                }
-                b'+' => {
-                    let next = self.byte_at(1);
-                    if next == b'=' {
-                        self.pos = pos + 2;
-                        Kind::PlusEqualsToken
-                    } else if next == b'+' {
-                        self.pos = pos + 2;
-                        Kind::PlusPlusToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::PlusToken
-                    }
-                }
-                b'-' => {
-                    let next = self.byte_at(1);
-                    if next == b'=' {
-                        self.pos = pos + 2;
-                        Kind::MinusEqualsToken
-                    } else if next == b'-' {
-                        self.pos = pos + 2;
-                        Kind::MinusMinusToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::MinusToken
-                    }
-                }
-                b'.' => {
-                    let next = self.byte_at(1);
-                    if next >= b'0' && next <= b'9' {
-                        self.scan_number()
-                    } else if next == b'.' && self.has_byte_at(2, b'.') {
+            if byte >= b'a' && byte <= b'z' {
+                let token = self.scan_ident_from(bytes, pos);
+                self.token = token;
+                return token;
+            }
+            let sc = SINGLE_CHAR_TOKEN[byte as usize];
+            if sc != Kind::Unknown {
+                self.pos = pos + 1;
+                self.token = sc;
+                return sc;
+            }
+            let token = self.scan_non_fast(byte);
+            if token == Kind::Unknown && self.error.is_none() {
+                pos = self.pos;
+                flags = self.token_flags;
+                continue;
+            }
+            self.token = token;
+            return token;
+        }
+    }
+
+    // Handles everything outside lowercase-start identifiers and unconditional single-char tokens.
+    // Returns Kind::Unknown with self.error == None to signal skipped slash trivia or shebang.
+    #[inline(never)]
+    fn scan_non_fast(&mut self, byte: u8) -> Kind {
+        let pos = self.pos;
+        match byte {
+            b'A'..=b'Z' | b'_' | b'$' => self.scan_ident_from(self.bytes, pos),
+            b'0'..=b'9' => self.scan_byte_number(byte),
+            b'"' | b'\'' => self.scan_string(byte),
+            b'!' => {
+                if self.has_byte_at(1, b'=') {
+                    if self.has_byte_at(2, b'=') {
                         self.pos = pos + 3;
-                        Kind::DotDotDotToken
+                        Kind::ExclamationEqualsEqualsToken
                     } else {
-                        self.pos = pos + 1;
-                        Kind::DotToken
-                    }
-                }
-                b'/' => {
-                    if self.scan_slash_trivia() {
-                        if self.error.is_some() {
-                            self.token = Kind::Unknown;
-                            return Kind::Unknown;
-                        }
-                        continue;
-                    }
-                    if self.has_byte_at(1, b'=') {
                         self.pos = pos + 2;
-                        Kind::SlashEqualsToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::SlashToken
+                        Kind::ExclamationEqualsToken
                     }
-                }
-                b'<' => {
-                    if self.has_byte_at(1, b'<') {
-                        if self.has_byte_at(2, b'=') {
-                            self.pos = pos + 3;
-                            Kind::LessThanLessThanEqualsToken
-                        } else {
-                            self.pos = pos + 2;
-                            Kind::LessThanLessThanToken
-                        }
-                    } else if self.has_byte_at(1, b'=') {
-                        self.pos = pos + 2;
-                        Kind::LessThanEqualsToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::LessThanToken
-                    }
-                }
-                b'=' => {
-                    if self.has_byte_at(1, b'=') {
-                        if self.has_byte_at(2, b'=') {
-                            self.pos = pos + 3;
-                            Kind::EqualsEqualsEqualsToken
-                        } else {
-                            self.pos = pos + 2;
-                            Kind::EqualsEqualsToken
-                        }
-                    } else if self.has_byte_at(1, b'>') {
-                        self.pos = pos + 2;
-                        Kind::EqualsGreaterThanToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::EqualsToken
-                    }
-                }
-                b'>' => {
+                } else {
                     self.pos = pos + 1;
-                    Kind::GreaterThanToken
+                    Kind::ExclamationToken
                 }
-                b'?' => {
-                    if self.has_byte_at(1, b'.') {
-                        let after = self.byte_at(2);
-                        if !(after >= b'0' && after <= b'9') {
-                            self.pos = pos + 2;
-                            Kind::QuestionDotToken
-                        } else {
-                            self.pos = pos + 1;
-                            Kind::QuestionToken
-                        }
-                    } else if self.has_byte_at(1, b'?') {
-                        if self.has_byte_at(2, b'=') {
-                            self.pos = pos + 3;
-                            Kind::QuestionQuestionEqualsToken
-                        } else {
-                            self.pos = pos + 2;
-                            Kind::QuestionQuestionToken
-                        }
+            }
+            b'%' => {
+                if self.has_byte_at(1, b'=') {
+                    self.pos = pos + 2;
+                    Kind::PercentEqualsToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::PercentToken
+                }
+            }
+            b'&' => {
+                let next = self.byte_at(1);
+                if next == b'&' {
+                    if self.has_byte_at(2, b'=') {
+                        self.pos = pos + 3;
+                        Kind::AmpersandAmpersandEqualsToken
+                    } else {
+                        self.pos = pos + 2;
+                        Kind::AmpersandAmpersandToken
+                    }
+                } else if next == b'=' {
+                    self.pos = pos + 2;
+                    Kind::AmpersandEqualsToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::AmpersandToken
+                }
+            }
+            b'*' => {
+                let next = self.byte_at(1);
+                if next == b'=' {
+                    self.pos = pos + 2;
+                    Kind::AsteriskEqualsToken
+                } else if next == b'*' {
+                    if self.has_byte_at(2, b'=') {
+                        self.pos = pos + 3;
+                        Kind::AsteriskAsteriskEqualsToken
+                    } else {
+                        self.pos = pos + 2;
+                        Kind::AsteriskAsteriskToken
+                    }
+                } else {
+                    self.pos = pos + 1;
+                    Kind::AsteriskToken
+                }
+            }
+            b'+' => {
+                let next = self.byte_at(1);
+                if next == b'=' {
+                    self.pos = pos + 2;
+                    Kind::PlusEqualsToken
+                } else if next == b'+' {
+                    self.pos = pos + 2;
+                    Kind::PlusPlusToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::PlusToken
+                }
+            }
+            b'-' => {
+                let next = self.byte_at(1);
+                if next == b'=' {
+                    self.pos = pos + 2;
+                    Kind::MinusEqualsToken
+                } else if next == b'-' {
+                    self.pos = pos + 2;
+                    Kind::MinusMinusToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::MinusToken
+                }
+            }
+            b'.' => {
+                let next = self.byte_at(1);
+                if next >= b'0' && next <= b'9' {
+                    self.scan_number()
+                } else if next == b'.' && self.has_byte_at(2, b'.') {
+                    self.pos = pos + 3;
+                    Kind::DotDotDotToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::DotToken
+                }
+            }
+            b'/' => {
+                if self.scan_slash_trivia() {
+                    return Kind::Unknown;
+                }
+                if self.has_byte_at(1, b'=') {
+                    self.pos = pos + 2;
+                    Kind::SlashEqualsToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::SlashToken
+                }
+            }
+            b'<' => {
+                if self.has_byte_at(1, b'<') {
+                    if self.has_byte_at(2, b'=') {
+                        self.pos = pos + 3;
+                        Kind::LessThanLessThanEqualsToken
+                    } else {
+                        self.pos = pos + 2;
+                        Kind::LessThanLessThanToken
+                    }
+                } else if self.has_byte_at(1, b'=') {
+                    self.pos = pos + 2;
+                    Kind::LessThanEqualsToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::LessThanToken
+                }
+            }
+            b'=' => {
+                if self.has_byte_at(1, b'=') {
+                    if self.has_byte_at(2, b'=') {
+                        self.pos = pos + 3;
+                        Kind::EqualsEqualsEqualsToken
+                    } else {
+                        self.pos = pos + 2;
+                        Kind::EqualsEqualsToken
+                    }
+                } else if self.has_byte_at(1, b'>') {
+                    self.pos = pos + 2;
+                    Kind::EqualsGreaterThanToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::EqualsToken
+                }
+            }
+            b'?' => {
+                if self.has_byte_at(1, b'.') {
+                    let after = self.byte_at(2);
+                    if !(after >= b'0' && after <= b'9') {
+                        self.pos = pos + 2;
+                        Kind::QuestionDotToken
                     } else {
                         self.pos = pos + 1;
                         Kind::QuestionToken
                     }
-                }
-                b'^' => {
-                    if self.has_byte_at(1, b'=') {
+                } else if self.has_byte_at(1, b'?') {
+                    if self.has_byte_at(2, b'=') {
+                        self.pos = pos + 3;
+                        Kind::QuestionQuestionEqualsToken
+                    } else {
                         self.pos = pos + 2;
-                        Kind::CaretEqualsToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::CaretToken
+                        Kind::QuestionQuestionToken
                     }
+                } else {
+                    self.pos = pos + 1;
+                    Kind::QuestionToken
                 }
-                b'|' => {
-                    let next = self.byte_at(1);
-                    if next == b'|' {
-                        if self.has_byte_at(2, b'=') {
-                            self.pos = pos + 3;
-                            Kind::BarBarEqualsToken
-                        } else {
-                            self.pos = pos + 2;
-                            Kind::BarBarToken
-                        }
-                    } else if next == b'=' {
+            }
+            b'^' => {
+                if self.has_byte_at(1, b'=') {
+                    self.pos = pos + 2;
+                    Kind::CaretEqualsToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::CaretToken
+                }
+            }
+            b'|' => {
+                let next = self.byte_at(1);
+                if next == b'|' {
+                    if self.has_byte_at(2, b'=') {
+                        self.pos = pos + 3;
+                        Kind::BarBarEqualsToken
+                    } else {
                         self.pos = pos + 2;
-                        Kind::BarEqualsToken
-                    } else {
-                        self.pos = pos + 1;
-                        Kind::BarToken
+                        Kind::BarBarToken
                     }
+                } else if next == b'=' {
+                    self.pos = pos + 2;
+                    Kind::BarEqualsToken
+                } else {
+                    self.pos = pos + 1;
+                    Kind::BarToken
                 }
-                b'#' => {
-                    match self.scan_hash() {
-                        Some(kind) => kind,
-                        None => continue,
-                    }
+            }
+            b'#' => match self.scan_hash() {
+                Some(kind) => kind,
+                None => Kind::Unknown,
+            },
+            b'`' => self.set_error(pos, "template literals not supported"),
+            b'\\' => self.set_error(pos, "unicode identifier escapes not supported"),
+            _ => {
+                if byte >= 0x80 {
+                    self.set_error(pos, "non-ASCII input not supported")
+                } else {
+                    self.set_error(pos, "unsupported character")
                 }
-                b'`' => self.set_error(pos, "template literals not supported"),
-                b'\\' => self.set_error(pos, "unicode identifier escapes not supported"),
-                _ => {
-                    if byte >= 0x80 {
-                        self.set_error(pos, "non-ASCII input not supported")
-                    } else {
-                        self.set_error(pos, "unsupported character")
-                    }
-                }
-            };
-            self.token = token;
-            return token;
+            }
         }
     }
 
@@ -874,23 +893,27 @@ impl<'a> Scanner<'a> {
     #[inline(always)]
     fn scan_ascii_ident_parts(&mut self) {
         let bytes = self.bytes;
-        let end = self.end;
+        let len = bytes.len();
         let mut pos = self.pos;
-        while pos < end && ASCII_IDENT_PART[bytes[pos] as usize] == 1 {
+        while pos < len && ASCII_IDENT_PART[bytes[pos] as usize] == 1 {
             pos += 1;
         }
         self.pos = pos;
     }
 
-    fn scan_identifier(&mut self) -> Kind {
-        let start = self.pos;
-        self.pos = start + 1;
-        self.scan_ascii_ident_parts();
-        if self.pos < self.end {
-            let b = self.bytes[self.pos];
+    #[inline(always)]
+    fn scan_ident_from(&mut self, bytes: &[u8], start: usize) -> Kind {
+        let len = bytes.len();
+        let mut pos = start + 1;
+        while pos < len && ASCII_IDENT_PART[bytes[pos] as usize] == 1 {
+            pos += 1;
+        }
+        self.pos = pos;
+        if pos < len {
+            let b = bytes[pos];
             if b >= 0x80 || b == b'\\' {
                 return self.set_error(
-                    self.pos,
+                    pos,
                     if b == b'\\' {
                         "unicode identifier escapes not supported"
                     } else {
@@ -899,17 +922,18 @@ impl<'a> Scanner<'a> {
                 );
             }
         }
-        lookup_keyword(&self.bytes[start..self.pos])
+        lookup_keyword(&bytes[start..pos])
     }
 
+    #[inline(never)]
     fn scan_hash(&mut self) -> Option<Kind> {
         let start = self.pos;
         if self.has_byte_at(1, b'!') {
             if start == 0 {
                 self.pos = start + 2;
-                while self.pos < self.end {
+                while self.pos < self.bytes.len() {
                     let b = self.bytes[self.pos];
-                    if b == b'\n' || b == b'\r' || is_line_separator_utf8(self.bytes, self.pos, self.end) {
+                    if b == b'\n' || b == b'\r' || is_line_separator_utf8(self.bytes, self.pos) {
                         break;
                     }
                     self.pos += 1;
@@ -919,7 +943,7 @@ impl<'a> Scanner<'a> {
             return Some(self.set_error(start, "shebang is only valid at start of file"));
         }
         self.pos = start + 1;
-        if self.pos >= self.end {
+        if self.pos >= self.bytes.len() {
             return Some(self.set_error(start, "invalid private identifier"));
         }
         let b = self.bytes[self.pos];
@@ -938,7 +962,7 @@ impl<'a> Scanner<'a> {
         }
         self.pos += 1;
         self.scan_ascii_ident_parts();
-        if self.pos < self.end {
+        if self.pos < self.bytes.len() {
             let tail = self.bytes[self.pos];
             if tail >= 0x80 || tail == b'\\' {
                 return Some(self.set_error(
@@ -955,15 +979,16 @@ impl<'a> Scanner<'a> {
     }
 
     // Returns true if a comment was consumed (caller should continue trivia loop).
+    #[inline(never)]
     fn scan_slash_trivia(&mut self) -> bool {
         let start = self.pos;
         if self.has_byte_at(1, b'/') {
             let mut pos = start + 2;
             let bytes = self.bytes;
-            let end = self.end;
-            while pos < end {
+            let len = bytes.len();
+            while pos < len {
                 let b = bytes[pos];
-                if b == b'\n' || b == b'\r' || is_line_separator_utf8(bytes, pos, end) {
+                if b == b'\n' || b == b'\r' || is_line_separator_utf8(bytes, pos) {
                     break;
                 }
                 pos += 1;
@@ -974,11 +999,11 @@ impl<'a> Scanner<'a> {
         if self.has_byte_at(1, b'*') {
             let mut pos = start + 2;
             let bytes = self.bytes;
-            let end = self.end;
+            let len = bytes.len();
             let mut closed = false;
-            while pos < end {
+            while pos < len {
                 let b = bytes[pos];
-                if b == b'*' && pos + 1 < end && bytes[pos + 1] == b'/' {
+                if b == b'*' && pos + 1 < len && bytes[pos + 1] == b'/' {
                     pos += 2;
                     closed = true;
                     break;
@@ -988,7 +1013,7 @@ impl<'a> Scanner<'a> {
                     pos += 1;
                     continue;
                 }
-                if is_line_separator_utf8(bytes, pos, end) {
+                if is_line_separator_utf8(bytes, pos) {
                     self.token_flags |= FLAG_PRECEDING_LINE_BREAK;
                     pos += 3;
                     continue;
@@ -1005,14 +1030,15 @@ impl<'a> Scanner<'a> {
         false
     }
 
+    #[inline(never)]
     fn scan_string(&mut self, quote: u8) -> Kind {
         if quote == b'\'' {
             self.token_flags |= FLAG_SINGLE_QUOTE;
         }
         let mut pos = self.pos + 1;
         let bytes = self.bytes;
-        let end = self.end;
-        while pos < end {
+        let len = bytes.len();
+        while pos < len {
             let b = bytes[pos];
             if b == quote {
                 self.pos = pos + 1;
@@ -1053,9 +1079,9 @@ impl<'a> Scanner<'a> {
     // Returns false if EOF (sets FLAG_UNTERMINATED) or an unsupported non-ASCII escape occurred.
     fn scan_escape_sequence(&mut self) -> bool {
         let bytes = self.bytes;
-        let end = self.end;
+        let len = bytes.len();
         let mut pos = self.pos + 1;
-        if pos >= end {
+        if pos >= len {
             self.pos = pos;
             self.token_flags |= FLAG_UNTERMINATED;
             return false;
@@ -1066,15 +1092,15 @@ impl<'a> Scanner<'a> {
             b'0'..=b'7' => {
                 let mut skip_octal = false;
                 if ch == b'0' {
-                    if !(pos < end && bytes[pos] >= b'0' && bytes[pos] <= b'9') {
+                    if !(pos < len && bytes[pos] >= b'0' && bytes[pos] <= b'9') {
                         skip_octal = true;
                     }
                 }
                 if !skip_octal {
-                    if ch <= b'3' && pos < end && bytes[pos] >= b'0' && bytes[pos] <= b'7' {
+                    if ch <= b'3' && pos < len && bytes[pos] >= b'0' && bytes[pos] <= b'7' {
                         pos += 1;
                     }
-                    if pos < end && bytes[pos] >= b'0' && bytes[pos] <= b'7' {
+                    if pos < len && bytes[pos] >= b'0' && bytes[pos] <= b'7' {
                         pos += 1;
                     }
                 }
@@ -1082,31 +1108,31 @@ impl<'a> Scanner<'a> {
             b'8' | b'9' | b'b' | b't' | b'n' | b'v' | b'f' | b'r' | b'\'' | b'"' => {}
             b'x' => {
                 let mut count = 0usize;
-                while count < 2 && pos < end && is_hex_digit(bytes[pos]) {
+                while count < 2 && pos < len && is_hex_digit(bytes[pos]) {
                     pos += 1;
                     count += 1;
                 }
             }
             b'u' => {
-                if pos < end && bytes[pos] == b'{' {
+                if pos < len && bytes[pos] == b'{' {
                     pos += 1;
                     let hex_start = pos;
-                    while pos < end && is_hex_digit(bytes[pos]) {
+                    while pos < len && is_hex_digit(bytes[pos]) {
                         pos += 1;
                     }
-                    if pos > hex_start && pos < end && bytes[pos] == b'}' {
+                    if pos > hex_start && pos < len && bytes[pos] == b'}' {
                         pos += 1;
                     }
                 } else {
                     let mut count = 0usize;
-                    while count < 4 && pos < end && is_hex_digit(bytes[pos]) {
+                    while count < 4 && pos < len && is_hex_digit(bytes[pos]) {
                         pos += 1;
                         count += 1;
                     }
                 }
             }
             b'\r' => {
-                if pos < end && bytes[pos] == b'\n' {
+                if pos < len && bytes[pos] == b'\n' {
                     pos += 1;
                 }
             }
@@ -1122,6 +1148,7 @@ impl<'a> Scanner<'a> {
         true
     }
 
+    #[inline(never)]
     fn scan_byte_number(&mut self, first: u8) -> Kind {
         if first == b'0' {
             let next = self.byte_at(1);
@@ -1147,6 +1174,7 @@ impl<'a> Scanner<'a> {
         self.scan_number()
     }
 
+    #[inline(never)]
     fn scan_number(&mut self) -> Kind {
         let start = self.pos;
         if self.has_byte_at(0, b'0') {
@@ -1158,7 +1186,7 @@ impl<'a> Scanner<'a> {
             } else {
                 let dstart = self.pos;
                 let mut is_octal = true;
-                while self.pos < self.end {
+                while self.pos < self.bytes.len() {
                     let b = self.bytes[self.pos];
                     if b < b'0' || b > b'9' {
                         break;
@@ -1205,9 +1233,9 @@ impl<'a> Scanner<'a> {
 
     fn scan_number_fragment(&mut self) {
         let bytes = self.bytes;
-        let end = self.end;
+        let len = bytes.len();
         let mut pos = self.pos;
-        while pos < end {
+        while pos < len {
             let b = bytes[pos];
             if b >= b'0' && b <= b'9' {
                 pos += 1;
@@ -1223,9 +1251,9 @@ impl<'a> Scanner<'a> {
 
     fn scan_hex_digits(&mut self) {
         let bytes = self.bytes;
-        let end = self.end;
+        let len = bytes.len();
         let mut pos = self.pos;
-        while pos < end {
+        while pos < len {
             let b = bytes[pos];
             if is_hex_digit(b) {
                 pos += 1;
@@ -1241,9 +1269,9 @@ impl<'a> Scanner<'a> {
 
     fn scan_radix_digits(&mut self, max_digit: u8) {
         let bytes = self.bytes;
-        let end = self.end;
+        let len = bytes.len();
         let mut pos = self.pos;
-        while pos < end {
+        while pos < len {
             let b = bytes[pos];
             if b >= b'0' && b <= max_digit {
                 pos += 1;
