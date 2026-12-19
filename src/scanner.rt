@@ -312,24 +312,27 @@ const KEYWORD_SLOTS: [u8; 256] = [
     45, 85, 0, 62, 25, 0, 0, 0, 0, 0, 0, 33, 0, 0, 0, 14,
 ];
 
-// 1 for ASCII identifier part bytes [A-Za-z0-9_$], 0 otherwise (including >= 0x80 and '\\').
-const ASCII_IDENT_PART: [u8; 256] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+// Three-state ASCII identifier continuation table:
+// 0 = identifier part [A-Za-z0-9_$], 1 = non-ident ASCII terminator, 2 = '\\' or >= 0x80 (error).
+// Returning the stopping class lets callers detect error terminators without re-checking bounds
+// or reloading the terminating byte on the hot path.
+const ASCII_IDENT_CLASS: [u8; 256] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 1, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
 ];
 
 // Maps unconditional single-byte tokens to their Kind; Kind::Unknown otherwise.
@@ -890,37 +893,54 @@ impl<'a> Scanner<'a> {
         token
     }
 
+    // Scans ASCII identifier part bytes starting at `self.pos`.
+    // Returns 0 at EOF, 1 at a non-ident ASCII terminator, or 2 at '\\' or >= 0x80.
+    // `n` cannot wrap: `Scanner::new` enforces `bytes.len() <= u32::MAX`, and the loop
+    // visits at most `bytes.len() - pos` bytes before terminating.
     #[inline(always)]
-    fn scan_ascii_ident_parts(&mut self) {
+    fn scan_ascii_ident_parts(&mut self) -> u8 {
         let bytes = self.bytes;
-        let len = bytes.len();
-        let mut pos = self.pos;
-        while pos < len && ASCII_IDENT_PART[bytes[pos] as usize] == 1 {
-            pos += 1;
+        let pos = self.pos;
+        let mut n = 0usize;
+        let mut term = 0u8;
+        for &b in &bytes[pos..] {
+            let cls = ASCII_IDENT_CLASS[b as usize];
+            if cls != 0 {
+                term = cls;
+                break;
+            }
+            n = n.wrapping_add(1);
         }
-        self.pos = pos;
+        self.pos = pos + n;
+        term
     }
 
+    // `n` cannot wrap: `Scanner::new` enforces `bytes.len() <= u32::MAX`, so the slice
+    // loop visits at most `bytes.len() - (start + 1)` bytes.
     #[inline(always)]
     fn scan_ident_from(&mut self, bytes: &[u8], start: usize) -> Kind {
-        let len = bytes.len();
-        let mut pos = start + 1;
-        while pos < len && ASCII_IDENT_PART[bytes[pos] as usize] == 1 {
-            pos += 1;
-        }
-        self.pos = pos;
-        if pos < len {
-            let b = bytes[pos];
-            if b >= 0x80 || b == b'\\' {
-                return self.set_error(
-                    pos,
-                    if b == b'\\' {
-                        "unicode identifier escapes not supported"
-                    } else {
-                        "non-ASCII identifier not supported"
-                    },
-                );
+        let mut n = 0usize;
+        let mut term = 0u8;
+        for &b in &bytes[start + 1..] {
+            let cls = ASCII_IDENT_CLASS[b as usize];
+            if cls != 0 {
+                term = cls;
+                break;
             }
+            n = n.wrapping_add(1);
+        }
+        let pos = start + 1 + n;
+        self.pos = pos;
+        if term == 2 {
+            let b = bytes[pos];
+            return self.set_error(
+                pos,
+                if b == b'\\' {
+                    "unicode identifier escapes not supported"
+                } else {
+                    "non-ASCII identifier not supported"
+                },
+            );
         }
         lookup_keyword(&bytes[start..pos])
     }
@@ -961,19 +981,16 @@ impl<'a> Scanner<'a> {
             return Some(self.set_error(start, "invalid private identifier"));
         }
         self.pos += 1;
-        self.scan_ascii_ident_parts();
-        if self.pos < self.bytes.len() {
+        if self.scan_ascii_ident_parts() == 2 {
             let tail = self.bytes[self.pos];
-            if tail >= 0x80 || tail == b'\\' {
-                return Some(self.set_error(
-                    self.pos,
-                    if tail == b'\\' {
-                        "unicode identifier escapes not supported"
-                    } else {
-                        "non-ASCII private identifier not supported"
-                    },
-                ));
-            }
+            return Some(self.set_error(
+                self.pos,
+                if tail == b'\\' {
+                    "unicode identifier escapes not supported"
+                } else {
+                    "non-ASCII private identifier not supported"
+                },
+            ));
         }
         Some(Kind::PrivateIdentifier)
     }
