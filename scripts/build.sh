@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 project=$PWD
 revision=3237c1496bb7566637d2bacf51c67d8c984d4e56
+export PATH="$HOME/.cargo/bin:$PATH"
 mkdir -p .tools build
 if [[ ! -d .tools/rattle ]]; then
     git clone --revision="$revision" --depth=1 https://github.com/anthropics/rattle .tools/rattle
@@ -23,7 +24,11 @@ export ANTT=$PWD/build/cargo/release/antt
 export ANTT_CACHE_DIR=$project/.tools/antt-cache
 export JOBS=${JOBS:-6}
 # Stage 0 resumes by filename. Never reuse intermediates from another source.
-key=$(sha256sum "$project/src/main.rt" | cut -d' ' -f1)
+key=$(
+    cd "$project/src"
+    find . -type f -name '*.rt' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum |
+        sha256sum | cut -d' ' -f1
+)
 export WORK=$project/.tools/stage0-$key
 manifest=$project/build/crates
 cat > "$manifest" <<CRATES
