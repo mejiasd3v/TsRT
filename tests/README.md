@@ -14,7 +14,7 @@ The harness checks the installed version against [TypeScript 7.1.2](https://gith
 It compiles each fixture separately to a temporary directory with these options.
 
 ```sh
-tsc --ignoreConfig --strict --target esnext --module esnext \
+tsc --ignoreConfig --strict --target es2026 --module esnext \
   --moduleDetection legacy --newLine lf --pretty false --skipLibCheck \
   --types '' --outDir "$output" "$source"
 ```
@@ -45,6 +45,11 @@ exercise concatenation in both orders.
 include boolean plus number.
 
 The [7.1 release notes](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/)
-describe changes to imports, ES2026, library APIs and distributive type parameters.
-Those features fall outside this primitive script subset. These tests establish
-behavior against 7.1.2 without claiming a feature exclusive to 7.1.
+introduce the stable ES2026 target and library. Both ES2026 fixtures use
+`Error.isError`, which moved from ESNext into this library. The valid case
+checks inferred boolean output. The negative case exercises its result type and
+one-argument signature. TsRT implements this single built-in directly. It does
+not load the full TypeScript library or model type predicate narrowing.
+
+Other cases check forward calls, multiline functions, unknown identifiers,
+non-callable values, implicit any parameters and invalid arithmetic.

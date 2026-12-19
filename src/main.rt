@@ -82,7 +82,7 @@ fn lex(source: &str) -> Vec<Token<'_>> {
             i += 1;
             Kind::String
         } else {
-            if !b"(){}:;,=+-*/%<>!".contains(&c) {
+            if !b"(){}:;,.=+-*/%<>!".contains(&c) {
                 unsupported(line, column, "character outside grammar");
             }
             if b"=<>!".contains(&c) && bytes.get(i) == Some(&b'=') {
@@ -118,6 +118,8 @@ enum Type {
     Boolean,
     Any,
     Function,
+    ErrorConstructor,
+    IsError,
 }
 
 struct Binding<'a> {
@@ -234,6 +236,9 @@ impl<'a> Compiler<'a> {
         if self.function_id(t.text).is_some() {
             return Type::Function;
         }
+        if t.text == "Error" {
+            return Type::ErrorConstructor;
+        }
         self.error(t, 2304);
         Type::Any
     }
@@ -242,7 +247,7 @@ impl<'a> Compiler<'a> {
         let id = if ty == Type::Function {
             self.function_id(callee.text)
         } else {
-            if ty != Type::Any {
+            if ty != Type::Any && ty != Type::IsError {
                 self.error(callee, 2349);
             }
             None
@@ -262,18 +267,25 @@ impl<'a> Compiler<'a> {
             }
         }
         self.js.push(')');
-        if let Some(i) = id {
-            let count = self.functions[i].params.len();
+        if id.is_some() || ty == Type::IsError {
+            // ES2026 Error.isError accepts one unknown value and returns boolean.
+            let count = match id {
+                Some(i) => self.functions[i].params.len(),
+                None => 1,
+            };
             if args.len() < count {
                 self.error(callee, 2554);
             } else if args.len() > count {
                 self.error(args[count].0, 2554);
-            } else {
+            } else if let Some(i) = id {
                 for (j, &(t, arg)) in args.iter().enumerate() {
                     let want = self.functions[i].params[j].ty;
                     self.check(t, want, arg, 2345);
                 }
             }
+            let Some(i) = id else {
+                return Type::Boolean;
+            };
             match self.functions[i].result {
                 Some(result) => result,
                 None => unsupported(
@@ -298,6 +310,9 @@ impl<'a> Compiler<'a> {
         }
         self.js.push_str(t.text);
         if self.eat("!") || self.eat("-") || self.eat("+") {
+            if (t.text == "-" || t.text == "+") && self.peek().text == t.text {
+                self.js.push(' ');
+            }
             self.primary();
             return if t.text == "!" {
                 Type::Boolean
@@ -318,6 +333,14 @@ impl<'a> Compiler<'a> {
         }
         self.identifier();
         let ty = self.lookup(t);
+        if ty == Type::ErrorConstructor {
+            self.expect(".");
+            let method = self.peek();
+            self.expect("isError");
+            self.expect("(");
+            self.js.push_str(".isError");
+            return self.call(method, Type::IsError);
+        }
         if self.eat("(") {
             return self.call(t, ty);
         }

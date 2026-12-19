@@ -10,7 +10,7 @@ TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 TSC = TESTS / "node_modules/.bin/tsc"
 FLAGS = [
-    "--ignoreConfig", "--strict", "--target", "esnext", "--module", "esnext",
+    "--ignoreConfig", "--strict", "--target", "es2026", "--module", "esnext",
     "--moduleDetection", "legacy", "--newLine", "lf", "--pretty", "false",
     "--skipLibCheck", "--types", "",
 ]
@@ -22,6 +22,8 @@ def reference(source, output):
     )
     errors = []
     for line in result.stdout.decode().splitlines():
+        if errors and line.startswith("  "):  # continuation of a diagnostic message
+            continue
         match = re.fullmatch(r".+\.ts\((\d+),(\d+)\): error (TS\d+): .*", line)
         if not match:
             raise SystemExit(f"Unexpected tsc output for {source.name}: {line}")

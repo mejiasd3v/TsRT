@@ -22,10 +22,11 @@ without JavaScript.
   annotated results, nested calls and primitive expressions.
 - Simple decimal numbers, unescaped ASCII strings, booleans, grouping,
   arithmetic, comparisons and concatenation.
+- ES2026 `Error.isError(value)` calls, including arity and boolean result checks.
 
 This is a small script grammar. Modules, comments, objects, arrays, generics,
 unions, assignments and control flow are outside it. Forward calls need an
-annotated return type. There is no full scope or literal-type analysis, standard
+annotated return type. There is no full scope or literal-type analysis, general standard
 library, error recovery or general formatter. Unsupported input may be rejected
 or diagnosed differently from TypeScript. Only use trusted test files.
 
