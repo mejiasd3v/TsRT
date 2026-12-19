@@ -26,9 +26,28 @@ without JavaScript.
 
 This is a small script grammar. Modules, comments, objects, arrays, generics,
 unions, assignments and control flow are outside it. Forward calls need an
-annotated return type. There is no full scope or literal-type analysis, general standard
-library, error recovery or general formatter. Unsupported input may be rejected
+annotated return type. TsRT lacks full scope and literal-type analysis, a standard
+library, syntax error recovery and a general formatter. Unsupported input may be rejected
 or diagnosed differently from TypeScript. Only use trusted test files.
+
+### Native build and tests
+
+Use x86-64 Linux with AVX2, Git 2.49 or later, Bash, GNU tools, gcc, rustup
+and at least 32 GiB of RAM. Keep the checkout path free of spaces. The script
+fetches the pinned Rattle revision, builds AnTT with the upstream Rust nightly
+and musl target, then runs the upstream [stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
+Allow substantial time and disk space. It caches work under `.tools/`.
+
+```sh
+./scripts/build.sh
+./build/rts tests/fixtures/functions.ts
+(cd tests && nub ci)
+python3 tests/differential.py
+```
+
+This early build uses `--unproved`. Stage 0 does not check all language rules
+or prove the program safe. A successful test run covers only these fixtures.
+The full self-hosting bootstrap is separate and is not required by the script.
 
 ### Fast host check
 

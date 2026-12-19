@@ -70,6 +70,17 @@ def main():
                 for field, want, got in zip(("exit", "JS", "diagnostics"), expected, actual):
                     if want != got:
                         print(f"{source.name} {field}\n  expected {want!r}\n  received {got!r}")
+        if not args.reference_only:
+            # Outside the supported grammar, require an explicit failure and no partial JS.
+            source = Path(output) / "unsupported.ts"
+            for snippet in ("const xs = [1];", "function f() { return 1;", "let n: Date = 2;"):
+                source.write_text("const ok = 0;\n" + snippet)
+                result = subprocess.run([args.compiler.resolve(), source], capture_output=True)
+                if (result.returncode != 1 or result.stdout
+                        or not re.match(rb"2:\d+ unsupported: ", result.stderr)):
+                    print(f"Expected rejection of {snippet!r}, received {result}")
+                    failures += 1
+            print("Checked 3 unsupported inputs")
     print(f"{len(sources)} fixtures, {failures} failures")
     return int(bool(failures))
 
