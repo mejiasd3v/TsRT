@@ -178,7 +178,7 @@ The second full run took 36.21 seconds with ten sibling busy ticks total and at 
 
 ## Project discovery checkpoint
 
-The native TsRT project CLI accepts the original project arguments. With `TSRT_LIB_DIR` pointing to the verified TypeScript 7.1.2 declaration inputs, `--listFilesOnly` discovers 40 and 35 sources in the same order as TypeScript, plus all 13 standard library files with matching content hashes. The library display order is deterministic local discovery order. The TSRS and TypeScript library orders also differ in this suite. Empty, duplicated or changed files are not treated as an equivalent input set.
+The native TsRT project CLI accepts the original project arguments. With `TSRT_LIB_DIR` pointing to the verified TypeScript 7.1.2 declaration inputs, `--listFilesOnly` discovers 40 and 35 sources in the same order as TypeScript, plus all 13 standard library files with matching content hashes. The library display order is deterministic local discovery order. The TSRS and TypeScript library orders also differ in this suite. The discovery gate checks file counts, paths, source order and library content hashes.
 
 For a separate compilation run, remove only `--listFilesOnly` from the preceding discovery probe. Both original projects currently return exit 1 during source parsing. This checkpoint has no TsRT timing. The project checker currently handles a bounded strict global-script subset and emits file-local positions and diagnostic codes for completed checks. The checker still needs non-strict-null settings, namespace merges, real standard-library declarations and diagnostic message arguments for the published projects.
 
@@ -187,3 +187,43 @@ TSRT_LIB_DIR="$PWD/.tools/tsrs/crates/tsrs_vfs/libs" build/rts-o3 \
   -p /path/to/suite/cases/solutions/Compiler --noEmit --incremental false --pretty false --listFilesOnly
 python3 tests/test_project.py --compiler build/rts-o3
 ```
+
+## Candidate order after the catalog survey
+
+The survey read the exact root configs and reachable relative config parents for all 22 catalog rows. It applied TSRS overlays as input data, verified 20 distinct pinned Git trees, and checked sampled source blobs against their Git object IDs. The 71 probes include 69 TypeScript files and two JavaScript files read as data. Two TypeScript samples parsed on the namespace-capable `c8b3418` TsRT snapshot. No dependency installations, lifecycle hooks or workload scripts ran. Sample probes establish syntax barriers in real inputs. An individual sample can fall outside the configured program, and a passing sample does not establish project eligibility. Raw inventories and probe hashes are under `build/overnight-20261220/bench/survey/`.
+
+The times and RSS in the table are the upstream October release chart's fast-preset medians on the M3 Max. They use the historical TSRS beta package. Compiler file counts include libraries and come from the verified complete graph. The three other counts describe pinned source files below the selected roots and configured exclusion filters, before resolving package declarations and generated inputs. [Historical chart data](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/bench/publication.json)
+
+| Priority | Candidate | Sizing evidence | Historical fast wall / RSS / diagnostics | First missing work |
+| ---: | --- | --- | --- | --- |
+| 1 | Compiler-Unions | 35 project sources and 13 libraries | 119 ms / 81 MiB / 41 | Smaller dependency-free graph. One config, explicit roots and no `noUnusedLocals`. Needs the remaining compiler syntax, declaration libraries, loose-null checking and complete messages. |
+| 2 | Compiler | 40 project sources and 13 libraries | 91 ms / 75 MiB / 43 | Same preparation advantage and overlapping type-system gaps. Also needs `noUnusedLocals`. |
+| 3 | xstate-main | 234 TS and 15 TSX after excluding examples and templates | 143 ms / 246 MiB / 0 | NodeNext, `vitest/globals`, ESM and the remaining JSX. The original workspace has preinstall and postinstall hooks. The project needs an audited equivalent installed graph before an independent run. |
+| 4 | drizzle-orm | 448 TS in the declared `drizzle-orm/src` root | 173 ms / 525 MiB / 32 | The catalog preparation suppresses lifecycle scripts. Needs module resolution and path aliases, generic conditional/mapped types and imported database-driver declarations. |
+| 5 | storybook | 180 TS and 10 JS in the declared scripts directory | 200 ms / 469 MiB / 94 | Relatively small root, with ESM, `checkJs`, Node types and the custom `code` resolver condition. Its root workspace declares a postinstall hook. The catalog install skips scripts. |
+
+The rest of the catalog adds setup or language requirements at the current stage.
+
+- **date-fns, opencode-core and t3code-server** have mostly TypeScript roots. date-fns resolves a workspace config and checks against built references for tz, utc and docs. Opencode and T3 Code require Bun or Node types plus modern package/module options. The Opencode and server tree prefixes contain 1,042 and 1,326 typed files respectively.
+- **webpack** enables `allowJs` and `checkJs`, names Node types, includes JSON schemas and checks CommonJS and ESM configuration files. Its own package link is part of preparation. The historical compile reports 840 diagnostics. The low count of `.ts` files hides the JavaScript work.
+- **mikro-orm and typeorm** bring database packages, declarations and decorators. MikroORM's test config also expands workspace package roots and Vitest globals. TypeORM inherits a package-supplied Node 20 config.
+- **vscode, mui-docs, cal-diy, formbricks-web, supabase-studio, both Next cases, nuxt, playwright, lobehub and sentry** need large module graphs, JS or JSX inputs in much of the group, or generated type/build inputs. The pinned configs confirm root-specific aliases, explicit type packages, JSON resolution, or project references. Several need framework, package, or workspace setup in addition to the compiler support. The exact revisions and overlays are in the project inventory above.
+
+The source-only Microsoft benchmark checkout also names independent `tsc-startup`, `tsgo-startup`, `ts-pre-modules` and `strada-compiler` scenarios. The startup cases run version commands. The other compiler cases require generated inputs and have their own emit flags. The two Microsoft compiler solutions in the TSRS catalog are present directly in the pinned input repository. No smaller complete compile with the TSRS public contract emerged from the survey. [Microsoft scenario definitions](https://github.com/microsoft/typescript-benchmarking/tree/41f652ab2df5077b1115f73eaeefc2fe9f674132/cases/scenarios)
+
+### Checker priorities from the public outputs
+
+| Diagnostic family | Compiler | Compiler-Unions |
+| --- | ---: | ---: |
+| Assignment and argument type incompatibility, TS2322/TS2345 | 28 | 26 |
+| Property on `unknown` or `never`, TS2339 | 8 | 8 |
+| No-overlap comparisons, TS2367 | 2 | 2 |
+| Generic indexed writes, TS2862 | 1 | 1 |
+| Unused declarations, TS6133/TS6196 | 2 | 1 |
+| Implicit function return types, TS7011 | 2 | 1 |
+| Non-overlapping assertion, TS2352 | 0 | 2 |
+| **Total** | **43** | **41** |
+
+The assignment and call errors cluster around enum/zero interactions, nested structural differences and tuple/rest arguments. The real error text needs the checker's source and target types and the reason chain. Project mode can now print selected messages when the code has fixed text or the checker identifies the exact single-name token. Type relations remain code-only until the checker returns the actual type arguments.
+
+The historical and pinned local TSRS commands preserve `skipLibCheck` in both default and fast modes. Declaration files are program inputs, and referenced declarations participate in type resolution. TSRS omits scheduled semantic checks of declaration files under this option. Fast mode can also defer parsing declaration members. TsRT currently resolves and reads the real library closure and stops at an unsupported source feature on the public projects. A supported local check with declaration checking enabled also parses, binds and checks loaded declaration inputs. The public gate still needs a checker policy for `skipLibCheck` that preserves declaration resolution and user diagnostics. [Pinned TSRS program check policy](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/crates/tsrs_compiler/src/program.rs#L1834) · [TSRS fast-mode settings](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/docs/USAGE.md#performance-options)

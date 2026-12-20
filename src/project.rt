@@ -1,4 +1,5 @@
 mod config;
+mod diagnostics;
 mod files;
 
 use std::process::ExitCode;
@@ -135,7 +136,7 @@ fn rebase_link(link: u32, offset: u32) -> u32 {
 
 fn data_has_position(node: &Node) -> bool {
     match node.kind {
-        parser::NODE_CALL_EXPRESSION | parser::NODE_SOURCE_FILE => false,
+        parser::NODE_CALL_EXPRESSION | parser::NODE_QUALIFIED_NAME | parser::NODE_SOURCE_FILE => false,
         // These kinds derive their token offset from a child when data is zero.
         parser::NODE_ARRAY_TYPE | parser::NODE_BINARY_EXPRESSION |
         parser::NODE_ELEMENT_ACCESS_EXPRESSION | parser::NODE_EXPRESSION_STATEMENT |
@@ -287,18 +288,25 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
         let (file, pos) = program.location(error.pos);
         source_error(file, cwd, pos, error.reason)
     })?;
-    let mut diagnostics: Vec<(&str, usize, usize, u32)> = Vec::new();
+    let mut diagnostics: Vec<(&str, usize, usize, u32, u32)> = Vec::new();
     for diagnostic in &checked.diagnostics {
         let (file, pos) = program.location(diagnostic.pos);
         let (line, column) = scanner::line_and_column(file.text.as_bytes(), pos as usize);
-        diagnostics.push((file.path.as_str(), line, column, diagnostic.code));
+        diagnostics.push((file.path.as_str(), line, column, diagnostic.code, diagnostic.pos));
     }
     diagnostics.sort();
     let mut last = None;
     for diagnostic in &diagnostics {
-        if last != Some(diagnostic) {
-            println!("{}({},{}): error TS{}", display_path(diagnostic.0, cwd), diagnostic.1, diagnostic.2, diagnostic.3);
-            last = Some(diagnostic);
+        let key = (diagnostic.0, diagnostic.1, diagnostic.2, diagnostic.3);
+        if last != Some(key) {
+            let path = display_path(diagnostic.0, cwd);
+            let (file, pos) = program.location(diagnostic.4);
+            if let Some(message) = diagnostics::message(diagnostic.3, file.text.as_str(), pos) {
+                println!("{}({},{}): error TS{}: {}", path, diagnostic.1, diagnostic.2, diagnostic.3, message);
+            } else {
+                println!("{}({},{}): error TS{}", path, diagnostic.1, diagnostic.2, diagnostic.3);
+            }
+            last = Some(key);
         }
     }
     if diagnostics.is_empty() { Ok(ExitCode::SUCCESS) } else { Ok(ExitCode::from(2u8)) }

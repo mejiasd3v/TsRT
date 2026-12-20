@@ -1,0 +1,37 @@
+use crate::checker;
+use crate::scanner::{self, Scanner};
+
+// The English templates are from the Apache-2.0 TypeScript 7.1.2 diagnostic
+// catalog. The checker already fixes the code and the referenced token's
+// position. Type display, suggestions and related locations need payloads
+// from the checker and cannot be inferred from this token.
+fn name_at(source: &str, position: u32) -> Option<&str> {
+    let tail = source.get(position as usize..)?;
+    let first = *tail.as_bytes().first()?;
+    if !scanner::is_identifier_start_ascii(first) {
+        return None;
+    }
+    let mut lexer = Scanner::new(tail);
+    lexer.scan();
+    if lexer.error().is_some() || lexer.token_start() != 0 {
+        return None;
+    }
+    let name = tail.get(..lexer.token_end() as usize)?;
+    if name.as_bytes().iter().all(|byte| scanner::is_identifier_start_ascii(*byte) || byte.is_ascii_digit()) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+pub fn message(code: u32, source: &str, position: u32) -> Option<String> {
+    match code {
+        checker::DIAG_CONST_INIT => Some(String::from("'const' declarations must be initialized.")),
+        checker::DIAG_DUP_OBJECT_PROPERTY => Some(String::from("An object literal cannot have multiple properties with the same name.")),
+        checker::DIAG_CANNOT_FIND_NAME => Some(format!("Cannot find name '{}'.", name_at(source, position)?)),
+        checker::DIAG_USED_BEFORE_ASSIGNED => Some(format!("Variable '{}' is used before being assigned.", name_at(source, position)?)),
+        checker::DIAG_ASSIGN_CONST => Some(format!("Cannot assign to '{}' because it is a constant.", name_at(source, position)?)),
+        checker::DIAG_IMPLICIT_ANY_PARAM => Some(format!("Parameter '{}' implicitly has an 'any' type.", name_at(source, position)?)),
+        _ => None,
+    }
+}

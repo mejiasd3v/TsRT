@@ -35,26 +35,53 @@ fn directive(line: &str) -> Result<Option<Directive<'_>>, &'static str> {
     if !rest.ends_with("/>") {
         return Err("invalid triple-slash reference");
     }
-    let body = rest[..rest.len() - 2].trim();
-    let Some(equal) = body.find('=') else {
-        return Err("triple-slash reference requires an attribute");
-    };
-    let attr = body[..equal].trim();
-    let quoted = body[equal + 1..].trim();
-    let bytes = quoted.as_bytes();
-    if bytes.len() < 2 || (bytes[0] != b'"' && bytes[0] != b'\'') || bytes[bytes.len() - 1] != bytes[0] {
-        return Err("invalid triple-slash reference value");
-    }
-    let name = &quoted[1..quoted.len() - 1];
-    if name.is_empty() || name.as_bytes().contains(&bytes[0]) {
-        return Err("only a single triple-slash reference attribute is supported");
-    }
+    let mut body = rest[..rest.len() - 2].trim();
     let mut result = Directive { path: None, library: None, no_default_lib: false };
-    match attr {
-        "path" => result.path = Some(name),
-        "lib" => result.library = Some(name),
-        "no-default-lib" if name == "true" => result.no_default_lib = true,
-        _ => return Err("unsupported triple-slash reference attribute"),
+    let mut target = false;
+    let mut preserve = false;
+    while !body.is_empty() {
+        let Some(equal) = body.find('=') else {
+            return Err("triple-slash reference requires an attribute value");
+        };
+        let attr = body[..equal].trim();
+        let quoted = body[equal + 1..].trim_start();
+        let quote = match quoted.as_bytes().first() {
+            Some(b'"') => '"',
+            Some(b'\'') => '\'',
+            _ => return Err("invalid triple-slash reference value"),
+        };
+        let Some(end) = quoted[1..].find(quote) else {
+            return Err("unclosed triple-slash reference value");
+        };
+        let name = &quoted[1..end + 1];
+        if name.is_empty() {
+            return Err("empty triple-slash reference value");
+        }
+        let next = &quoted[end + 2..];
+        body = next.trim_start();
+        if !body.is_empty() && body.len() == next.len() {
+            return Err("expected whitespace between triple-slash reference attributes");
+        }
+        match attr {
+            "path" if !target => {
+                result.path = Some(name);
+                target = true;
+            }
+            "lib" if !target => {
+                result.library = Some(name);
+                target = true;
+            }
+            "no-default-lib" if !target && name == "true" => {
+                result.no_default_lib = true;
+                target = true;
+            }
+            // This flag controls copying the directive to declaration output.
+            "preserve" if !preserve && (name == "true" || name == "false") => preserve = true,
+            _ => return Err("unsupported or duplicate triple-slash reference attribute"),
+        }
+    }
+    if !target {
+        return Err("triple-slash reference requires path, lib, or no-default-lib");
     }
     Ok(Some(result))
 }
@@ -90,79 +117,182 @@ fn manifest(roots: &Paths) -> Result<Vec<String>, String> {
 
 struct Pattern {
     directory: String,
-    recursive: bool,
-    suffix: String,
+    parts: Vec<String>,
 }
 
-fn pattern(base: &str, rule: &str) -> Result<Pattern, String> {
-    let (folder, recursive, suffix) = if rule.ends_with("/**/*.ts") {
-        (&rule[..rule.len() - 8], true, ".ts")
-    } else if rule.ends_with("/**/*") {
-        (&rule[..rule.len() - 5], true, "")
-    } else if rule == "**/*" {
-        (".", true, "")
-    } else if rule == "**/*.ts" {
-        (".", true, ".ts")
-    } else if rule.ends_with("/*.ts") {
-        (&rule[..rule.len() - 5], false, ".ts")
-    } else if rule.ends_with("/*") {
-        (&rule[..rule.len() - 2], false, "")
-    } else if rule == "*.ts" {
-        (".", false, ".ts")
-    } else if rule == "*" {
-        (".", false, "")
-    } else {
-        (rule, true, "")
-    };
-    if folder.is_empty() || folder.contains('*') || folder.contains('?') {
-        return Err(format!("unsupported include pattern '{}'", rule));
+fn pattern(base: &str, rule: &str, exclude: bool) -> Result<Option<Pattern>, String> {
+    if rule.is_empty() || rule.contains('\\') {
+        return Err(format!("unsupported project file pattern '{}'", rule));
     }
-    Ok(Pattern { directory: join(base, folder)?, recursive, suffix: String::from(suffix) })
-}
-
-fn excluded(path: &str, exclusions: &[String]) -> bool {
-    for excluded in exclusions {
-        if Path::new(path).starts_with(excluded.as_str()) {
-            return true;
+    // Excludes already match a directory and all its descendants.
+    let rule = if exclude && rule.len() > 3 && rule.ends_with("/**") {
+        &rule[..rule.len() - 3]
+    } else {
+        rule
+    };
+    let bytes = rule.as_bytes();
+    let mut wildcard = bytes.len();
+    let mut boundary = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'*' || *byte == b'?' {
+            wildcard = index;
+            break;
+        }
+        if *byte == b'/' {
+            boundary = index + 1;
         }
     }
-    false
+
+    let fixed = if wildcard == bytes.len() { rule } else if boundary == 0 { "." } else { &rule[..boundary] };
+    let path = join(base, fixed)?;
+    let directory = match fs::metadata(path.as_str()) {
+        Ok(meta) if wildcard == bytes.len() || meta.is_dir() => canonical(path.as_str())?,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {}", path, error)),
+    };
+    let mut parts = Vec::new();
+    if wildcard != bytes.len() {
+        let mut recursive = false;
+        for part in rule[boundary..].split('/') {
+            if part == "**" && !recursive {
+                recursive = true;
+            } else if part.contains("**") || part == ".." || part == "." || part.is_empty() {
+                return Err(format!("unsupported project file pattern '{}'", rule));
+            }
+            parts.push(String::from(part));
+        }
+        if !exclude {
+            if let Some(last) = parts.last() {
+                if last.as_str() == "**" {
+                    return Err(format!("include pattern cannot end in '**' ({})", rule));
+                }
+                // A wildcard path ending in a bare directory name also
+                // includes that directory's descendant source files.
+                if !last.contains('.') && !last.contains('*') && !last.contains('?') {
+                    if recursive {
+                        return Err(format!("unsupported implicit recursive include '{}'", rule));
+                    }
+                    parts.push(String::from("**"));
+                    parts.push(String::from("*"));
+                }
+            }
+        }
+    }
+    Ok(Some(Pattern { directory, parts }))
 }
 
-fn add_exclusion(exclusions: &mut Vec<String>, path: &str) -> Result<(), String> {
-    match fs::metadata(path) {
-        Ok(_) => exclusions.push(canonical(path)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {}", path, error)),
+fn next_character(bytes: &[u8], at: usize) -> usize {
+    let mut end = at + 1;
+    while end < bytes.len() && bytes[end] & 0xc0 == 0x80 {
+        end += 1;
     }
-    Ok(())
+    end
+}
+
+fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let mut p = 0usize;
+    let mut t = 0usize;
+    let mut star = 0usize;
+    let mut expanded = 0usize;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            p += 1;
+            star = p;
+            expanded = t;
+        } else if p < pattern.len() && pattern[p] == b'?' {
+            p += 1;
+            t = next_character(text, t);
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if star != 0 {
+            expanded = next_character(text, expanded);
+            t = expanded;
+            p = star;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn implicit_folder(name: &str) -> bool {
+    name.starts_with(".") || name.eq_ignore_ascii_case("node_modules") ||
+        name.eq_ignore_ascii_case("bower_components") || name.eq_ignore_ascii_case("jspm_packages")
+}
+
+// The include walk can stop when a directory cannot lead to a match.
+// An exclude rule also excludes descendants of any directory it matches.
+fn match_path(parts: &[String], components: &[&str], directory: bool, exclude: bool) -> bool {
+    if parts.is_empty() {
+        return exclude || (!directory && components.is_empty());
+    }
+    if components.is_empty() {
+        return directory || (exclude && parts.len() == 1 && parts[0].as_str() == "**");
+    }
+    let part = parts[0].as_str();
+    if part == "**" {
+        for skip in 0..=components.len() {
+            if match_path(&parts[1..], &components[skip..], directory, exclude) {
+                return true;
+            }
+            if !exclude && skip < components.len() && implicit_folder(components[skip]) {
+                return false;
+            }
+        }
+        return false;
+    }
+    if !exclude && (part.contains('*') || part.contains('?')) &&
+        implicit_folder(components[0]) && !part.starts_with(".") {
+        return false;
+    }
+    segment_matches(part.as_bytes(), components[0].as_bytes()) &&
+        match_path(&parts[1..], &components[1..], directory, exclude)
+}
+
+impl Pattern {
+    fn matches(&self, path: &str, directory: bool, exclude: bool) -> bool {
+        let Ok(relative) = Path::new(path).strip_prefix(self.directory.as_str()) else {
+            return false;
+        };
+        let Some(relative) = relative.to_str() else { return false };
+        let components: Vec<&str> = relative.split('/').filter(|part| !part.is_empty()).collect();
+        if self.parts.is_empty() {
+            return exclude || !components.iter().any(|name| implicit_folder(name));
+        }
+        match_path(self.parts.as_slice(), components.as_slice(), directory, exclude)
+    }
+}
+
+fn excluded(path: &str, exclusions: &[Pattern]) -> bool {
+    exclusions.iter().any(|rule| rule.matches(path, false, true))
 }
 
 fn include_roots(config: &Config, paths: &Paths) -> Result<Vec<String>, String> {
     let mut exclusions = Vec::new();
     if let Some(exclude) = &config.exclude {
         for entry in &exclude.entries {
-            if entry.contains('*') || entry.contains('?') {
-                return Err(format!("unsupported exclude pattern '{}'", entry));
+            if let Some(rule) = pattern(exclude.base.as_str(), entry.as_str(), true)? {
+                exclusions.push(rule);
             }
-            add_exclusion(&mut exclusions, join(exclude.base.as_str(), entry.as_str())?.as_str())?;
         }
     } else {
         for entry in &config.output_dirs {
-            add_exclusion(&mut exclusions, entry.as_str())?;
+            if let Some(rule) = pattern("/", entry.as_str(), true)? {
+                exclusions.push(rule);
+            }
         }
     }
 
     let mut result = Vec::new();
     for rule in &paths.entries {
-        let pattern = pattern(paths.base.as_str(), rule.as_str())?;
-        let kind = match fs::metadata(pattern.directory.as_str()) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{}: {}", pattern.directory, error)),
-        };
-        let root = canonical(pattern.directory.as_str())?;
-        let root = root.as_str();
+        let Some(pattern) = pattern(paths.base.as_str(), rule.as_str(), false)? else { continue };
+        let root = pattern.directory.as_str();
+        let kind = fs::metadata(root).map_err(|error| format!("{}: {}", root, error))?;
         if kind.is_file() {
             if source_suffix(root) && !excluded(root, exclusions.as_slice()) {
                 result.push(String::from(root));
@@ -185,20 +315,18 @@ fn include_roots(config: &Config, paths: &Paths) -> Result<Vec<String>, String> 
                 let entry = entry.map_err(|error| format!("{}: {}", directory, error))?;
                 let name = entry.file_name();
                 let name = name.as_os_str().to_str().ok_or_else(|| format!("non-UTF-8 entry in {}", directory))?;
-                if name.starts_with(".") || name == "node_modules" || name == "bower_components" || name == "jspm_packages" {
-                    continue;
-                }
                 let candidate = join(directory.as_str(), name)?;
                 if excluded(candidate.as_str(), exclusions.as_slice()) {
                     continue;
                 }
                 let kind = entry.file_type().map_err(|error| format!("{}: {}", candidate, error))?;
-                if kind.is_symlink() {
+                if kind.is_symlink() && (pattern.matches(candidate.as_str(), true, false) ||
+                    source_suffix(name) && pattern.matches(candidate.as_str(), false, false)) {
                     return Err(format!("unsupported symlink in include search '{}'", candidate));
                 }
-                if kind.is_dir() && pattern.recursive {
+                if kind.is_dir() && pattern.matches(candidate.as_str(), true, false) {
                     subdirs.push(candidate);
-                } else if kind.is_file() && source_suffix(name) && name.ends_with(pattern.suffix.as_str()) {
+                } else if kind.is_file() && source_suffix(name) && pattern.matches(candidate.as_str(), false, false) {
                     candidates.push(candidate);
                 }
             }
@@ -332,11 +460,12 @@ pub fn load(config: &Config) -> Result<Inputs, String> {
         if use_default || explicit || !loader.library_refs.is_empty() {
             let dir = library_dir()?;
             if use_default {
-                let default = match config.default_lib.as_str() {
-                    "es2015" => "lib.es6.d.ts",
-                    _ => "lib.es2026.full.d.ts",
+                let default = if config.default_lib.as_str() == "es2015" {
+                    String::from("lib.es6.d.ts")
+                } else {
+                    format!("lib.{}.full.d.ts", config.default_lib)
                 };
-                loader.visit(join(dir.as_str(), default)?.as_str(), true, 0)?;
+                loader.visit(join(dir.as_str(), default.as_str())?.as_str(), true, 0)?;
             }
             if let Some(libs) = &config.lib {
                 for lib in libs {
@@ -352,9 +481,9 @@ pub fn load(config: &Config) -> Result<Inputs, String> {
                     return Err(format!("invalid library name '{}'", lib));
                 }
                 let path = match lib {
-                    "es6" => join(dir.as_str(), "lib.es2015.d.ts")?,
-                    "es7" => join(dir.as_str(), "lib.es2016.d.ts")?,
-                    _ => join(dir.as_str(), format!("lib.{}.d.ts", lib).as_str())?,
+                    lib if lib.eq_ignore_ascii_case("es6") => join(dir.as_str(), "lib.es2015.d.ts")?,
+                    lib if lib.eq_ignore_ascii_case("es7") => join(dir.as_str(), "lib.es2016.d.ts")?,
+                    _ => join(dir.as_str(), format!("lib.{}.d.ts", lib.to_ascii_lowercase()).as_str())?,
                 };
                 loader.visit(path.as_str(), true, 0)?;
                 index += 1;

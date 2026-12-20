@@ -2,6 +2,7 @@
 """Exercise the native project entry point against independent TypeScript."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -24,10 +25,13 @@ interface String {}
 """
 
 
-def run(compiler, cwd, *args):
+def run(compiler, cwd, *args, libs=None):
+    env = os.environ.copy()
+    if libs is not None:
+        env["TSRT_LIB_DIR"] = str(libs)
     return subprocess.run(
         [compiler, *args], cwd=cwd, stdin=subprocess.DEVNULL,
-        text=True, capture_output=True, timeout=30,
+        text=True, capture_output=True, timeout=30, env=env,
     )
 
 
@@ -60,26 +64,27 @@ def main():
 {
   // Resolve both roots and excludes from the config that defines them.
   "files": ["../common/globals.d.ts"],
-  "include": ["../pkg/source/**/*.ts"],
-  "exclude": ["../pkg/source/ignored"],
+  "include": ["../pkg/sourc?/**/*.ts"],
+  "exclude": ["../pkg/source/ignored", "../pkg/**/*.skip.ts"],
   "compilerOptions": {
     "noLib": true, "types": [], "declaration": true, "sourceMap": true,
-    "incremental": true, "outDir": "../out",
+    "incremental": true, "noEmit": false, "pretty": true, "outDir": "../out",
   },
 }
 """)
-        put(project / "tsconfig.json", '{"extends":"../config/base","exclude":["source/ignored"]}')
+        put(project / "tsconfig.json", '{"extends":"../config/base","exclude":["source/**/ignored/**","**/*.skip.ts"]}')
         put(root / "common/globals.d.ts", GLOBALS)
         put(project / "deps/number.ts", "const total: number = 42")
         first = project / "source/a.ts"
         second = project / "source/nested/z.ts"
         # Separate parsing preserves the first file's EOF before a leading '('.
-        put(first, '/// <reference path="../deps/number.ts" />\n(total);\n')
+        put(first, '/// <reference preserve="true" path="../deps/number.ts" />\n(total);\n')
         put(project / "source/zz.ts", "const nestedInput: string = 'valid';\n")
         # A directly included file is processed before children of its directory.
         put(second, "const label: string = nestedInput;\n")
         put(project / "source/a.d.ts", "this shadowed declaration must not be loaded !")
         put(project / "source/ignored/fail.ts", "this is not TypeScript !")
+        put(project / "source/nested/filtered.skip.ts", "this is not TypeScript !")
         put(project / "source/nested/ignored.js", "this is not JS !")
         before = {path.relative_to(root) for path in root.rglob("*")}
         native = run(compiler, root, "--noEmit", "--project", "pkg", "--pretty", "false", "--incremental", "false")
@@ -107,6 +112,13 @@ def main():
         compare(outside, outside_oracle, 2)
         assert {path.relative_to(root) for path in root.rglob("*")} == before
 
+        put(first, '/// <reference path="../deps/number.ts" />\nconst first = absentCrossFileName;\n')
+        put(second, 'total = 17;\nfunction show(input) { return input; }\n')
+        native = run(compiler, root, "-p", "pkg", *FLAGS)
+        oracle = run(tsc, root, "-p", "pkg", *FLAGS)
+        compare(native, oracle, 2)
+        assert native.stdout == oracle.stdout and len(native.stdout.splitlines()) == 3, (native, oracle)
+
         missing = run(compiler, root, "-p", "pkg", "--noEmit", "--pretty", "false", "--incremental", "true")
         assert missing.returncode == 1 and "requires --incremental false" in missing.stderr, missing
         put(first, '/// <reference path="../deps/missing.ts" />\nconst first = 1;\n')
@@ -115,7 +127,7 @@ def main():
 
         put(first, '/// <reference types="node" />\nconst first = 1;\n')
         unsupported = run(compiler, root, "-p", "pkg", *FLAGS)
-        assert unsupported.returncode == 1 and "unsupported triple-slash" in unsupported.stderr, unsupported
+        assert unsupported.returncode == 1 and "triple-slash reference attribute" in unsupported.stderr, unsupported
         put(first, "export const external = 1;\n")
         external = run(compiler, root, "-p", "pkg", *FLAGS)
         assert external.returncode == 1 and external.stdout == "" and "a.ts(1,1)" in external.stderr, external
@@ -125,7 +137,7 @@ def main():
         unsupported = run(compiler, root, "-p", "pkg", *FLAGS)
         assert unsupported.returncode == 1 and unsupported.stdout == "" and "strictNullChecks" in unsupported.stderr, unsupported
 
-        put(project / "tsconfig.json", '{"extends":"../config/base","exclude":["source/ignored"]}')
+        put(project / "tsconfig.json", '{"extends":"../config/base","exclude":["source/ignored","**/*.skip.ts"]}')
         put(first, 'const explicitKey: PropertyKey = "key";\n')
         unsupported = run(compiler, root, "-p", "pkg", *FLAGS)
         assert unsupported.returncode == 1 and "PropertyKey without a project declaration" in unsupported.stderr, unsupported
@@ -136,6 +148,36 @@ def main():
         oracle_globals = run(tsc, root, "-p", "pkg", *FLAGS)
         assert missing_globals.returncode == oracle_globals.returncode == 2, (missing_globals, oracle_globals)
         assert missing_globals.stdout == oracle_globals.stdout, (missing_globals, oracle_globals)
+
+        libraries = root / "libraries"
+        bundled = libraries / "lib.es2015.d.ts"
+        component = libraries / "lib.es2015.core.d.ts"
+        put(bundled, '/// <reference lib="es2015.core" preserve="true" />\n' + GLOBALS)
+        put(component, 'declare const libraryValue: number;\n')
+        put(project / "tsconfig.json", '{"compilerOptions":{"target":"ES2017","lib":["ES2015"]},"files":["source/a.ts"]}')
+        put(project / "oracle.json", '{"compilerOptions":{"noLib":true},"files":["../libraries/lib.es2015.d.ts","../libraries/lib.es2015.core.d.ts","source/a.ts"]}')
+        put(first, "const fromLibrary: number = libraryValue;\n")
+        native = run(compiler, project, "-p", ".", *FLAGS, libs=libraries)
+        oracle = run(tsc, project, "-p", "oracle.json", *FLAGS)
+        compare(native, oracle, 0)
+        put(component, 'declare const libraryValue: AbsentLibraryType;\n')
+        native = run(compiler, project, "-p", ".", *FLAGS, libs=libraries)
+        oracle = run(tsc, project, "-p", "oracle.json", *FLAGS)
+        compare(native, oracle, 2)
+        assert native.stdout == oracle.stdout, (native, oracle)
+        put(project / "tsconfig.json", '{"compilerOptions":{"target":"ES2017","lib":["ES2015"],"skipLibCheck":true},"files":["source/a.ts"]}')
+        skipped = run(compiler, project, "-p", ".", *FLAGS, libs=libraries)
+        assert skipped.returncode == 1 and skipped.stdout == "" and "skipLibCheck" in skipped.stderr, skipped
+
+        unicode_project = root / "unicode"
+        put(unicode_project / "tsconfig.json", '{"compilerOptions":{"noLib":true},"files":["globals.d.ts"],"include":["?.ts"]}')
+        put(unicode_project / "globals.d.ts", GLOBALS)
+        put(unicode_project / "é.ts", "const unicodePath = 1;\n")
+        put(unicode_project / "ignored.ts", "this would be rejected !\n")
+        listing = run(compiler, unicode_project, "-p", ".", *FLAGS, "--listFilesOnly")
+        oracle_listing = run(tsc, unicode_project, "-p", ".", *FLAGS, "--listFilesOnly")
+        assert listing.returncode == oracle_listing.returncode == 0, (listing, oracle_listing)
+        assert listing.stdout == oracle_listing.stdout and "é.ts" in listing.stdout, (listing, oracle_listing)
 
     print("Project CLI passed source discovery, cross-file checks, diagnostics and no-emit cases")
 

@@ -354,11 +354,14 @@ pub fn load(input: &str) -> Result<Config, String> {
                 types_explicit = true;
             }
             "target" => {
-                config.default_lib = String::from(match text(&value, "target")? {
-                    "es6" | "ES6" | "es2015" | "ES2015" => "es2015",
-                    "es2026" | "ES2026" => "es2026",
-                    _ => return Err(String::from("unsupported project target")),
-                });
+                let target = text(&value, "target")?.to_ascii_lowercase();
+                config.default_lib = match target.as_str() {
+                    "es6" => String::from("es2015"),
+                    "es2015" | "es2016" | "es2017" | "es2018" | "es2019" |
+                    "es2020" | "es2021" | "es2022" | "es2023" | "es2024" |
+                    "es2025" | "es2026" | "esnext" => target,
+                    _ => return Err(format!("unsupported project target '{}'", target)),
+                };
             }
             "moduleDetection" => {
                 let mode = text(&value, "moduleDetection")?;
