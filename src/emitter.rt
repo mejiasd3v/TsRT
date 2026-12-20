@@ -16,12 +16,12 @@
 
 use crate::checker::{self, split_var_decl};
 use crate::parser::{
-    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION,
+    self, Ast, NODE_ARRAY_BINDING_PATTERN, NODE_ARRAY_LITERAL_EXPRESSION, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION,
     NODE_BLOCK, NODE_BREAK_STATEMENT, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
     NODE_FLAG_TRAILING_COMMA, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
-    NODE_MODULE_DECLARATION, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
+    NODE_MODULE_DECLARATION, NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION,
     NODE_TYPE_ASSERTION_EXPRESSION, NODE_TYPE_PARAMETER, NODE_TYPEOF_EXPRESSION,
@@ -948,18 +948,69 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    fn emit_list_literal(&mut self, n: parser::Node, is_object: bool) -> Result<(), EmitError> {
+    fn emit_binding_name(&mut self, id: u32) -> Result<(), EmitError> {
+        let n = *self.ast.node(id);
+        match n.kind {
+            NODE_OBJECT_BINDING_PATTERN => self.emit_delimited_list(n, true),
+            NODE_ARRAY_BINDING_PATTERN => self.emit_delimited_list(n, false),
+            _ => {
+                self.w.write_str(self.node_text(id));
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_binding_element(&mut self, id: u32) -> Result<(), EmitError> {
+        let parts = self.ast.binding_element_parts(id);
+        if parts.name == NONE {
+            return Ok(());
+        }
+        let name = *self.ast.node(parts.name);
+        if parts.rest != NONE {
+            self.w.write_str("...");
+            self.emit_inline_comments(self.ast.node(parts.rest).end, name.data, true, false);
+        }
+        if parts.property != NONE {
+            let property = self.ast.node(parts.property);
+            let colon = find_byte_outside_comments(self.bytes, property.end as usize, name.data as usize, b':')
+                .ok_or(EmitError { pos: property.end, reason: "expected : in binding element" })? as u32;
+            self.w.write_str(self.node_text(parts.property));
+            self.emit_inline_comments(property.end, colon, true, false);
+            self.w.write_ascii(':');
+            self.emit_inline_comments(colon + 1, name.data, true, false);
+            if !self.w.line_start {
+                self.w.write_space();
+            }
+        }
+        self.emit_binding_name(parts.name)?;
+        if parts.initializer != NONE {
+            let start = self.ast.first_token_start(parts.initializer);
+            let equals = find_byte_outside_comments(self.bytes, name.end as usize, start as usize, b'=')
+                .ok_or(EmitError { pos: name.end, reason: "expected binding element initializer" })? as u32;
+            self.emit_inline_comments(name.end, equals, true, false);
+            self.w.write_str(" =");
+            self.emit_inline_comments(equals + 1, start, true, false);
+            if !self.w.line_start {
+                self.w.write_space();
+            }
+            self.emit_expr(parts.initializer)?;
+        }
+        Ok(())
+    }
+
+    fn emit_delimited_list(&mut self, n: parser::Node, is_object: bool) -> Result<(), EmitError> {
         let open_char = if is_object { '{' } else { '[' };
         let close_char = if is_object { '}' } else { ']' };
         let open_pos = n.data;
         let close_pos = if n.end > 0 { n.end - 1 } else { n.end };
-        let open_nl = (n.flags & NODE_FLAG_MULTILINE) != 0;
+        let binding = n.kind == NODE_OBJECT_BINDING_PATTERN || n.kind == NODE_ARRAY_BINDING_PATTERN;
+        let open_nl = !binding && (n.flags & NODE_FLAG_MULTILINE) != 0;
         let has_trailing_comma = (n.flags & NODE_FLAG_TRAILING_COMMA) != 0;
 
         self.w.write_ascii(open_char);
         let first_item = n.first_child;
         if first_item == NONE {
-            if open_nl || checker::has_line_break(self.bytes, (open_pos + 1) as usize, close_pos as usize) {
+            if open_nl || !binding && checker::has_line_break(self.bytes, (open_pos + 1) as usize, close_pos as usize) {
                 self.skip_same_line_comments(open_pos + 1, close_pos);
                 self.w.write_line();
                 self.emit_leading_comments(open_pos + 1, close_pos, false);
@@ -974,7 +1025,7 @@ impl<'a> Emitter<'a> {
 
         let first_start = self.ast.first_token_start(first_item);
         let mut indented = false;
-        if open_nl || checker::has_line_break(self.bytes, (open_pos + 1) as usize, first_start as usize) {
+        if open_nl || !binding && checker::has_line_break(self.bytes, (open_pos + 1) as usize, first_start as usize) {
             self.skip_same_line_comments(open_pos + 1, first_start);
             self.w.increase_indent();
             indented = true;
@@ -990,7 +1041,9 @@ impl<'a> Emitter<'a> {
         let mut cur = first_item;
         while cur != NONE {
             let cn = *self.ast.node(cur);
-            if is_object {
+            if binding {
+                self.emit_binding_element(cur)?;
+            } else if is_object {
                 self.emit_object_member(cur)?;
             } else {
                 self.emit_expr(cur)?;
@@ -1012,9 +1065,13 @@ impl<'a> Emitter<'a> {
                         });
                     }
                 };
-                self.emit_list_comments_gap(cn.end, comma_pos, &mut indented);
+                if binding {
+                    self.emit_inline_comments(cn.end, comma_pos, true, false);
+                } else {
+                    self.emit_list_comments_gap(cn.end, comma_pos, &mut indented);
+                }
                 self.w.write_ascii(',');
-                if checker::has_line_break(self.bytes, cn.end as usize, next_start as usize) {
+                if !binding && checker::has_line_break(self.bytes, cn.end as usize, next_start as usize) {
                     self.emit_trailing_comments(comma_pos + 1, next_start);
                     if !indented {
                         self.w.increase_indent();
@@ -1045,14 +1102,18 @@ impl<'a> Emitter<'a> {
                             });
                         }
                     };
-                    self.emit_list_comments_gap(cn.end, comma_pos, &mut indented);
+                    if binding {
+                        self.emit_inline_comments(cn.end, comma_pos, true, false);
+                    } else {
+                        self.emit_list_comments_gap(cn.end, comma_pos, &mut indented);
+                    }
                     self.w.write_ascii(',');
                     comma_pos + 1
                 } else {
                     cn.end
                 };
                 let close_nl = open_nl
-                    || checker::has_line_break(self.bytes, after_pos as usize, close_pos as usize);
+                    || !binding && checker::has_line_break(self.bytes, after_pos as usize, close_pos as usize);
                 if close_nl {
                     self.emit_trailing_comments(after_pos, close_pos);
                     if !indented {
@@ -1522,10 +1583,10 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         if k == NODE_OBJECT_LITERAL_EXPRESSION {
-            return self.emit_list_literal(n, true);
+            return self.emit_delimited_list(n, true);
         }
         if k == NODE_ARRAY_LITERAL_EXPRESSION {
-            return self.emit_list_literal(n, false);
+            return self.emit_delimited_list(n, false);
         }
         if k == NODE_ELEMENT_ACCESS_EXPRESSION {
             let base_id = n.first_child;
@@ -1899,7 +1960,7 @@ impl<'a> Emitter<'a> {
             self.w.write_str("...");
             self.emit_inline_comments(self.ast.node(parts.rest).end, name.data, true, false);
         }
-        self.w.write_str(self.node_text(parts.name));
+        self.emit_binding_name(parts.name)?;
 
         let mut end = name.end;
         if parts.optional != NONE {
@@ -2003,7 +2064,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             first = false;
-            self.w.write_str(self.node_text(name_id));
+            self.emit_binding_name(name_id)?;
             let after_name = if type_id != NONE {
                 let type_start = self.ast.first_token_start(type_id);
                 if let Some(colon_pos) = find_byte_outside_comments(

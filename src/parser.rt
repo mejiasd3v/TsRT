@@ -52,6 +52,7 @@ pub const NODE_INDEXED_ACCESS_TYPE: u16 = 200;
 pub const NODE_MAPPED_TYPE: u16 = 201;
 pub const NODE_LITERAL_TYPE: u16 = 202;
 pub const NODE_NAMED_TUPLE_MEMBER: u16 = 203;
+pub const NODE_OBJECT_BINDING_PATTERN: u16 = 207;
 pub const NODE_ARRAY_BINDING_PATTERN: u16 = 208;
 pub const NODE_BINDING_ELEMENT: u16 = 209;
 pub const NODE_ARRAY_LITERAL_EXPRESSION: u16 = 210;
@@ -96,9 +97,11 @@ pub const NODE_FLAG_VAR: u16 = 0;
 pub const NODE_FLAG_LET: u16 = 1;
 pub const NODE_FLAG_CONST: u16 = 2;
 
-// `Block`, `TypeLiteral`, `ArrayLiteralExpression`, `ObjectLiteralExpression` flags.
+// Literal and binding list flags. Binding patterns use only the trailing-comma bit.
 pub const NODE_FLAG_MULTILINE: u16 = 1;
 pub const NODE_FLAG_TRAILING_COMMA: u16 = 2;
+pub const NODE_FLAG_BINDING_ELEMENT_PROPERTY: u16 = 1;
+pub const NODE_FLAG_BINDING_ELEMENT_DEFAULT: u16 = 2;
 
 // Namespace, enum, variable statement and function declaration flags.
 pub const NODE_FLAG_AMBIENT_CONTEXT: u16 = 1;
@@ -173,6 +176,13 @@ pub struct ParameterParts {
     pub name: u32,
     pub optional: u32,
     pub type_node: u32,
+    pub initializer: u32,
+}
+
+pub struct BindingElementParts {
+    pub rest: u32,
+    pub property: u32,
+    pub name: u32,
     pub initializer: u32,
 }
 
@@ -252,6 +262,31 @@ impl Ast {
             (next, NONE)
         };
         ParameterParts { rest, name, optional, type_node, initializer }
+    }
+
+    pub fn binding_element_parts(&self, id: u32) -> BindingElementParts {
+        let element = self.node(id);
+        let mut name = element.first_child;
+        let rest = if name != NONE && self.node(name).kind == Kind::DotDotDotToken as u16 {
+            let token = name;
+            name = self.node(name).next_sibling;
+            token
+        } else {
+            NONE
+        };
+        let property = if element.flags & NODE_FLAG_BINDING_ELEMENT_PROPERTY != 0 {
+            let key = name;
+            name = self.node(name).next_sibling;
+            key
+        } else {
+            NONE
+        };
+        let initializer = if element.flags & NODE_FLAG_BINDING_ELEMENT_DEFAULT != 0 {
+            self.node(name).next_sibling
+        } else {
+            NONE
+        };
+        BindingElementParts { rest, property, name, initializer }
     }
 
     #[inline]
@@ -1042,14 +1077,24 @@ impl<'a> Parser<'a> {
                 self.alloc_node(NODE_LITERAL_TYPE, 0, pos, self.node_pos(), literal, 0)
             }
             Kind::MinusToken => {
-                if !self.allow_type_probe("negative literal type") {
-                    return NONE;
-                }
+                let minus = self.token_start();
+                self.require_type_semantics(minus, "negative literal type");
                 self.next_token();
                 if self.token != Kind::NumericLiteral && self.token != Kind::BigIntLiteral {
                     return self.set_error(self.token_start(), "expected numeric literal");
                 }
-                self.parse_token_node()
+                let magnitude = self.parse_literal();
+                if self.error.is_some() {
+                    return NONE;
+                }
+                let end = self.node_pos();
+                let literal = self.alloc_node(
+                    NODE_PREFIX_UNARY_EXPRESSION, Kind::MinusToken as u16, pos, end, magnitude, minus,
+                );
+                if self.error.is_some() {
+                    return NONE;
+                }
+                self.alloc_node(NODE_LITERAL_TYPE, 0, pos, end, literal, 0)
             }
             Kind::TypeOfKeyword => self.parse_type_query(),
             kind => {
@@ -1982,7 +2027,7 @@ impl<'a> Parser<'a> {
         let mut first = NONE;
         let mut last = NONE;
 
-        let name = self.parse_binding_identifier();
+        let name = self.parse_declaration_binding_name();
         if self.error.is_some() {
             return NONE;
         }
@@ -2168,9 +2213,11 @@ impl<'a> Parser<'a> {
             && matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType)
         {
             self.require_type_semantics(self.token_start(), "array rest parameter binding");
-            self.parse_array_binding_pattern()
-        } else {
+            self.parse_binding_pattern(NODE_ARRAY_BINDING_PATTERN)
+        } else if context == ParameterContext::IndexSignature {
             self.parse_binding_identifier()
+        } else {
+            self.parse_declaration_binding_name()
         };
         if self.error.is_some() {
             return NONE;
@@ -2221,47 +2268,42 @@ impl<'a> Parser<'a> {
         self.alloc_node(NODE_PARAMETER, flags, pos, end, first, 0)
     }
 
-    fn parse_array_binding_pattern(&mut self) -> u32 {
+    fn parse_declaration_binding_name(&mut self) -> u32 {
+        if self.token == Kind::OpenBraceToken {
+            self.require_type_semantics(self.token_start(), "object binding pattern");
+            self.parse_binding_pattern(NODE_OBJECT_BINDING_PATTERN)
+        } else {
+            self.parse_binding_identifier()
+        }
+    }
+
+    fn parse_nested_binding_name(&mut self) -> u32 {
+        match self.token {
+            Kind::OpenBraceToken => self.parse_binding_pattern(NODE_OBJECT_BINDING_PATTERN),
+            Kind::OpenBracketToken => self.parse_binding_pattern(NODE_ARRAY_BINDING_PATTERN),
+            _ => self.parse_binding_identifier(),
+        }
+    }
+
+    fn parse_binding_pattern(&mut self, kind: u16) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.next_token(); // [
+        let object = kind == NODE_OBJECT_BINDING_PATTERN;
+        let (close, close_error) = if object {
+            (Kind::CloseBraceToken, "expected , or } in object binding pattern")
+        } else {
+            (Kind::CloseBracketToken, "expected , or ] in array binding pattern")
+        };
+        self.next_token();
         let mut first = NONE;
         let mut last = NONE;
-        while self.token != Kind::CloseBracketToken {
-            let element_pos = self.node_pos();
-            let element_start = self.token_start();
-            let mut element_first = NONE;
-            let mut element_last = NONE;
+        let mut trailing_comma = false;
+        while self.token != close {
             let rest = self.token == Kind::DotDotDotToken;
-            if self.token != Kind::CommaToken {
-                if rest {
-                    let spread = self.parse_token_node();
-                    self.link_child(&mut element_first, &mut element_last, spread);
-                }
-                let name = if self.token == Kind::OpenBracketToken {
-                    self.parse_array_binding_pattern()
-                } else {
-                    self.parse_binding_identifier()
-                };
-                if self.error.is_some() {
-                    return NONE;
-                }
-                self.link_child(&mut element_first, &mut element_last, name);
-                if self.token == Kind::EqualsToken {
-                    if rest {
-                        return self.set_error(self.token_start(), "initializer on rest binding element");
-                    }
-                    self.next_token();
-                    let initializer = self.parse_assignment_expression();
-                    if self.error.is_some() {
-                        return NONE;
-                    }
-                    self.link_child(&mut element_first, &mut element_last, initializer);
-                }
+            let element = self.parse_binding_element(object, rest);
+            if self.error.is_some() {
+                return NONE;
             }
-            let element = self.alloc_node(
-                NODE_BINDING_ELEMENT, 0, element_pos, self.node_pos(), element_first, element_start,
-            );
             self.link_child(&mut first, &mut last, element);
             if rest && self.token == Kind::CommaToken {
                 return self.set_error(self.token_start(), "rest binding element must be last");
@@ -2269,11 +2311,69 @@ impl<'a> Parser<'a> {
             if !self.parse_optional(Kind::CommaToken) {
                 break;
             }
+            trailing_comma = self.token == close;
         }
-        if !self.parse_expected(Kind::CloseBracketToken, "expected , or ] in array binding pattern") {
+        if !self.parse_expected(close, close_error) {
             return NONE;
         }
-        self.alloc_node(NODE_ARRAY_BINDING_PATTERN, 0, pos, self.node_pos(), first, start)
+        let flags = if trailing_comma { NODE_FLAG_TRAILING_COMMA } else { 0 };
+        self.alloc_node(kind, flags, pos, self.node_pos(), first, start)
+    }
+
+    fn parse_binding_element(&mut self, object: bool, rest: bool) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        if !object && self.token == Kind::CommaToken {
+            return self.alloc_node(NODE_BINDING_ELEMENT, 0, pos, pos, NONE, start);
+        }
+        let mut first = NONE;
+        let mut last = NONE;
+        let mut flags = 0;
+        if rest {
+            let spread = self.parse_token_node();
+            self.link_child(&mut first, &mut last, spread);
+        }
+        let name = if object && !rest {
+            let shorthand = is_binding_identifier_kind(self.token);
+            let property = if self.token == Kind::StringLiteral {
+                self.parse_literal()
+            } else {
+                self.parse_property_name("expected object binding property")
+            };
+            if self.error.is_some() {
+                return NONE;
+            }
+            if self.parse_optional(Kind::ColonToken) {
+                self.link_child(&mut first, &mut last, property);
+                flags |= NODE_FLAG_BINDING_ELEMENT_PROPERTY;
+                self.parse_nested_binding_name()
+            } else if shorthand {
+                property
+            } else {
+                return self.set_error(self.token_start(), "expected : in object binding element");
+            }
+        } else if object {
+            self.parse_binding_identifier()
+        } else {
+            self.parse_nested_binding_name()
+        };
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.link_child(&mut first, &mut last, name);
+        if self.token == Kind::EqualsToken {
+            if rest {
+                return self.set_error(self.token_start(), "initializer on rest binding element");
+            }
+            self.next_token();
+            let initializer = self.parse_assignment_expression();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.link_child(&mut first, &mut last, initializer);
+            flags |= NODE_FLAG_BINDING_ELEMENT_DEFAULT;
+        }
+        self.alloc_node(NODE_BINDING_ELEMENT, flags, pos, self.node_pos(), first, start)
     }
 
     fn parse_block(&mut self) -> u32 {
