@@ -177,7 +177,8 @@ impl<'a> Checker<'a> {
             return Ok(if generic { TY_ERROR } else { sig.type_sym_id });
         }
         let required = self.signature_receiver(sig);
-        if arity.accepts(self.arg_nodes_buf.len() - nodes)
+        // A generic receiver is checked after type arguments are inferred and substituted.
+        if !generic && arity.accepts(self.arg_nodes_buf.len() - nodes)
             && required != TY_UNRESOLVED && required != TY_VOID
             && receiver.ty != TY_VOID && receiver.ty != TY_UNRESOLVED
             && !self.is_assignable(required, receiver.ty)

@@ -2625,8 +2625,7 @@ impl<'a> Parser<'a> {
             return;
         }
         let mut allow_this = matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType
-            | ParameterContext::ObjectSignature)
-            && (*last == NONE || self.nodes[*last as usize].kind != NODE_TYPE_PARAMETER);
+            | ParameterContext::ObjectSignature);
         loop {
             let rest = self.token == Kind::DotDotDotToken;
             let param = self.parse_parameter(context, allow_this);

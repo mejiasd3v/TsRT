@@ -6585,7 +6585,7 @@ impl<'a> Checker<'a> {
             && self.ast.node(cur).flags & parser::NODE_FLAG_PARAMETER_THIS != 0
         {
             let parameter = self.ast.parameter_parts(cur);
-            if parameter.type_node == NONE || type_params != 0 {
+            if parameter.type_node == NONE {
                 return Err(CheckError { pos: self.ast.node(parameter.name).data, reason: "explicit this parameter" });
             }
             receiver = self.resolve_type_node(parameter.type_node)?;
@@ -9331,6 +9331,11 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.infer_type_argument(p.type_sym_id, a.type_sym_id, start, depth + 1, merge);
+                let wanted_receiver = self.signature_receiver(p);
+                let actual_receiver = self.signature_receiver(a);
+                if wanted_receiver != TY_UNRESOLVED && actual_receiver != TY_UNRESOLVED {
+                    self.infer_type_argument(wanted_receiver, actual_receiver, start, depth + 1, false);
+                }
                 if let (Some(wanted), Some(offered)) = (self.signature_predicate(p), self.signature_predicate(a)) {
                     if wanted.parameter == offered.parameter {
                         self.infer_type_argument(wanted.asserted, offered.asserted, start, depth + 1, merge);
@@ -9490,7 +9495,7 @@ impl<'a> Checker<'a> {
             self.get_return_type_of_fn(fn_id)?
         };
         self.check_generic_application(
-            params, ret, nodes, supplied, first_type_arg, type_arg_count, context, pos, call, predicate,
+            params, ret, nodes, supplied, first_type_arg, type_arg_count, context, pos, call, predicate, None,
         )
     }
 
@@ -9598,6 +9603,7 @@ impl<'a> Checker<'a> {
         pos: u32,
         call: u32,
         predicate: Option<TypePredicate>,
+        receiver: Option<(u32, CallReceiver)>,
     ) -> Result<u32, CheckError> {
         let before = self.diagnostics.len();
         let start = self.bindings.len();
@@ -9621,6 +9627,20 @@ impl<'a> Checker<'a> {
             self.bind_type_arguments(params.type_start, arg, params.type_count, type_arg_count)?;
         }
         if type_arg_count == 0 {
+            if let Some((required, actual)) = receiver {
+                if actual.ty != TY_VOID && actual.ty != TY_UNRESOLVED {
+                    // Inferring from an overloaded callable uses its last signature.
+                    // Receiver assignment below still sees the complete callable.
+                    let mut offered = actual.ty;
+                    if self.callable_type(required).is_some() {
+                        let target = self.call_target(offered);
+                        if let Some(overload) = self.overload_slot(target) {
+                            offered = self.type_list[(overload.prop_start + overload.prop_count - 1) as usize];
+                        }
+                    }
+                    self.infer_type_argument(required, offered, start, 0, false);
+                }
+            }
             let mut deferred_callbacks = false;
             let mut i = 0usize;
             while i < supplied {
@@ -9689,8 +9709,22 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let before_constraints = self.diagnostics.len();
         if self.has_generic_clauses {
             self.finalize_type_arguments(start, first_type_arg, type_arg_count, pos)?;
+        }
+        if let Some((required, actual)) = receiver.filter(|_| self.diagnostics.len() == before_constraints) {
+            let wanted = self.substitute_type(required, start, actual.pos, 0)?;
+            if !self.valid_call_receiver(wanted, actual)? {
+                self.check_assignable(actual.pos, wanted, actual.ty, DIAG_INVALID_CALL_RECEIVER);
+                if type_arg_count != 0 {
+                    self.check_arguments_for_receiver_error(params, nodes, supplied, start)?;
+                }
+                let result = self.substitute_type(ret, start, pos, 0)?;
+                self.args_buf.truncate(raw_start);
+                self.bindings.truncate(start);
+                return Ok(result);
+            }
         }
         let mut i = 0usize;
         while i < supplied {
@@ -9982,6 +10016,37 @@ impl<'a> Checker<'a> {
         Ok(TY_ERROR)
     }
 
+    fn valid_call_receiver(&mut self, required: u32, receiver: CallReceiver) -> Result<bool, CheckError> {
+        if matches!(required, TY_UNRESOLVED | TY_VOID) {
+            return Ok(true);
+        }
+        if receiver.ty == TY_UNRESOLVED {
+            return Err(CheckError { pos: receiver.pos, reason: "explicit this on a namespace receiver" });
+        }
+        Ok(self.is_assignable(required, receiver.ty))
+    }
+
+    fn check_arguments_for_receiver_error(
+        &mut self, params: CallParams, nodes: usize, supplied: usize, bindings: usize,
+    ) -> Result<(), CheckError> {
+        // Check the argument expressions. The receiver error replaces their assignability errors.
+        for i in 0..supplied {
+            let arg = self.arg_nodes_buf[nodes + i];
+            if arg.ty != TY_UNRESOLVED {
+                continue;
+            }
+            let inner = unwrap_parens(self.ast, arg.node);
+            if is_callable_expression(self.ast.node(inner).kind) {
+                let pattern = self.call_parameter_type(params, i);
+                let wanted = self.substitute_type(pattern, bindings, self.ast.first_token_start(arg.node), 0)?;
+                self.check_callable_expression(inner, wanted)?;
+            } else {
+                self.check_expr(arg.node)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_member_signature(
         &mut self,
         sig: StructType,
@@ -10010,45 +10075,22 @@ impl<'a> Checker<'a> {
             return Ok(TY_ERROR);
         }
         let required = self.signature_receiver(sig);
-        if required != TY_UNRESOLVED && required != TY_VOID {
-            if receiver.ty == TY_UNRESOLVED {
-                return Err(CheckError { pos: receiver.pos, reason: "explicit this on a namespace receiver" });
-            }
-            if !self.is_assignable(required, receiver.ty) {
-                self.error_at(receiver.pos, DIAG_INVALID_CALL_RECEIVER);
-                // The failing receiver takes precedence over argument assignability.
-                // Still check argument expressions and retain the signature's result.
-                for i in 0..supplied {
-                    let arg = self.arg_nodes_buf[nodes + i];
-                    if arg.ty != TY_UNRESOLVED {
-                        continue;
-                    }
-                    let arg = arg.node;
-                    let inner = unwrap_parens(self.ast, arg);
-                    let want = self.type_list[value_start + arity.parameter_index(i)];
-                    if is_callable_expression(self.ast.node(inner).kind) {
-                        self.check_callable_expression(inner, want)?;
-                    } else {
-                        self.check_expr(arg)?;
-                    }
-                }
-                return Ok(sig.type_sym_id);
-            }
-        }
+        let params = CallParams {
+            start: value_start as u32, arity, type_start: sig.prop_start, type_count, arena: true,
+        };
         if type_count != 0 {
-            let params = CallParams {
-                start: value_start as u32,
-                arity,
-                type_start: sig.prop_start,
-                type_count,
-                arena: true,
-            };
             return self.check_generic_application(
                 params, sig.type_sym_id, nodes, supplied, first_type_arg, type_arg_count, context, pos,
                 receiver.call, self.signature_predicate(sig),
+                (!matches!(required, TY_UNRESOLVED | TY_VOID)).then_some((required, receiver)),
             );
         }
         let diagnostics_before = self.diagnostics.len();
+        if !self.valid_call_receiver(required, receiver)? {
+            self.error_at(receiver.pos, DIAG_INVALID_CALL_RECEIVER);
+            self.check_arguments_for_receiver_error(params, nodes, supplied, self.bindings.len())?;
+            return Ok(sig.type_sym_id);
+        }
         let mut i = 0usize;
         while i < supplied {
             let arg = self.arg_nodes_buf[nodes + i];
@@ -10224,6 +10266,7 @@ impl<'a> Checker<'a> {
         let seen_start = self.prop_scratch.len();
         let before = self.diagnostics.len();
         let mut excess = NONE;
+        let mut reported_excess = false;
         let mut member = self.ast.node(obj_id).first_child;
         while member != NONE {
             let mn = *self.ast.node(member);
@@ -10269,6 +10312,7 @@ impl<'a> Checker<'a> {
                         } else {
                             if !is_dup && !indexed {
                                 self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                                reported_excess = true;
                             } else if !is_dup && excess == NONE {
                                 excess = nn.data;
                             }
@@ -10322,6 +10366,7 @@ impl<'a> Checker<'a> {
                         } else {
                             if !is_dup && !indexed {
                                 self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                                reported_excess = true;
                             } else if !is_dup && excess == NONE {
                                 excess = nn.data;
                             }
@@ -10344,6 +10389,7 @@ impl<'a> Checker<'a> {
         }
         if excess != NONE && self.diagnostics.len() == before {
             self.error_at(excess, DIAG_EXCESS_PROPERTY);
+            reported_excess = true;
         }
         let mut missing = 0u32;
         let mut incompatible_inherited = false;
@@ -10365,14 +10411,16 @@ impl<'a> Checker<'a> {
             j += 1;
         }
         self.matched_buf.truncate(matched_start);
-        if missing != 0 && target != target_obj {
-            self.error_at(diag_pos, fallback_code);
-        } else if missing == 1 {
-            self.error_at(diag_pos, DIAG_MISSING_PROPERTY);
-        } else if missing >= 2 {
-            self.error_at(diag_pos, DIAG_MISSING_PROPERTIES);
-        } else if incompatible_inherited {
-            self.error_at(diag_pos, fallback_code);
+        if !reported_excess {
+            if missing != 0 && target != target_obj {
+                self.error_at(diag_pos, fallback_code);
+            } else if missing == 1 {
+                self.error_at(diag_pos, DIAG_MISSING_PROPERTY);
+            } else if missing >= 2 {
+                self.error_at(diag_pos, DIAG_MISSING_PROPERTIES);
+            } else if incompatible_inherited {
+                self.error_at(diag_pos, fallback_code);
+            }
         }
         if self.diagnostics.len() == before && self.object_signatures(target_obj) != NO_SIGNATURES {
             self.error_at(diag_pos, fallback_code);
