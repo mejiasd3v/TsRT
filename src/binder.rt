@@ -17,7 +17,7 @@
 //   isolation and reused directly by the checker.
 
 use crate::parser::{
-    Ast, NODE_BLOCK, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
+    Ast, NODE_BLOCK, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
     NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
@@ -147,7 +147,15 @@ pub struct BoundProgram {
 
 #[inline]
 pub fn declaration_head(ast: &Ast, id: u32) -> u32 {
-    ast.declaration_child(ast.node(id))
+    let node = ast.node(id);
+    if node.kind == NODE_PARAMETER {
+        let first = node.first_child;
+        if ast.node(first).kind == Kind::DotDotDotToken as u16 {
+            return ast.node(first).next_sibling;
+        }
+        return first;
+    }
+    ast.declaration_child(node)
 }
 
 #[inline]
@@ -559,7 +567,7 @@ impl BoundProgram {
                             if !self.verify_owner_lookup(bytes, psym_id) {
                                 return Err("owner scope table mismatch for Parameter");
                             }
-                            let pname = &nodes[cn.first_child as usize];
+                            let pname = &nodes[declaration_head(ast, child) as usize];
                             let psym = &symbols[psym_id as usize];
                             let pscope = &scopes[psym.scope_id as usize];
                             t = t.wrapping_add(1);
@@ -1136,12 +1144,14 @@ impl<'a> Binder<'a> {
 
         let mut child = name_node.next_sibling;
         let mut body_id = NONE;
+        let mut has_parameter_initializer = false;
         while child != NONE {
             let cn = self.ast.node(child);
             if cn.kind == NODE_TYPE_PARAMETER {
                 self.declare_symbol(fn_scope, child, SYMBOL_TYPE_PARAMETER, SYMBOL_TYPE);
             } else if cn.kind == NODE_PARAMETER {
-                let pname = self.ast.node(cn.first_child);
+                let pname = self.ast.node(declaration_head(self.ast, child));
+                has_parameter_initializer |= cn.flags & NODE_FLAG_PARAMETER_DEFAULT != 0;
                 if pname.end - pname.data == 4 || pname.end - pname.data == 9 {
                     self.check_strict_mode_eval_or_arguments(pname.data, pname.end);
                 }
@@ -1157,9 +1167,14 @@ impl<'a> Binder<'a> {
             }
             child = cn.next_sibling;
         }
-        // Function body `Block` has `ContainerFlags::None` in TSRS, so its direct
-        // declarations bind straight into `fn_scope`.
+        // A default expression can see parameters and outer declarations, but
+        // cannot see declarations from the function body.
         if body_id != NONE {
+            if has_parameter_initializer {
+                let body_scope = self.push_scope(body_id, fn_scope);
+                self.container = body_scope;
+                self.block_scope_container = body_scope;
+            }
             self.bind_each_statement_functions_first(self.ast.node(body_id).first_child);
         }
 

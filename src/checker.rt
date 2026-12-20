@@ -23,7 +23,7 @@ use crate::binder::{
 use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
-    NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION,
+    NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
     NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INTERFACE_DECLARATION, NODE_LITERAL_TYPE,
     NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
     NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
@@ -100,8 +100,14 @@ const STRUCT_CALLABLE: u8 = 6;
 const STRUCT_BOXED: u8 = 7;
 const STRUCT_OVERLOAD: u8 = 8;
 const METHOD_CALLABLE: u32 = 1 << 31;
-const OPTIONAL_LAST_PARAMETER: u32 = 1 << 30;
-const CALLABLE_TYPE_COUNT_MASK: u32 = !(METHOD_CALLABLE | OPTIONAL_LAST_PARAMETER);
+const REST_PARAMETER: u32 = 1 << 30;
+const OPTIONAL_PARAMETER_SHIFT: u32 = 16;
+const OPTIONAL_LAST_PARAMETER: u32 = 1 << OPTIONAL_PARAMETER_SHIFT;
+const OPTIONAL_PARAMETER_MASK: u32 = REST_PARAMETER - OPTIONAL_LAST_PARAMETER;
+const CALLABLE_TYPE_COUNT_MASK: u32 = (1 << OPTIONAL_PARAMETER_SHIFT) - 1;
+const PARAM_DEFAULT_PENDING: u8 = 1;
+const PARAM_DEFAULT_CHECKING: u8 = 2;
+const PARAM_DEFAULT_READY: u8 = 3;
 const BOX_OBJECT: usize = 0;
 const BOX_STRING: usize = 1;
 const BOX_NUMBER: usize = 2;
@@ -127,6 +133,7 @@ const EXT_IFACE_FINALIZED: u8 = 1 << 6;
 const EXT_AMBIENT_VAR: u8 = 1 << 7;
 
 // TSRS diagnostic codes.
+pub const DIAG_REQUIRED_AFTER_OPTIONAL_PARAM: u32 = 1016;
 pub const DIAG_DUP_OBJECT_PROPERTY: u32 = 1117;
 pub const DIAG_CONST_INIT: u32 = 1155;
 pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
@@ -147,6 +154,9 @@ pub const DIAG_OPERATOR_TYPES: u32 = 2365;
 pub const DIAG_COMPARISON_UNINTENTIONAL: u32 = 2367;
 pub const DIAG_MISSING_END_RETURN: u32 = 2366;
 pub const DIAG_EXPECT_RETURN: u32 = 2355;
+pub const DIAG_REST_PARAM_NOT_ARRAY: u32 = 2370;
+pub const DIAG_PARAM_REFERENCES_SELF: u32 = 2372;
+pub const DIAG_PARAM_REFERENCES_LATER: u32 = 2373;
 pub const DIAG_DUPLICATE_FUNCTION: u32 = 2393;
 pub const DIAG_DUPLICATE_INDEX: u32 = 2374;
 pub const DIAG_OVERLOAD_OPTIONALITY: u32 = 2386;
@@ -170,6 +180,7 @@ pub const DIAG_READONLY_INDEX: u32 = 2542;
 pub const DIAG_CANNOT_FIND_NAME_WITH_SUGGESTION: u32 = 2552;
 pub const DIAG_NO_COMMON_PROPERTIES: u32 = 2559;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
+pub const DIAG_TOO_FEW_REST_ARGUMENTS: u32 = 2555;
 pub const DIAG_WRONG_TYPE_ARG_COUNT: u32 = 2558;
 pub const DIAG_NO_OVERLOAD_ARG_COUNT: u32 = 2575;
 pub const DIAG_CANNOT_FIND_NAMESPACE: u32 = 2503;
@@ -194,6 +205,8 @@ pub const DIAG_VALUE_AS_TYPE: u32 = 2749;
 pub const DIAG_IMPLICIT_ANY_VAR: u32 = 7005;
 pub const DIAG_IMPLICIT_ANY_PARAM: u32 = 7006;
 pub const DIAG_IMPLICIT_ANY_RETURN: u32 = 7010;
+pub const DIAG_IMPLICIT_ANY_REST_PARAM: u32 = 7019;
+pub const DIAG_CIRCULAR_PARAMETER_TYPE: u32 = 7022;
 pub const DIAG_IMPLICIT_ANY_INDEX: u32 = 7015;
 pub const DIAG_IMPLICIT_ANY_RETURN_CIRCULAR: u32 = 7023;
 pub const DIAG_ELEMENT_IMPLICITLY_ANY_INDEX: u32 = 7053;
@@ -301,11 +314,11 @@ pub struct StructType {
     // For `STRUCT_OBJECT`: start index in `props`.
     // For `STRUCT_ARRAY`: element `TypeId`.
     // For `STRUCT_UNION` and `STRUCT_TUPLE`: range in `type_list`.
-    // For `STRUCT_CALLABLE`: type parameters followed by value parameter types in `type_list`.
+    // For `STRUCT_CALLABLE`: type parameters followed by argument types in `type_list`.
     pub prop_start: u32,
     pub prop_count: u32,
     pub table_offset: u32,
-    // Power-of-two capacity minus 1 (`0` means linear scan is used).
+    // Object lookup mask, or signature flags for `STRUCT_CALLABLE`.
     pub table_mask: u32,
     pub type_sym_id: u32,
 }
@@ -318,19 +331,22 @@ pub struct FnInfo {
     pub body_id: u32,
     pub param_start: u32,
     pub param_count: u32,
-    pub type_param_count: u32,
+    signature_flags: u32,
     pub ret_type_node: u32,
     pub ret_ty: u32,
     pub body_checked: bool,
     pub has_circular_diag: bool,
+    default_state: u8,
 }
 
+#[derive(Clone, Copy)]
 pub struct ParamInfo {
     pub node_id: u32,
     pub name_node: u32,
     pub sym_id: u32,
     pub type_node: u32,
     pub ty: u32,
+    default_flow: u32,
 }
 
 pub struct CheckedProgram {
@@ -611,6 +627,7 @@ fn is_type_node_kind(kind: u16) -> bool {
         || kind == NODE_TUPLE_TYPE
         || kind == NODE_UNION_TYPE
         || kind == NODE_PARENTHESIZED_TYPE
+        || kind == NODE_FUNCTION_TYPE
         || kind == NODE_LITERAL_TYPE
         || kind == NODE_THIS_TYPE
         || kind == Kind::StringKeyword as u16
@@ -899,7 +916,7 @@ impl CheckedProgram {
                             if !is_observable_tag(ptag) {
                                 return Err("unsupported parameter type projection");
                             }
-                            let pname = &nodes[cn.first_child as usize];
+                            let pname = &nodes[declaration_head(ast, child) as usize];
                             push_check_row(
                                 out,
                                 NODE_PARAMETER as u64,
@@ -1054,7 +1071,7 @@ impl CheckedProgram {
                             if !is_observable_tag(ptag) {
                                 return Err("unsupported parameter type projection");
                             }
-                            let pname = &nodes[cn.first_child as usize];
+                            let pname = &nodes[declaration_head(ast, child) as usize];
                             t = t.wrapping_add(1);
                             push_field(&mut c, NODE_PARAMETER as u64);
                             push_field(&mut c, pname.pos as u64);
@@ -1176,10 +1193,66 @@ struct GenericInstance {
 #[derive(Clone, Copy)]
 struct CallParams {
     start: u32,
-    count: u32,
+    arity: CallArity,
     type_start: u32,
     type_count: u32,
     arena: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CallArity {
+    // The stored final slot is a rest element when `rest` is set.
+    fixed: usize,
+    required: usize,
+    rest: bool,
+}
+
+impl CallArity {
+    #[inline]
+    fn new(count: u32, flags: u32) -> CallArity {
+        let rest = flags & REST_PARAMETER != 0;
+        let fixed = count as usize - usize::from(rest);
+        let optional = ((flags & OPTIONAL_PARAMETER_MASK) >> OPTIONAL_PARAMETER_SHIFT) as usize;
+        CallArity { fixed, required: fixed - optional, rest }
+    }
+
+    #[inline]
+    fn from_signature(signature: StructType) -> CallArity {
+        let type_count = signature.table_mask & CALLABLE_TYPE_COUNT_MASK;
+        CallArity::new(signature.prop_count - type_count, signature.table_mask)
+    }
+
+    #[inline]
+    fn limit(self) -> usize {
+        if self.rest { usize::MAX } else { self.fixed }
+    }
+
+    #[inline]
+    fn accepts(self, supplied: usize) -> bool {
+        supplied >= self.required && supplied <= self.limit()
+    }
+
+    #[inline]
+    fn parameter_index(self, index: usize) -> usize {
+        if self.rest { index.min(self.fixed) } else { index }
+    }
+
+    fn shared_parameters(self, other: CallArity) -> usize {
+        if self.rest && other.rest {
+            self.fixed.max(other.fixed) + 1
+        } else {
+            self.limit().min(other.limit())
+        }
+    }
+}
+
+#[derive(Default)]
+struct DeclaredArity {
+    count: u32,
+    required: u32,
+    question_seen: bool,
+    rest: bool,
+    defaults: bool,
 }
 
 // Shared signatures from the pinned TypeScript lib.es5, lib.es2015.core, and
@@ -1438,6 +1511,9 @@ struct Checker<'a> {
     diagnostics: Vec<CheckDiagnostic>,
     current_scope: u32,
     current_fn_id: u32,
+    default_fn: u32,
+    default_param: u32,
+    default_depth: u32,
     current_fn_ret_expected: u32,
     current_fn_inferred_ret: u32,
     current_fn_saw_return: bool,
@@ -1530,6 +1606,9 @@ impl<'a> Checker<'a> {
             diagnostics: Vec::new(),
             current_scope: if scope_count > 0 { 0 } else { NONE },
             current_fn_id: NONE,
+            default_fn: NONE,
+            default_param: NONE,
+            default_depth: 0,
             current_fn_ret_expected: TY_UNRESOLVED,
             current_fn_inferred_ret: TY_UNRESOLVED,
             current_fn_saw_return: false,
@@ -3431,11 +3510,12 @@ impl<'a> Checker<'a> {
         equal: bool,
     ) -> bool {
         let count = want.table_mask & CALLABLE_TYPE_COUNT_MASK;
-        let got_optional = u32::from(got.table_mask & OPTIONAL_LAST_PARAMETER != 0);
+        let wanted = CallArity::from_signature(want);
+        let offered = CallArity::from_signature(got);
         if count != (got.table_mask & CALLABLE_TYPE_COUNT_MASK)
-            || got.prop_count - got_optional > want.prop_count
+            || offered.required > wanted.limit()
             || (equal && (want.prop_count != got.prop_count
-                || (want.table_mask ^ got.table_mask) & OPTIONAL_LAST_PARAMETER != 0))
+                || (want.table_mask ^ got.table_mask) & (OPTIONAL_PARAMETER_MASK | REST_PARAMETER) != 0))
             || self.struct_depth >= MAX_STRUCT_DEPTH
         {
             return false;
@@ -3454,9 +3534,13 @@ impl<'a> Checker<'a> {
         self.coinductive_pairs.push((target, source));
         self.struct_depth += 1;
         let mut ok = true;
-        while i < got.prop_count.min(want.prop_count) {
-            let a = self.type_list[(want.prop_start + i) as usize];
-            let b = self.type_list[(got.prop_start + i) as usize];
+        let mut i = 0usize;
+        let limit = wanted.shared_parameters(offered);
+        let want_params = (want.prop_start + count) as usize;
+        let got_params = (got.prop_start + count) as usize;
+        while i < limit {
+            let a = self.type_list[want_params + wanted.parameter_index(i)];
+            let b = self.type_list[got_params + offered.parameter_index(i)];
             let matches = if equal {
                 self.types_structurally_equal(a, b)
             } else {
@@ -4150,6 +4234,15 @@ impl<'a> Checker<'a> {
             self.resolve_type_literal_members(id, obj_ty)?;
             return Ok(obj_ty);
         }
+        if k == NODE_FUNCTION_TYPE {
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return Err(CheckError { pos: n.data, reason: "type nesting depth exceeded" });
+            }
+            self.struct_depth += 1;
+            let result = self.resolve_signature_type(n.first_child, 0, false);
+            self.struct_depth -= 1;
+            return result;
+        }
         Err(CheckError {
             pos: self.ast.first_token_start(id),
             reason: "type annotation",
@@ -4256,13 +4349,70 @@ impl<'a> Checker<'a> {
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
 
+    fn add_parameter(&mut self, declaration: &parser::ParameterParts, arity: &mut DeclaredArity) {
+        arity.count += 1;
+        arity.defaults |= declaration.initializer != NONE;
+        arity.question_seen |= declaration.optional != NONE;
+        arity.rest |= declaration.rest != NONE;
+        if declaration.rest == NONE && declaration.optional == NONE && declaration.initializer == NONE {
+            arity.required = arity.count;
+            if arity.question_seen {
+                self.error_at(self.ast.node(declaration.name).data, DIAG_REQUIRED_AFTER_OPTIONAL_PARAM);
+            }
+        }
+    }
+
+    fn signature_flags(&self, arity: &DeclaredArity, type_count: u32, pos: u32) -> Result<u32, CheckError> {
+        let optional = arity.count - u32::from(arity.rest) - arity.required;
+        if type_count > CALLABLE_TYPE_COUNT_MASK || optional > (OPTIONAL_PARAMETER_MASK >> OPTIONAL_PARAMETER_SHIFT) {
+            return Err(CheckError { pos, reason: "signature parameter count limit" });
+        }
+        let rest = if arity.rest { REST_PARAMETER } else { 0 };
+        Ok(type_count | (optional << OPTIONAL_PARAMETER_SHIFT) | rest)
+    }
+
+    // Keep an array in the parameter's body binding and its element in the callable.
+    fn declared_parameter_types(&mut self, declaration: &parser::ParameterParts) -> Result<(u32, u32), CheckError> {
+        let pos = self.ast.node(declaration.name).data;
+        let typed = if declaration.type_node != NONE {
+            self.resolve_type_node(declaration.type_node)?
+        } else if declaration.initializer != NONE {
+            TY_UNRESOLVED
+        } else if declaration.rest != NONE {
+            self.error_at(self.ast.node(declaration.rest).data, DIAG_IMPLICIT_ANY_REST_PARAM);
+            self.get_or_create_array_type(TY_ANY)
+        } else {
+            self.error_at(pos, DIAG_IMPLICIT_ANY_PARAM);
+            TY_ANY
+        };
+        if declaration.rest != NONE {
+            let element = if self.is_struct_array(typed) {
+                self.array_elem_type(typed)
+            } else if typed == TY_ANY || typed == TY_ERROR {
+                typed
+            } else if self.tuple_range(typed).is_some() || self.union_range(typed).is_some() {
+                return Err(CheckError { pos, reason: "tuple or union rest parameter type" });
+            } else {
+                self.error_at(self.ast.node(declaration.rest).data, DIAG_REST_PARAM_NOT_ARRAY);
+                TY_ERROR
+            };
+            return Ok((typed, element));
+        }
+        let argument = if typed != TY_UNRESOLVED && (declaration.optional != NONE || declaration.initializer != NONE) {
+            self.union_of(typed, TY_UNDEFINED)
+        } else {
+            typed
+        };
+        Ok((if declaration.optional != NONE { argument } else { typed }, argument))
+    }
+
     fn resolve_member_type(
         &mut self, kind: u16, first: u32, optional: u32, interface: bool,
     ) -> Result<u32, CheckError> {
         let previous = self.interface_member;
         self.interface_member = interface;
         let result = if kind == NODE_METHOD_SIGNATURE {
-            self.resolve_method_type(first, optional)
+            self.resolve_signature_type(first, optional, true)
         } else {
             self.resolve_property_type(first, optional)
         };
@@ -4270,7 +4420,7 @@ impl<'a> Checker<'a> {
         result
     }
 
-    fn resolve_method_type(&mut self, first: u32, optional: u32) -> Result<u32, CheckError> {
+    fn resolve_signature_type(&mut self, first: u32, optional: u32, method: bool) -> Result<u32, CheckError> {
         let names_start = self.method_params.len();
         let scratch = self.callable_scratch.len();
         let mut cur = first;
@@ -4292,12 +4442,13 @@ impl<'a> Checker<'a> {
             cur = self.ast.node(cur).next_sibling;
         }
         let first_param = cur;
+        let mut arity = DeclaredArity::default();
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
-            let name = self.ast.node(cur).first_child;
-            let annotation = self.ast.node(name).next_sibling;
+            let parameter = self.ast.parameter_parts(cur);
+            let name = parameter.name;
             let mut prev = first_param;
             while prev != cur {
-                let prev_name = self.ast.node(prev).first_child;
+                let prev_name = declaration_head(self.ast, prev);
                 if self.node_bytes(prev_name) == self.node_bytes(name) {
                     self.error_at(self.ast.node(prev_name).data, DIAG_DUPLICATE_IDENTIFIER);
                     self.error_at(self.ast.node(name).data, DIAG_DUPLICATE_IDENTIFIER);
@@ -4305,7 +4456,8 @@ impl<'a> Checker<'a> {
                 }
                 prev = self.ast.node(prev).next_sibling;
             }
-            let ty = self.resolve_type_node(annotation)?;
+            self.add_parameter(&parameter, &mut arity);
+            let (_, ty) = self.declared_parameter_types(&parameter)?;
             self.callable_scratch.push(ty);
             cur = self.ast.node(cur).next_sibling;
         }
@@ -4313,13 +4465,17 @@ impl<'a> Checker<'a> {
         while self.ast.node(result).kind == NODE_PARENTHESIZED_TYPE {
             result = self.ast.node(result).first_child;
         }
-        let ret = if self.interface_member && self.ast.node(result).kind == NODE_THIS_TYPE {
+        let ret = if method && self.interface_member && self.ast.node(result).kind == NODE_THIS_TYPE {
             self.has_receiver_methods = true;
             TY_THIS_RETURN
         } else {
             self.resolve_type_node(cur)?
         };
-        let ty = self.finish_callable(scratch, type_params | METHOD_CALLABLE, ret);
+        let mut flags = self.signature_flags(&arity, type_params, self.ast.first_token_start(cur))?;
+        if method {
+            flags |= METHOD_CALLABLE;
+        }
+        let ty = self.finish_callable(scratch, flags, ret);
         self.method_params.truncate(names_start);
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
@@ -5308,30 +5464,24 @@ impl<'a> Checker<'a> {
                     self.current_scope = fn_scope;
                 }
                 let param_start = self.params.len() as u32;
-                let mut param_count = 0u32;
+                let mut arity = DeclaredArity::default();
                 let (mut cur, type_param_count) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
                 while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
-                    let pname_id = self.ast.node(cur).first_child;
-                    let ppos = self.ast.node(pname_id).data;
+                    let parameter = self.ast.parameter_parts(cur);
                     let psym = self.bound.decl_symbols[cur as usize];
-                    let ptype_id = self.ast.node(pname_id).next_sibling;
-                    let ty = if ptype_id != NONE {
-                        self.parse_annotation(ptype_id)?
-                    } else {
-                        self.error_at(ppos, DIAG_IMPLICIT_ANY_PARAM);
-                        TY_ANY
-                    };
+                    self.add_parameter(&parameter, &mut arity);
+                    let (body_ty, argument_ty) = self.declared_parameter_types(&parameter)?;
                     if psym != NONE && self.sym_types[psym as usize] == TY_UNRESOLVED {
-                        self.sym_types[psym as usize] = ty;
+                        self.sym_types[psym as usize] = body_ty;
                     }
                     self.params.push(ParamInfo {
                         node_id: cur,
-                        name_node: pname_id,
+                        name_node: parameter.name,
                         sym_id: psym,
-                        type_node: ptype_id,
-                        ty,
+                        type_node: parameter.type_node,
+                        ty: argument_ty,
+                        default_flow: TY_UNRESOLVED,
                     });
-                    param_count += 1;
                     cur = self.ast.node(cur).next_sibling;
                 }
                 let mut ret_type_node = NONE;
@@ -5367,12 +5517,13 @@ impl<'a> Checker<'a> {
                     name_node: name_id,
                     body_id: cur,
                     param_start,
-                    param_count,
-                    type_param_count,
+                    param_count: arity.count,
+                    signature_flags: self.signature_flags(&arity, type_param_count, name_pos)?,
                     ret_type_node,
                     ret_ty,
                     body_checked: ambient,
                     has_circular_diag: false,
+                    default_state: if arity.defaults { PARAM_DEFAULT_PENDING } else { 0 },
                 });
                 // Collect nested functions inside the body (only valid in extended mode).
                 if cur != NONE && !self.opts.reject_extended_syntax {
@@ -5575,6 +5726,11 @@ impl<'a> Checker<'a> {
     }
 
     fn read_variable_value(&mut self, sym_id: u32, pos: u32, for_call: bool) -> Result<u32, CheckError> {
+        if self.default_fn != NONE {
+            if let Some(ty) = self.read_parameter_in_initializer(sym_id, pos)? {
+                return Ok(ty);
+            }
+        }
         let declared = self.resolve_variable_symbol(sym_id)?;
         let ext = self.sym_flags_ext[sym_id as usize];
         if self.check_var_used_before_decl(sym_id, declared, pos, !for_call) {
@@ -5653,6 +5809,138 @@ impl<'a> Checker<'a> {
         DIAG_CANNOT_FIND_NAME
     }
 
+    fn read_parameter_in_initializer(&mut self, symbol: u32, pos: u32) -> Result<Option<u32>, CheckError> {
+        let binding = &self.bound.symbols[symbol as usize];
+        let function = &self.functions[self.default_fn as usize];
+        if binding.scope_id != function.scope_id
+            || binding.value_decl == NONE
+            || self.ast.node(binding.value_decl).kind != NODE_PARAMETER
+        {
+            return Ok(None);
+        }
+        let start = function.param_start as usize;
+        let end = start + function.param_count as usize;
+        let Some(relative) = self.params[start..end].iter().position(|parameter| parameter.sym_id == symbol) else {
+            return Ok(None);
+        };
+        let index = start + relative;
+        let parameter = self.params[index];
+        if index == self.default_param as usize {
+            if parameter.type_node == NONE {
+                self.error_at(self.ast.node(parameter.name_node).data, DIAG_CIRCULAR_PARAMETER_TYPE);
+            }
+            self.error_at(pos, DIAG_PARAM_REFERENCES_SELF);
+            let ty = self.sym_types[symbol as usize];
+            return Ok(Some(if ty == TY_UNRESOLVED { TY_ANY } else { ty }));
+        }
+        if index > self.default_param as usize {
+            self.error_at(pos, DIAG_PARAM_REFERENCES_LATER);
+        }
+        if self.sym_types[symbol as usize] == TY_UNRESOLVED {
+            self.check_one_parameter_initializer(index)?;
+        }
+        let declared = self.sym_types[symbol as usize];
+        let initial = self.params[index].default_flow;
+        let fallback = if index < self.default_param as usize && initial != TY_UNRESOLVED && initial != TY_RESOLVING {
+            initial
+        } else {
+            declared
+        };
+        Ok(Some(self.flow_type(FlowKey { symbol, property: NONE }, fallback)))
+    }
+
+    fn check_one_parameter_initializer(&mut self, index: usize) -> Result<(), CheckError> {
+        let param = self.params[index];
+        let initializer = self.ast.parameter_parts(param.node_id).initializer;
+        if initializer == NONE {
+            return Ok(());
+        }
+        let pos = self.ast.node(param.name_node).data;
+        if param.default_flow == TY_RESOLVING {
+            return Err(CheckError { pos, reason: "cyclic parameter default inference" });
+        }
+        if param.default_flow != TY_UNRESOLVED {
+            return Ok(());
+        }
+        if self.default_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "parameter initializer nesting depth exceeded" });
+        }
+        self.default_depth += 1;
+        let flow_start = self.flow_facts.len();
+        self.params[index].default_flow = TY_RESOLVING;
+        let previous = self.default_param;
+        self.default_param = index as u32;
+        let declared = self.sym_types[param.sym_id as usize];
+        let (body, initial) = if param.type_node == NONE {
+            let ty = self.check_expr(initializer)?;
+            let widened = if ty == TY_EMPTY_ARRAY { self.get_or_create_array_type(TY_NEVER) } else { ty };
+            (widened, widened)
+        } else {
+            let before = self.diagnostics.len();
+            let got = self.check_expr_assignable_to(initializer, declared, pos, DIAG_NOT_ASSIGNABLE)?;
+            let initial = if self.diagnostics.len() == before && self.includes_type(declared, TY_UNDEFINED)
+                && !self.includes_type(got, TY_UNDEFINED) && got != TY_ERROR && got != TY_ANY && got != TY_UNKNOWN
+            {
+                self.partition_guard(declared, TY_UNDEFINED, false, false).1
+            } else {
+                declared
+            };
+            (declared, initial)
+        };
+        self.sym_types[param.sym_id as usize] = body;
+        self.params[index].ty = self.union_of(body, TY_UNDEFINED);
+        self.params[index].default_flow = initial;
+        self.rewind_flow(flow_start);
+        self.default_param = previous;
+        self.default_depth -= 1;
+        Ok(())
+    }
+
+    fn check_parameter_initializers(&mut self, fn_id: usize) -> Result<(), CheckError> {
+        let state = self.functions[fn_id].default_state;
+        if state == PARAM_DEFAULT_CHECKING {
+            return Err(CheckError {
+                pos: self.ast.node(self.functions[fn_id].name_node).data,
+                reason: "recursive function in parameter initializer",
+            });
+        }
+        if state != PARAM_DEFAULT_PENDING {
+            return Ok(());
+        }
+        let start = self.functions[fn_id].param_start as usize;
+        let end = start + self.functions[fn_id].param_count as usize;
+        let body_scope = self.node_scope[self.functions[fn_id].body_id as usize];
+        let mut i = start;
+        while i < end {
+            let param = self.params[i];
+            if self.bound.lookup(self.bytes, body_scope, self.node_bytes(param.name_node)).is_some() {
+                return Err(CheckError { pos: self.ast.node(param.name_node).data, reason: "body declaration shadowing a default parameter scope" });
+            }
+            i += 1;
+        }
+        let scope = self.current_scope;
+        let floor = self.flow_floor;
+        let enclosing_default_fn = self.default_fn;
+        let enclosing_default_param = self.default_param;
+        self.current_scope = self.functions[fn_id].scope_id;
+        self.flow_floor = self.flow_facts.len();
+        self.default_fn = fn_id as u32;
+        self.default_param = NONE;
+        self.functions[fn_id].default_state = PARAM_DEFAULT_CHECKING;
+        let mut i = start;
+        while i < end {
+            self.check_one_parameter_initializer(i)?;
+            i += 1;
+        }
+        self.functions[fn_id].default_state = PARAM_DEFAULT_READY;
+        self.rewind_flow(self.flow_floor);
+        self.flow_floor = floor;
+        self.current_scope = scope;
+        self.default_fn = enclosing_default_fn;
+        self.default_param = enclosing_default_param;
+        Ok(())
+    }
+
     /// Resolve and memoize a function's return type (analogous to TSRS
     /// `get_return_type_of_signature`).
     fn get_return_type_of_fn(&mut self, fn_id: usize) -> Result<u32, CheckError> {
@@ -5700,10 +5988,14 @@ impl<'a> Checker<'a> {
 
     fn function_value(&mut self, symbol: u32) -> Result<u32, CheckError> {
         let fn_id = self.sym_fn_id[symbol as usize] as usize;
+        if self.functions[fn_id].default_state != 0 {
+            self.check_parameter_initializers(fn_id)?;
+        }
         let ret = self.get_return_type_of_fn(fn_id)?;
         let scratch = self.callable_scratch.len();
         let f = &self.functions[fn_id];
-        let count = f.type_param_count;
+        let flags = f.signature_flags;
+        let count = flags & CALLABLE_TYPE_COUNT_MASK;
         let start = f.param_start;
         let end = start + f.param_count;
         let mut param = self.ast.node(f.name_node).next_sibling;
@@ -5719,7 +6011,7 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(self.params[i as usize].ty);
             i += 1;
         }
-        Ok(self.finish_callable(scratch, count, ret))
+        Ok(self.finish_callable(scratch, flags, ret))
     }
 
     fn has_callable_arm(&self, ty: u32) -> bool {
@@ -5835,7 +6127,12 @@ impl<'a> Checker<'a> {
         };
 
         let result = if fn_id != NONE {
-            let expected_count = self.functions[fn_id as usize].param_count as usize;
+            let fid = fn_id as usize;
+            if self.functions[fid].default_state != 0 {
+                self.check_parameter_initializers(fid)?;
+            }
+            let flags = self.functions[fid].signature_flags;
+            let arity = CallArity::new(self.functions[fid].param_count, flags);
             let node_buf_start = self.arg_nodes_buf.len();
             let mut cur = first_arg;
             while cur != NONE {
@@ -5843,29 +6140,24 @@ impl<'a> Checker<'a> {
                 cur = self.ast.node(cur).next_sibling;
             }
             let arg_count = self.arg_nodes_buf.len() - node_buf_start;
-            let generic_count = self.functions[fn_id as usize].type_param_count;
+            let generic_count = flags & CALLABLE_TYPE_COUNT_MASK;
             let valid_type_count = type_arg_count == 0 || type_arg_count == generic_count;
+            let valid_arity = arity.accepts(arg_count);
             if !valid_type_count {
                 self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
             }
-            if arg_count != expected_count || !valid_type_count {
+            if !valid_type_count {
                 let mut j = 0usize;
                 while j < arg_count {
                     let arg_id = self.arg_nodes_buf[node_buf_start + j];
                     self.check_expr(arg_id)?;
                     j += 1;
                 }
-                if valid_type_count {
-                    let pos = if arg_count < expected_count {
-                        callee_pos
-                    } else {
-                        self.ast.first_token_start(self.arg_nodes_buf[node_buf_start + expected_count])
-                    };
-                    self.error_at(pos, DIAG_WRONG_ARG_COUNT);
-                }
+            } else if !valid_arity {
+                self.check_call_arity_error(node_buf_start, arg_count, arity.required, arity.limit(), callee_pos)?;
             } else if generic_count != 0 {
                 let call_ty = self.check_generic_call(
-                    fn_id as usize, node_buf_start, first_type_arg, type_arg_count,
+                    fid, node_buf_start, arg_count, first_type_arg, type_arg_count,
                     context, callee_pos, is_direct_self,
                 )?;
                 self.arg_nodes_buf.truncate(node_buf_start);
@@ -5874,10 +6166,10 @@ impl<'a> Checker<'a> {
             } else {
                 let pstart = self.functions[fn_id as usize].param_start as usize;
                 let mut j = 0usize;
-                while j < expected_count {
+                while j < arg_count {
                     let arg_id = self.arg_nodes_buf[node_buf_start + j];
                     let arg_pos = self.ast.first_token_start(arg_id);
-                    let want = self.params[pstart + j].ty;
+                    let want = self.params[pstart + arity.parameter_index(j)].ty;
                     let inner_arg = unwrap_parens(self.ast, arg_id);
                     let ik = self.ast.node(inner_arg).kind;
                     if want >= TY_STRUCT_BASE
@@ -5906,7 +6198,7 @@ impl<'a> Checker<'a> {
                 }
             }
             self.arg_nodes_buf.truncate(node_buf_start);
-            if !valid_type_count || (generic_count != 0 && arg_count != expected_count) {
+            if !valid_type_count || (generic_count != 0 && !valid_arity) {
                 TY_ERROR
             } else if is_direct_self && fn_id == self.current_fn_id {
                 TY_NEVER
@@ -5977,7 +6269,7 @@ impl<'a> Checker<'a> {
                 let old = self.bindings[i].argument;
                 if old == TY_UNRESOLVED {
                     self.bindings[i].argument = actual;
-                } else if merge && old != actual && self.literal_base(old) == self.literal_base(actual) {
+                } else if merge && old != actual && self.operator_family(old) == self.literal_base(actual) {
                     self.bindings[i].argument = self.union_of(old, actual);
                 }
             }
@@ -6009,12 +6301,14 @@ impl<'a> Checker<'a> {
                 self.infer_type_argument(p.type_sym_id, a.type_sym_id, start, depth + 1, merge);
                 let from = p.table_mask & CALLABLE_TYPE_COUNT_MASK;
                 let got = a.table_mask & CALLABLE_TYPE_COUNT_MASK;
-                let count = (p.prop_count - from).min(a.prop_count - got);
-                let mut i = 0u32;
+                let p_arity = CallArity::from_signature(p);
+                let a_arity = CallArity::from_signature(a);
+                let count = p_arity.shared_parameters(a_arity);
+                let mut i = 0usize;
                 while i < count {
                     self.infer_type_argument(
-                        self.type_list[(p.prop_start + from + i) as usize],
-                        self.type_list[(a.prop_start + got + i) as usize],
+                        self.type_list[(p.prop_start + from) as usize + p_arity.parameter_index(i)],
+                        self.type_list[(a.prop_start + got) as usize + a_arity.parameter_index(i)],
                         start, depth + 1, merge,
                     );
                     i += 1;
@@ -6136,6 +6430,7 @@ impl<'a> Checker<'a> {
         &mut self,
         fn_id: usize,
         nodes: usize,
+        supplied: usize,
         first_type_arg: u32,
         type_arg_count: u32,
         context: u32,
@@ -6145,9 +6440,9 @@ impl<'a> Checker<'a> {
         let info = &self.functions[fn_id];
         let params = CallParams {
             start: info.param_start,
-            count: info.param_count,
+            arity: CallArity::new(info.param_count, info.signature_flags),
             type_start: self.ast.node(info.name_node).next_sibling,
-            type_count: info.type_param_count,
+            type_count: info.signature_flags & CALLABLE_TYPE_COUNT_MASK,
             arena: false,
         };
         let ret = if direct_self && fn_id as u32 == self.current_fn_id {
@@ -6155,12 +6450,12 @@ impl<'a> Checker<'a> {
         } else {
             self.get_return_type_of_fn(fn_id)?
         };
-        self.check_generic_application(params, ret, nodes, first_type_arg, type_arg_count, context, pos)
+        self.check_generic_application(params, ret, nodes, supplied, first_type_arg, type_arg_count, context, pos)
     }
 
     #[inline]
     fn call_parameter_type(&self, params: CallParams, index: usize) -> u32 {
-        let slot = params.start as usize + index;
+        let slot = params.start as usize + params.arity.parameter_index(index);
         if params.arena { self.type_list[slot] } else { self.params[slot].ty }
     }
 
@@ -6169,6 +6464,7 @@ impl<'a> Checker<'a> {
         params: CallParams,
         ret: u32,
         nodes: usize,
+        supplied: usize,
         first_type_arg: u32,
         type_arg_count: u32,
         context: u32,
@@ -6194,10 +6490,9 @@ impl<'a> Checker<'a> {
         } else {
             self.bind_type_arguments(params.type_start, arg, params.type_count)?;
         }
-        let param_count = params.count as usize;
         if type_arg_count == 0 {
             let mut i = 0usize;
-            while i < param_count {
+            while i < supplied {
                 let arg = self.arg_nodes_buf[nodes + i];
                 let pattern = self.call_parameter_type(params, i);
                 let inner = unwrap_parens(self.ast, arg);
@@ -6234,7 +6529,7 @@ impl<'a> Checker<'a> {
             }
         }
         let mut i = 0usize;
-        while i < param_count {
+        while i < supplied {
             let arg = self.arg_nodes_buf[nodes + i];
             let arg_pos = self.ast.first_token_start(arg);
             let want = self.substitute_type(self.call_parameter_type(params, i), start, arg_pos, 0)?;
@@ -6304,10 +6599,9 @@ impl<'a> Checker<'a> {
                     if expected_type_args != NONE && expected_type_args != type_count {
                         return Err(CheckError { pos, reason: "union call signatures with different type arity" });
                     }
-                    let count = (sig.prop_count - type_count) as usize;
-                    let minimum = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
-                    required = required.max(minimum);
-                    supplied_max = supplied_max.max(count);
+                    let arity = CallArity::from_signature(sig);
+                    required = required.max(arity.required);
+                    supplied_max = supplied_max.max(arity.limit());
                     expected_type_args = type_count;
                 } else if self.overload_slot(arm).is_some() {
                     if !has_null && !has_undefined || end - start != 2 {
@@ -6380,7 +6674,8 @@ impl<'a> Checker<'a> {
         } else {
             self.ast.first_token_start(self.arg_nodes_buf[nodes + limit])
         };
-        self.error_at(loc, DIAG_WRONG_ARG_COUNT);
+        let code = if limit == usize::MAX { DIAG_TOO_FEW_REST_ARGUMENTS } else { DIAG_WRONG_ARG_COUNT };
+        self.error_at(loc, code);
         Ok(())
     }
 
@@ -6405,11 +6700,10 @@ impl<'a> Checker<'a> {
             if let Some(sig) = self.callable_type(self.type_list[i]) {
                 let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
                 if type_arg_count == 0 || type_arg_count == type_count {
-                    let count = (sig.prop_count - type_count) as usize;
-                    let required = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
-                    minimum = minimum.min(required);
-                    maximum = maximum.max(count);
-                    if required <= supplied && supplied <= count {
+                    let arity = CallArity::from_signature(sig);
+                    minimum = minimum.min(arity.required);
+                    maximum = maximum.max(arity.limit());
+                    if arity.accepts(supplied) {
                         matching_arity += 1;
                         only_candidate = i;
                     }
@@ -6460,9 +6754,8 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
-                let count = (sig.prop_count - type_count) as usize;
-                let required = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
-                if (type_arg_count == 0 || type_arg_count == type_count) && required <= supplied && supplied <= count {
+                let arity = CallArity::from_signature(sig);
+                if (type_arg_count == 0 || type_arg_count == type_count) && arity.accepts(supplied) {
                     let value_start = sig.prop_start + type_count;
                     let mut literal = false;
                     let mut j = value_start;
@@ -6505,32 +6798,31 @@ impl<'a> Checker<'a> {
     ) -> Result<u32, CheckError> {
         let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
         let value_start = (sig.prop_start + type_count) as usize;
-        let count = (sig.prop_count - type_count) as usize;
+        let arity = CallArity::from_signature(sig);
         let actual = self.arg_nodes_buf.len() - nodes;
-        let supplied = if permit_extra { actual.min(count) } else { actual };
+        let supplied = if permit_extra { actual.min(arity.limit()) } else { actual };
         if type_arg_count != 0 && type_arg_count != type_count {
             self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
             return Ok(TY_ERROR);
         }
-        let required = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
-        if supplied < required || supplied > count {
-            self.check_call_arity_error(nodes, supplied, required, count, pos)?;
+        if !arity.accepts(supplied) {
+            self.check_call_arity_error(nodes, supplied, arity.required, arity.limit(), pos)?;
             return Ok(TY_ERROR);
         }
         if type_count != 0 {
             let params = CallParams {
                 start: value_start as u32,
-                count: count as u32,
+                arity,
                 type_start: sig.prop_start,
                 type_count,
                 arena: true,
             };
-            return self.check_generic_application(params, sig.type_sym_id, nodes, first_type_arg, type_arg_count, context, pos);
+            return self.check_generic_application(params, sig.type_sym_id, nodes, supplied, first_type_arg, type_arg_count, context, pos);
         }
         let mut i = 0usize;
         while i < supplied {
             let arg = self.arg_nodes_buf[nodes + i];
-            let want = self.type_list[value_start + i];
+            let want = self.type_list[value_start + arity.parameter_index(i)];
             let before = self.diagnostics.len();
             self.check_expr_assignable_to(arg, want, self.ast.first_token_start(arg), DIAG_ARG_NOT_ASSIGNABLE)?;
             if self.diagnostics.len() != before {
@@ -7688,6 +7980,11 @@ impl<'a> Checker<'a> {
             let name = self.node_bytes(lhs);
             if let Some(symbol) = self.bound.resolve(self.bytes, self.current_scope, name) {
                 let sym = &self.bound.symbols[symbol as usize];
+                if self.default_fn != NONE && sym.scope_id == self.functions[self.default_fn as usize].scope_id
+                    && sym.value_decl != NONE && self.ast.node(sym.value_decl).kind == NODE_PARAMETER
+                {
+                    return Err(CheckError { pos, reason: "assignment to a parameter in a default initializer" });
+                }
                 let flags = self.sym_flags_ext[symbol as usize];
                 if sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
                     && self.variable_used_before_declaration(symbol, node.data)
@@ -8500,9 +8797,13 @@ impl<'a> Checker<'a> {
         if self.functions[fn_id].body_checked {
             return Ok(());
         }
+        let has_defaults = self.functions[fn_id].default_state != 0;
+        if has_defaults {
+            self.check_parameter_initializers(fn_id)?;
+        }
         self.functions[fn_id].body_checked = true;
         let body_id = self.functions[fn_id].body_id;
-        let fn_scope = self.functions[fn_id].scope_id;
+        let fn_scope = if has_defaults { self.node_scope[body_id as usize] } else { self.functions[fn_id].scope_id };
         let annotated_ret = self.functions[fn_id].ret_ty;
         let is_inferred = annotated_ret == TY_UNRESOLVED;
         if is_inferred {
@@ -8552,6 +8853,8 @@ impl<'a> Checker<'a> {
         let save_in_fn = self.in_fn_body;
         let save_flow_floor = self.flow_floor;
         let save_reachable = self.reachable;
+        let saved_default_fn = self.default_fn;
+        let saved_default_param = self.default_param;
 
         self.current_scope = fn_scope;
         self.current_fn_id = fn_id as u32;
@@ -8566,6 +8869,23 @@ impl<'a> Checker<'a> {
         self.in_fn_body = true;
         self.flow_floor = self.flow_facts.len();
         self.reachable = true;
+        self.default_fn = NONE;
+        self.default_param = NONE;
+
+        if has_defaults {
+            let start = self.functions[fn_id].param_start;
+            let end = start + self.functions[fn_id].param_count;
+            let mut i = start;
+            while i < end {
+                let param = self.params[i as usize];
+                if param.default_flow != TY_UNRESOLVED
+                    && param.default_flow != self.sym_types[param.sym_id as usize]
+                {
+                    self.record_flow(FlowKey { symbol: param.sym_id, property: NONE }, param.default_flow);
+                }
+                i += 1;
+            }
+        }
 
         let mut cur = body_node.first_child;
         while cur != NONE {
@@ -8588,6 +8908,8 @@ impl<'a> Checker<'a> {
         self.current_fn_saw_return = save_saw_ret;
         self.current_fn_saw_void_return = save_saw_void;
         self.in_fn_body = save_in_fn;
+        self.default_fn = saved_default_fn;
+        self.default_param = saved_default_param;
 
         if is_inferred {
             self.resolving_fns.pop();
