@@ -48,13 +48,20 @@ The compiler checks and emits this subset.
 - Single or multi-declarator `const`, `let`, and `var` declarations (initialized
   and uninitialized, with `TS1155`/`TS2454` checks). Annotations can use
   `number`, `boolean`, `string`, `void`, `any`, `never`, `unknown`, `null`,
-  `undefined`, named types, object types, arrays and unions. `(A | B)[]` is an
-  array of union elements. `A | B[]` has an array as one union arm.
+  `undefined`, named types, object types, arrays, fixed tuples and unions.
+  `(A | B)[]` is an array of union elements. `A | B[]` has an array as one
+  union arm.
+- Fixed tuples such as `[number, string]` and `[]` have position-specific
+  element types and known lengths. An array literal can take its tuple type
+  from an annotation, a call parameter or a return type. Tuples can nest and
+  appear in arrays and generic arguments.
 - Interfaces and inline object types with required or optional identifier
-  properties (`value?: T`). Reading an optional property includes `undefined`
-  in its type. Non-generic interfaces support merging and a single non-generic
-  base. Type aliases support forward references, recursive object and array
-  types, and circular alias diagnostics (`TS2456`).
+  properties (`value?: T`) and typed method signatures (`read(id: number): T`).
+  Reading an optional member includes `undefined` in its type. A method can be
+  optional or declare its own unconstrained type parameters. Interfaces can
+  extend a single named base with type arguments, and non-generic interfaces
+  can merge. Type aliases support forward references, recursive object and
+  array types, and circular alias diagnostics (`TS2456`).
 - Object literals (normal `x: expr` and shorthand `x`, optional trailing comma,
   duplicate `TS1117`, excess `TS2353`, missing `TS2741`/`TS2739`), array
   literals with inferred or contextual element types, property access `.prop`
@@ -79,7 +86,8 @@ The compiler checks and emits this subset.
   `true`/`false`/`null`/`undefined`, grouping, prefix `! - + ~ typeof` (with
   `TS1345` for `!` on `void`), binary `||`, `??`, `&&`, `|`, `^`, `&`, `==`,
   `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<<`, `>>`, `>>>`, `+`, `-`, `*`,
-  `/`, `%`, and `**`, identifier and ES2026 `Error.isError(value)` calls
+  `/`, `%`, and `**`, calls to named functions and checked methods, and
+  ES2026 `Error.isError(value)` calls
   (including parenthesized call targets such as `(f)(x)` and `(Error.isError)(x)`,
   with `TS2571` for parenthesized `unknown` callees and `TS18046` otherwise).
 - Formatting and trivia: `"use strict";` prologue (preserving leading `#!`
@@ -131,6 +139,25 @@ const label = describe(pack<number>(3));
 ```
 
 Changing the call to `pack<number>("three")` reports `TS2345` at the argument.
+
+The inherited `find` method in this example returns `[Entry<string>, boolean]`.
+The function reads the label and status from their respective tuple positions.
+
+```ts
+interface Entry<T> { value: T; }
+interface Store<T> {
+    find(id: number): [T, boolean];
+}
+interface EntryStore<T> extends Store<Entry<T>> {}
+
+function readLabel(store: EntryStore<string>, id: number): [string, boolean] {
+    const row = store.find(id);
+    return [row[0].value, row[1]];
+}
+```
+
+Calling `find("id")` reports `TS2345` at the argument. Replacing `row[1]` with
+`row[2]` reports `TS2493` for the index and `TS2322` for the tuple result.
 
 Malformed numeric exponents/radix literals (`1e`, `1e+`, `0x`, `0b`, `0o`) and
 invalid `\x`/`\u`/`\u{...}` string escapes are flagged by the scanner and
@@ -272,10 +299,13 @@ variables and parameters and the signature return type of functions, normalized
 to primitive and structural families for observation only: `1=number`,
 `2=string`, `3=boolean`, `4=void`, `5=any`, `6=undefined`, `7=never`,
 `8=unknown`, `9=null`, `10=object`, `11=array`, `12=union`,
-`13=type parameter`. Instantiated interface objects use tag `10`. A signature
-that returns its type parameter directly uses tag `13`. Every dumped and timed
-row verifies owner-scope lookup and tag bounds (`1..=13`). An unsupported
-projection exits with status 1. Positive `REPEATS` seeds `checksum = 0u64` once.
+`13=type parameter`, `14=tuple`, `15=callable`. A function returning a fixed
+tuple and a variable storing that tuple both report tag `14`. A variable
+storing a checked method reports tag `15`. An instantiated interface object
+reports tag `10`. Method-signature parameters are type-only and do not produce
+declaration rows. Every dumped and timed row verifies owner-scope lookup and
+tag bounds (`1..=15`). An unsupported projection exits with status 1.
+Positive `REPEATS` seeds `checksum = 0u64` once.
 It accumulates `checksum = checksum.wrapping_mul(31).wrapping_add(value)`
 across all 4 fields in row order across all iterations. Each iteration drops
 its AST, `BoundProgram`, and `CheckedProgram`.
@@ -428,10 +458,19 @@ Ported core script checker (`src/checker.rt`):
   statements infer `never` while still checking call arguments; indirect/mutual
   unannotated return cycles mark every participating frame on `resolving_fns`
   with `TS7023` and resolve to `any` (explicit return annotations break cycles).
-- Structural types use flat records with interned arrays and unions. Optional
-  properties may be absent and cannot satisfy required properties even when
-  their read types match. Single non-generic bases retain the
-  `TS2310`/`TS2312`/`TS2430` checks.
+- Structural types use flat records for objects, arrays, unions, tuples and
+  callables. Optional members may be absent, so a required member needs a
+  required counterpart even when the read types match. Inheritance checks
+  the specialized base, including circularity, base shape and incompatible
+  overrides (`TS2310`/`TS2312`/`TS2430`).
+- A known tuple index selects one element type. A dynamic numeric index
+  produces the union of possible element types. The checker diagnoses
+  out-of-range literal indices (`TS2493`) and mismatched element types or
+  tuple lengths (`TS2322`).
+- Method calls check the signature's parameters and result, including types
+  substituted through an inherited base. Generic method calls support
+  explicit and inferred type arguments. An optional method can be called
+  after a supported guard excludes `undefined`.
 - Assigning from a union checks every source arm. Assigning to a union allows
   a compatible target arm. A heterogeneous literal can fit `(A | B)[]`.
   An array literal assigned to `A[] | B[]` must fit one complete arm.
@@ -454,10 +493,10 @@ Limitations relative to TSRS:
   decimal integers up to `9007199254740991`. General compound-condition or
   alias-based narrowing and logical expressions that require combining
   different result types fall outside the subset.
-- Generic constraints, defaults, merged generic interfaces, generic heritage
-  bases, and polymorphic call signatures fall outside the subset. Structural
-  nesting and generic specialization have a depth limit of 64. Interface
-  heritage also excludes multiple or qualified bases and array bases.
+- Generic constraints, defaults, merged generic interfaces and method
+  overloads fall outside the checked subset. Structural nesting and generic
+  specialization have a depth limit of 64. Interface heritage also excludes
+  multiple or qualified bases and array bases.
 - Raw checker mode reports declaration diagnostics such as merged `var`
   (`TS2403`), duplicate function implementations (`TS2393`) and strict-mode
   names (`TS1100`). Compiler mode rejects those cases as unsupported.
@@ -521,10 +560,13 @@ Ported core grammar (`src/parser.rt`):
   `ExpressionStatement`, and `EmptyStatement`.
 - Types: keyword types (`any`, `unknown`, `string`, `number`, `bigint`,
   `symbol`, `boolean`, `undefined`, `never`, `object`, `void`), literal types
-  including `null`, unions, parenthesized types, postfix arrays, named type
-  references with optional type arguments, and object type literals with
-  optional identifier properties. Interfaces and type aliases use contextual
-  `interface`/`type` lookahead and can declare type parameters.
+  including `null`, unions, parenthesized types, postfix arrays, fixed tuples
+  with optional trailing commas, and named type references with type arguments.
+  Interfaces and inline object types accept named method signatures with typed
+  parameters and an explicit result type. A signature can have `?` and its own
+  type parameters. Interfaces and type aliases use contextual `interface`/`type`
+  lookahead and can declare type parameters. An interface can take one
+  unqualified base with nested type arguments.
 - Expressions: parenthesized grouping, prefix unary (`+`, `-`, `!`, `~` and
   `typeof`),
   precedence-climbing binary operators (`||`, `??`, `&&`, `|`, `^`, `&`, `==`,
@@ -545,10 +587,14 @@ Ported core grammar (`src/parser.rt`):
 Limitations relative to TSRS:
 
 - Unsupported syntax includes loops, assignments, ternaries, classes, modules,
-  optional/rest/default parameters, readonly/method/index/call signatures,
-  spread, elisions, computed keys, intersection, tuple, conditional, mapped
-  and function types, type assertions and predicates, stand-alone generic
-  instantiation expressions, templates, JSX and regular expressions.
+  ambient declarations, optional/rest/default parameters, readonly members,
+  index signatures, standalone call and construct signatures, and object
+  literal methods.
+  Labeled, optional and rest tuple elements and readonly tuples fall outside
+  the grammar, along with spread, elisions, computed keys, intersections,
+  conditional, mapped and function types, type assertions and predicates,
+  standalone generic instantiation expressions, templates, JSX and regular
+  expressions.
 - TsRT stores a compact 24-byte arena `Node` (`kind`, `flags`, `pos`, `end`,
   `first_child`, `next_sibling`, `data`) with no synthetic list nodes.
   Parser benchmarks compare matched AST fields (`kind`, `pos`, `end`, `depth`)
@@ -625,10 +671,16 @@ python3 bench/bench_parser.py --diff-only
 python3 bench/bench_binder.py --diff-only --verify-tsc --bind-time
 python3 bench/bench_checker.py --diff-only --verify-tsc --check-time
 python3 bench/bench_checker.py --diff-only --suite structural --verify-tsc --check-time --tsrs build/tsrs-check --rattle build/rts-o3 --host build/rts-host
+python3 bench/bench_checker.py --diff-only --suite members --verify-tsc
 python3 bench/bench_emitter.py --diff-only --emit-time
 python3 bench/bench_emitter.py --diff-only --suite structural --rattle build/rts-o3 --host build/rts-host
+python3 bench/bench_emitter.py --diff-only --suite members
 python3 tests/conformance.py --suite structural --compiler build/rts-o3
 ```
+
+The `members` suite checks fixed tuples, method calls, generic bases and
+workloads that combine them. The commands use the TSRS and TsRT builds
+described above.
 
 `scripts/test-host.sh` stages `src/*.rt` as `.rs` (stripping
 `#![dialect(Rust)]`), compiles with `rustc -O --edition=2021` (toolchain
