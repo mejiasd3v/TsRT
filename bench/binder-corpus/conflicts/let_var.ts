@@ -1,0 +1,2 @@
+let x: number = 1;
+var x: number = 2;
