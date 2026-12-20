@@ -72,6 +72,10 @@ python3 tests/conformance.py --fetch --compiler build/rts-o3
 
 # Strict zero-directive-only slice (excludes single-value @target: codemod headers)
 python3 tests/conformance.py --compiler build/rts-o3 --strict-no-directives
+
+# Opt-in structural slice (interfaces, object/array types & literals, aliases, property/element access)
+# Uses a separate ignored checkout/report dir under build/coverage/conformance/
+python3 tests/conformance.py --suite structural --fetch --compiler build/rts-o3
 ```
 
 These numbers are **not** upstream baseline-test pass rates and make no

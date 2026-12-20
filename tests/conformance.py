@@ -43,6 +43,8 @@ CONFORMANCE_SUBPATH = Path("tsc/testdata/tests/cases/conformance")
 
 DEFAULT_UPSTREAM_DIR = REPO_ROOT / "build" / "emitter-harness" / "conformance" / "ts-ref"
 DEFAULT_OUT_DIR = REPO_ROOT / "build" / "emitter-harness" / "conformance"
+DEFAULT_STRUCTURAL_UPSTREAM_DIR = REPO_ROOT / "build" / "coverage" / "conformance" / "ts-ref"
+DEFAULT_STRUCTURAL_OUT_DIR = REPO_ROOT / "build" / "coverage" / "conformance"
 DEFAULT_COMPILER = REPO_ROOT / "build" / "rts-o3"
 
 # Deterministic emitter-relevant sparse checkout patterns (non-cone).
@@ -63,6 +65,24 @@ FEATURE_PATTERNS: tuple[str, ...] = (
     "/tsc/testdata/tests/cases/conformance/es2026/",
     "/tsc/testdata/tests/cases/conformance/scanner/",
 )
+
+# Opt-in structural coverage slice (interfaces, objects, arrays, aliases, access).
+STRUCTURAL_PATTERNS: tuple[str, ...] = (
+    "/tsc/testdata/tests/cases/conformance/interfaces/interfaceDeclarations/",
+    "/tsc/testdata/tests/cases/conformance/expressions/arrayLiterals/",
+    "/tsc/testdata/tests/cases/conformance/expressions/objectLiterals/",
+    "/tsc/testdata/tests/cases/conformance/expressions/elementAccess/",
+    "/tsc/testdata/tests/cases/conformance/expressions/propertyAccess/",
+    "/tsc/testdata/tests/cases/conformance/types/objectTypeLiteral/propertySignatures/",
+    "/tsc/testdata/tests/cases/conformance/types/objectTypeLiteral/objectTypeLiteralSyntax.ts",
+    "/tsc/testdata/tests/cases/conformance/types/objectTypeLiteral/objectTypeLiteralSyntax2.ts",
+    "/tsc/testdata/tests/cases/conformance/types/typeAliases/",
+)
+
+SUITES: dict[str, tuple[tuple[str, ...], Path, Path]] = {
+    "default": (FEATURE_PATTERNS, DEFAULT_UPSTREAM_DIR, DEFAULT_OUT_DIR),
+    "structural": (STRUCTURAL_PATTERNS, DEFAULT_STRUCTURAL_UPSTREAM_DIR, DEFAULT_STRUCTURAL_OUT_DIR),
+}
 
 OPT_RE = re.compile(r"^//\s*@([0-9A-Za-z_]+)\s*:\s*(.*)$", re.MULTILINE)
 REF_RE = re.compile(r"///\s*<\s*reference\b|require\s*\(", re.IGNORECASE)
@@ -94,6 +114,14 @@ FEATURE_LABELS: dict[str, str] = {
     "types/primitives/stringLiteral": "Primitive: string literal",
     "types/primitives/undefined": "Primitive: undefined",
     "types/primitives/void": "Primitive: void",
+    "interfaces/interfaceDeclarations": "Interface declarations",
+    "expressions/arrayLiterals": "Array literals",
+    "expressions/objectLiterals": "Object literals",
+    "expressions/elementAccess": "Element access",
+    "expressions/propertyAccess": "Property access",
+    "types/objectTypeLiteral": "Object type literal syntax",
+    "types/objectTypeLiteral/propertySignatures": "Property signatures",
+    "types/typeAliases": "Type aliases",
 }
 RETARGET_OK = frozenset(("es2015", "es2022", "esnext", "es2026"))
 INCOMPAT_OPTS = frozenset(
@@ -156,7 +184,7 @@ def feature_group(relpath: str) -> str:
     return "/".join(dirs[:3])
 
 
-def fetch_upstream(upstream_dir: Path) -> None:
+def fetch_upstream(upstream_dir: Path, patterns: tuple[str, ...] = FEATURE_PATTERNS) -> None:
     """Shallow blob-filtered non-cone sparse checkout of pinned TypeScript 7.1.2."""
     if upstream_dir.exists() and (upstream_dir / ".git").is_dir():
         head = subprocess.check_output(
@@ -181,7 +209,7 @@ def fetch_upstream(upstream_dir: Path) -> None:
             "sparse-checkout",
             "set",
             "--no-cone",
-            *FEATURE_PATTERNS,
+            *patterns,
         ],
         [
             "git",
@@ -425,6 +453,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     )
     lines.append("")
     lines.append(f"- Upstream: `microsoft/TypeScript` `{report['upstream']['tag']}` (`{report['upstream']['commit']}`)")
+    if report.get("suite") and report["suite"] != "default":
+        lines.append(f"- Suite: `{report['suite']}`")
     lines.append(f"- Upstream root: `{CONFORMANCE_SUBPATH.as_posix()}`")
     lines.append(f"- Compiler: `{report['compiler']['path']}` (`sha256={report['compiler']['sha256']}`)")
     lines.append(f"- Repo HEAD: `{report['repo_head']}`")
@@ -516,19 +546,24 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--suite", choices=tuple(SUITES), default="default", help="Pinned sparse conformance slice (default: default)")
     p.add_argument("--compiler", type=Path, default=DEFAULT_COMPILER, help="Target TsRT executable (default: build/rts-o3)")
-    p.add_argument("--upstream-dir", type=Path, default=DEFAULT_UPSTREAM_DIR, help="Ignored dir for pinned TypeScript 7.1.2 sparse checkout")
+    p.add_argument("--upstream-dir", type=Path, default=None, help="Ignored dir for pinned TypeScript 7.1.2 sparse checkout")
     p.add_argument("--fetch", action="store_true", help="Run pinned shallow blob-filtered sparse checkout if missing")
     p.add_argument("--max-eligible", type=int, default=0, help="Optional cap on executed eligible cases (default: 0 = all eligible)")
     p.add_argument("--strict-no-directives", action="store_true", help="Only execute files with zero // @option directives")
     p.add_argument("--timeout", type=float, default=10.0, help="Per-file per-compiler timeout in seconds (default: 10.0)")
-    p.add_argument("--json", type=Path, default=DEFAULT_OUT_DIR / "report.json", help="Output JSON report path")
-    p.add_argument("--markdown", type=Path, default=DEFAULT_OUT_DIR / "REPORT.md", help="Output Markdown dashboard path")
+    p.add_argument("--json", type=Path, default=None, help="Output JSON report path")
+    p.add_argument("--markdown", type=Path, default=None, help="Output Markdown dashboard path")
     return p
 
 
 def main() -> int:
     args = build_arg_parser().parse_args()
+    patterns, default_upstream, default_out = SUITES[args.suite]
+    upstream_dir = args.upstream_dir if args.upstream_dir is not None else default_upstream
+    json_path = args.json if args.json is not None else default_out / "report.json"
+    markdown_path = args.markdown if args.markdown is not None else default_out / "REPORT.md"
     compiler = args.compiler.resolve()
     if not compiler.is_file():
         raise SystemExit(f"error: compiler binary not found: {compiler}")
@@ -537,8 +572,8 @@ def main() -> int:
         raise SystemExit(f"error: {err}")
 
     if args.fetch:
-        fetch_upstream(args.upstream_dir)
-    conformance_root = args.upstream_dir / CONFORMANCE_SUBPATH
+        fetch_upstream(upstream_dir, patterns)
+    conformance_root = upstream_dir / CONFORMANCE_SUBPATH
     if not conformance_root.is_dir():
         raise SystemExit(
             f"error: conformance directory not found: {conformance_root} (pass --fetch to sparse-checkout pinned v7.1.2)"
@@ -577,11 +612,12 @@ def main() -> int:
     report: dict[str, Any] = {
         "kind": "strict_es2026_upstream_source_comparison",
         "not_baseline_pass_rate": True,
+        "suite": args.suite,
         "upstream": {
             "repo": UPSTREAM_REPO,
             "tag": UPSTREAM_TAG,
             "commit": UPSTREAM_COMMIT,
-            "patterns": list(FEATURE_PATTERNS),
+            "patterns": list(patterns),
         },
         "repo_head": repo_head,
         "compiler": {"path": str(compiler), "sha256": sha256_file(compiler)},
@@ -619,13 +655,13 @@ def main() -> int:
         ],
     }
 
-    args.json.parent.mkdir(parents=True, exist_ok=True)
-    args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     md = render_markdown(report)
-    args.markdown.parent.mkdir(parents=True, exist_ok=True)
-    args.markdown.write_text(md, encoding="utf-8")
+    markdown_path.parent.mkdir(parents=True, exist_ok=True)
+    markdown_path.write_text(md, encoding="utf-8")
     print(md)
-    print(f"Wrote {args.json} and {args.markdown}")
+    print(f"Wrote {json_path} and {markdown_path}")
     return 0
 
 
