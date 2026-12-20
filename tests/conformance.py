@@ -45,6 +45,8 @@ DEFAULT_UPSTREAM_DIR = REPO_ROOT / "build" / "emitter-harness" / "conformance" /
 DEFAULT_OUT_DIR = REPO_ROOT / "build" / "emitter-harness" / "conformance"
 DEFAULT_STRUCTURAL_UPSTREAM_DIR = REPO_ROOT / "build" / "coverage" / "conformance" / "ts-ref"
 DEFAULT_STRUCTURAL_OUT_DIR = REPO_ROOT / "build" / "coverage" / "conformance"
+DEFAULT_COMBINED_OUT_DIR = REPO_ROOT / "build" / "next" / "conformance"
+DEFAULT_COMBINED_UPSTREAM_DIR = DEFAULT_COMBINED_OUT_DIR / "ts-ref"
 DEFAULT_COMPILER = REPO_ROOT / "build" / "rts-o3"
 
 # Deterministic emitter-relevant sparse checkout patterns (non-cone).
@@ -79,9 +81,39 @@ STRUCTURAL_PATTERNS: tuple[str, ...] = (
     "/tsc/testdata/tests/cases/conformance/types/typeAliases/",
 )
 
+# Select complete upstream files by feature before running either compiler.
+# The existing directive classifier determines eligibility for strict ES2026.
+COMBINED_PATTERNS: tuple[str, ...] = tuple(
+    f"/{CONFORMANCE_SUBPATH.as_posix()}/{case}"
+    for case in (
+        # Union members, discrimination, and array literal inference.
+        "types/union/discriminatedUnionTypes1.ts",
+        "types/union/unionTypeFromArrayLiteral.ts",
+        "types/union/unionTypeMembers.ts",
+        "types/union/unionTypeReduction.ts",
+        # Optional interface and inline members, and member compatibility.
+        "types/members/typesWithOptionalProperty.ts",
+        "types/objectTypeLiteral/methodSignatures/objectTypesWithOptionalProperties.ts",
+        "types/typeRelationships/comparable/optionalProperties01.ts",
+        "expressions/binaryOperators/comparisonOperator/comparisonOperatorWithSubtypeObjectOnOptionalProperty.ts",
+        # Branch refinement by typeof, null, and undefined.
+        "expressions/typeGuards/nullOrUndefinedTypeGuardIsOrderIndependent.ts",
+        "expressions/typeGuards/typeGuardOfFormTypeOfPrimitiveSubtype.ts",
+        "expressions/typeGuards/typeGuardTypeOfUndefined.ts",
+        "expressions/typeGuards/typeGuardsInIfStatement.ts",
+        # Generic calls, inference, nested type arguments, and type aliases.
+        "types/typeParameters/typeArgumentLists/callGenericFunctionWithIncorrectNumberOfTypeArguments.ts",
+        "types/typeParameters/typeArgumentLists/callGenericFunctionWithZeroTypeArguments.ts",
+        "types/typeRelationships/typeInference/genericCallWithObjectLiteralArgs.ts",
+        "parser/ecmascript5/Generics/parserGenericsInVariableDeclaration1.ts",
+        "types/typeAliases/genericTypeAliases.ts",
+    )
+)
+
 SUITES: dict[str, tuple[tuple[str, ...], Path, Path]] = {
     "default": (FEATURE_PATTERNS, DEFAULT_UPSTREAM_DIR, DEFAULT_OUT_DIR),
     "structural": (STRUCTURAL_PATTERNS, DEFAULT_STRUCTURAL_UPSTREAM_DIR, DEFAULT_STRUCTURAL_OUT_DIR),
+    "combined": (COMBINED_PATTERNS, DEFAULT_COMBINED_UPSTREAM_DIR, DEFAULT_COMBINED_OUT_DIR),
 }
 
 OPT_RE = re.compile(r"^//\s*@([0-9A-Za-z_]+)\s*:\s*(.*)$", re.MULTILINE)
@@ -115,13 +147,21 @@ FEATURE_LABELS: dict[str, str] = {
     "types/primitives/undefined": "Primitive: undefined",
     "types/primitives/void": "Primitive: void",
     "interfaces/interfaceDeclarations": "Interface declarations",
+    "expressions/typeGuards": "Type guards",
     "expressions/arrayLiterals": "Array literals",
     "expressions/objectLiterals": "Object literals",
     "expressions/elementAccess": "Element access",
     "expressions/propertyAccess": "Property access",
     "types/objectTypeLiteral": "Object type literal syntax",
     "types/objectTypeLiteral/propertySignatures": "Property signatures",
+    "types/objectTypeLiteral/methodSignatures": "Optional object members and methods",
+    "types/members": "Type members",
+    "types/union": "Union types",
     "types/typeAliases": "Type aliases",
+    "types/typeParameters/typeArgumentLists": "Generic call arguments",
+    "types/typeRelationships/comparable": "Optional member compatibility",
+    "types/typeRelationships/typeInference": "Generic inference",
+    "parser/ecmascript5/Generics": "Generic type references",
 }
 RETARGET_OK = frozenset(("es2015", "es2022", "esnext", "es2026"))
 INCOMPAT_OPTS = frozenset(
