@@ -17,7 +17,7 @@
 //   isolation and reused directly by the checker.
 
 use crate::parser::{
-    Ast, NODE_BLOCK, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION,
+    Ast, NODE_BLOCK, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
     NODE_INTERFACE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
@@ -404,6 +404,12 @@ impl BoundProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if n.kind == NODE_IF_STATEMENT {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = ast.node(n.first_child).next_sibling;
+                    continue;
                 } else if n.kind == NODE_BLOCK {
                     if n.first_child != NONE {
                         if next != NONE {
@@ -530,6 +536,12 @@ impl BoundProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if kind == NODE_IF_STATEMENT {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = nodes[n.first_child as usize].next_sibling;
+                    continue;
                 } else if kind == NODE_BLOCK {
                     if n.first_child != NONE {
                         if next != NONE {
@@ -944,6 +956,7 @@ impl<'a> Binder<'a> {
                 self.bind_function_declaration(cur);
             } else if kind == NODE_VARIABLE_STATEMENT
                 || kind == NODE_BLOCK
+                || kind == NODE_IF_STATEMENT
                 || kind == NODE_INTERFACE_DECLARATION
                 || kind == NODE_TYPE_ALIAS_DECLARATION
             {
@@ -955,29 +968,42 @@ impl<'a> Binder<'a> {
         let mut i = deferred_start;
         while i < deferred_end {
             let stmt_id = self.deferred_stmts[i];
-            let kind = self.ast.node(stmt_id).kind;
-            if kind == NODE_VARIABLE_STATEMENT {
-                self.bind_variable_statement(stmt_id);
-            } else if kind == NODE_INTERFACE_DECLARATION {
-                self.declare_symbol(
-                    self.block_scope_container,
-                    stmt_id,
-                    SYMBOL_INTERFACE,
-                    SYMBOL_INTERFACE_EXCLUDES,
-                );
-            } else if kind == NODE_TYPE_ALIAS_DECLARATION {
-                self.declare_symbol(
-                    self.block_scope_container,
-                    stmt_id,
-                    SYMBOL_TYPE_ALIAS,
-                    SYMBOL_TYPE_ALIAS_EXCLUDES,
-                );
-            } else {
-                self.bind_nested_block(stmt_id);
-            }
+            self.bind_statement(stmt_id);
             i += 1;
         }
         self.deferred_stmts.truncate(deferred_start);
+    }
+
+    fn bind_statement(&mut self, stmt_id: u32) {
+        let n = self.ast.node(stmt_id);
+        if n.kind == NODE_VARIABLE_STATEMENT {
+            self.bind_variable_statement(stmt_id);
+        } else if n.kind == NODE_INTERFACE_DECLARATION {
+            self.declare_symbol(
+                self.block_scope_container,
+                stmt_id,
+                SYMBOL_INTERFACE,
+                SYMBOL_INTERFACE_EXCLUDES,
+            );
+        } else if n.kind == NODE_TYPE_ALIAS_DECLARATION {
+            self.declare_symbol(
+                self.block_scope_container,
+                stmt_id,
+                SYMBOL_TYPE_ALIAS,
+                SYMBOL_TYPE_ALIAS_EXCLUDES,
+            );
+        } else if n.kind == NODE_BLOCK {
+            self.bind_nested_block(stmt_id);
+        } else if n.kind == NODE_IF_STATEMENT {
+            let then = self.ast.node(n.first_child).next_sibling;
+            let otherwise = self.ast.node(then).next_sibling;
+            self.bind_statement(then);
+            if otherwise != NONE {
+                self.bind_statement(otherwise);
+            }
+        } else if n.kind == NODE_FUNCTION_DECLARATION {
+            self.bind_function_declaration(stmt_id);
+        }
     }
 
     fn bind_source_file(mut self) -> BoundProgram {
