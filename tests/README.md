@@ -67,15 +67,18 @@ isolation with per-file timeouts by live `tsc 7.1.2` (same flags as
 
 ```sh
 # Fetch the pinned emitter-relevant slice into ignored build/emitter-harness/conformance/ts-ref
-# and run up to 100 eligible cases (plus explicit counts for incompatible directives/files)
-python3 tests/conformance.py --fetch --compiler build/rts-o3 --max-eligible 100
+# and run all eligible cases (plus explicit counts for excluded/incompatible directives and files)
+python3 tests/conformance.py --fetch --compiler build/rts-o3
 
 # Strict zero-directive-only slice (excludes single-value @target: codemod headers)
 python3 tests/conformance.py --compiler build/rts-o3 --strict-no-directives
 ```
 
-These numbers are **not** upstream baseline-test pass rates: incompatible
-directives (`@strict: false`, `@lib`, `@noEmit`, `@module`, etc.), multi-file
-inputs, module syntax, and `unsupported_exit1` rejections remain explicitly
-counted in the generated Markdown and JSON reports under ignored
-`build/emitter-harness/conformance/`.
+These numbers are **not** upstream baseline-test pass rates and make no
+overall TypeScript compatibility claim: unchanged (`zero_directives`) and
+retargeted (`target_only_retargeted`) outcomes are reported separately, exit 1
+counts as `unsupported_exit1` only when stderr matches `line:col unsupported:`
+with no panic/IO/usage markers, and excluded directives (`@strict: false`,
+`@lib`, `@noEmit`, `@module`, etc.), multi-file inputs, and module syntax
+remain explicitly counted in the generated Markdown and JSON reports under
+ignored `build/emitter-harness/conformance/`.

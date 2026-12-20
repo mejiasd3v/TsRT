@@ -34,6 +34,7 @@ if str(BENCH_DIR) not in sys.path:
 
 import bench_checker as bc  # noqa: E402
 import bench_emitter as be  # noqa: E402
+import bench_parser as bp  # noqa: E402
 
 UPSTREAM_REPO = "https://github.com/microsoft/TypeScript.git"
 UPSTREAM_TAG = "v7.1.2"
@@ -66,6 +67,34 @@ FEATURE_PATTERNS: tuple[str, ...] = (
 OPT_RE = re.compile(r"^//\s*@([0-9A-Za-z_]+)\s*:\s*(.*)$", re.MULTILINE)
 REF_RE = re.compile(r"///\s*<\s*reference\b|require\s*\(", re.IGNORECASE)
 MOD_RE = re.compile(r"^\s*(import|export)\b", re.MULTILINE)
+UNSUPPORTED_MSG_RE = re.compile(r"^[1-9][0-9]*:[1-9][0-9]* unsupported: .+")
+FEATURE_LABELS: dict[str, str] = {
+    "simpleTest.ts": "Simple expression",
+    "directives": "Comment directives",
+    "es2026": "ES2026 library features",
+    "expressions/binaryOperators/additionOperator": "Binary +",
+    "expressions/binaryOperators/arithmeticOperator": "Binary arithmetic",
+    "expressions/binaryOperators/comparisonOperator": "Binary comparison",
+    "expressions/unaryOperators/bitwiseNotOperator": "Unary ~",
+    "expressions/unaryOperators/logicalNotOperator": "Unary !",
+    "expressions/unaryOperators/negateOperator": "Unary -",
+    "expressions/unaryOperators/plusOperator": "Unary +",
+    "functions": "Functions",
+    "scanner": "Scanner (root)",
+    "scanner/ecmascript3": "Scanner (ES3 literals)",
+    "scanner/ecmascript5": "Scanner (ES5 tokens)",
+    "statements/VariableStatements": "Variable statements",
+    "statements/VariableStatements/usingDeclarations": "using declarations",
+    "statements/returnStatements": "Return statements",
+    "types/primitives/boolean": "Primitive: boolean",
+    "types/primitives/enum": "Primitive: enum",
+    "types/primitives/null": "Primitive: null",
+    "types/primitives/number": "Primitive: number",
+    "types/primitives/string": "Primitive: string",
+    "types/primitives/stringLiteral": "Primitive: string literal",
+    "types/primitives/undefined": "Primitive: undefined",
+    "types/primitives/void": "Primitive: void",
+}
 RETARGET_OK = frozenset(("es2015", "es2022", "esnext", "es2026"))
 INCOMPAT_OPTS = frozenset(
     (
@@ -345,9 +374,15 @@ def run_one_case(compiler: Path, case: CaseMeta, timeout_s: float) -> dict[str, 
 
     if got_res.returncode == 1:
         err_text = got_res.stderr.decode("utf-8", errors="replace").strip()
-        if not got_res.stdout and err_text:
+        first_line = err_text.splitlines()[0] if err_text else ""
+        err_low = err_text.lower()
+        has_bad_marker = any(marker in err_low for marker in bp.BAD_REJECT_MARKERS)
+        if not got_res.stdout and first_line and not has_bad_marker and UNSUPPORTED_MSG_RE.match(first_line):
             base["outcome"] = "unsupported_exit1"
-            base["detail"] = err_text.splitlines()[0][:160]
+            base["detail"] = first_line[:160]
+        elif not got_res.stdout and err_text:
+            base["outcome"] = "exit1_non_unsupported"
+            base["detail"] = first_line[:160]
         else:
             base["outcome"] = "crash_or_invalid_exit"
             base["detail"] = f"exit=1 stdout={len(got_res.stdout)}B stderr={err_text[:120]!r}"
@@ -384,16 +419,18 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(
         "> **Scope note**: These are **strict ES2026 comparisons on pinned upstream "
         "TypeScript 7.1.2 sources** (using `tests/differential.py` flags), **NOT** "
-        "upstream baseline-test pass rates. Single-value `@target:` directives "
-        "(e.g. `@target: es2015` codemod headers) are explicitly labeled as "
-        "`target_only_retargeted` and never merged with upstream baseline claims."
+        "upstream baseline-test pass rates and **NOT** an overall TypeScript "
+        "compatibility claim. Unchanged (`zero_directives`) and retargeted "
+        "(`target_only_retargeted`) cases are reported separately."
     )
     lines.append("")
     lines.append(f"- Upstream: `microsoft/TypeScript` `{report['upstream']['tag']}` (`{report['upstream']['commit']}`)")
+    lines.append(f"- Upstream root: `{CONFORMANCE_SUBPATH.as_posix()}`")
     lines.append(f"- Compiler: `{report['compiler']['path']}` (`sha256={report['compiler']['sha256']}`)")
     lines.append(f"- Repo HEAD: `{report['repo_head']}`")
     lines.append(f"- Flags: `{' '.join(report['flags'])}`")
     lines.append(f"- Selection: `max_eligible={report['max_eligible']}`, `strict_no_directives={report['strict_no_directives']}`, `timeout_s={report['timeout_s']}`")
+    lines.append("- JS execution: none (inputs compiled only; emitted JS is never executed)")
     lines.append("")
 
     t = report["totals"]
@@ -402,53 +439,72 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(
         f"- Scanned upstream files: **{t['scanned']}** "
         f"(eligible: **{t['eligible_total']}**, run: **{t['run']}**, "
-        f"capped not run: **{t['capped_not_run']}**, incompatible/skipped: **{t['incompatible']}**)"
+        f"capped not run: **{t['capped_not_run']}**, excluded/incompatible: **{t['incompatible']}**)"
     )
     lines.append(
-        f"- Eligible breakdown by directive class: "
-        + ", ".join(f"`{k}`={v}" for k, v in sorted(t["by_directive_class"].items()))
-    )
-    lines.append(
-        f"- Outcomes on **{t['run']}** executed cases: "
-        + ", ".join(f"`{k}`={v}" for k, v in sorted(t["by_outcome"].items()))
-    )
-    lines.append(
-        f"- Incompatible breakdown: "
+        "- Excluded/incompatible breakdown: "
         + ", ".join(f"`{k}`={v}" for k, v in sorted(t["by_incompatible_reason"].items()))
     )
+    lines.append("")
+    lines.append("## Outcomes by Directive Class (kept separate)")
+    lines.append("")
+    lines.append("| Directive class | Run | `pass` | `unsupported_exit1` | Diffs | `exit1_non_unsupported` | Other |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for dcls in ("zero_directives", "target_only_retargeted"):
+        oc = t["by_directive_class_outcomes"].get(dcls, {})
+        total_d = sum(oc.values())
+        diffs = sum(v for k, v in oc.items() if "diff" in k)
+        non_u = oc.get("exit1_non_unsupported", 0)
+        other = total_d - oc.get("pass", 0) - oc.get("unsupported_exit1", 0) - diffs - non_u
+        lines.append(
+            f"| `{dcls}` | {total_d} | {oc.get('pass', 0)} | {oc.get('unsupported_exit1', 0)} | "
+            f"{diffs} | {non_u} | {other} |"
+        )
     lines.append("")
 
     lines.append("## Results by Feature Group")
     lines.append("")
-    lines.append("| Feature group | Scanned | Incompatible | Run | `pass` | `unsupported_exit1` | Diffs | Other |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Feature | Upstream path | Scanned | Excluded | Run | `pass` | `unsupported_exit1` | Diffs | Non-unsup/Other |")
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for grp, gs in sorted(report["by_group"].items()):
+        label = FEATURE_LABELS.get(grp, grp)
         diffs = sum(v for k, v in gs["outcomes"].items() if "diff" in k)
         other = gs["run"] - gs["outcomes"].get("pass", 0) - gs["outcomes"].get("unsupported_exit1", 0) - diffs
         lines.append(
-            f"| `{grp}` | {gs['scanned']} | {gs['incompatible']} | {gs['run']} | "
+            f"| {label} | `{grp}` | {gs['scanned']} | {gs['incompatible']} | {gs['run']} | "
             f"{gs['outcomes'].get('pass', 0)} | {gs['outcomes'].get('unsupported_exit1', 0)} | "
             f"{diffs} | {other} |"
         )
     lines.append("")
 
-    non_pass = [r for r in report["results"] if r["outcome"] != "pass"]
-    if non_pass:
-        lines.append("## Differences & Unsupported Cases (executed)")
+    hard_fails = [r for r in report["results"] if r["outcome"] not in ("pass", "unsupported_exit1")]
+    if hard_fails:
+        lines.append("## Semantic / Emit / Exit / Non-Unsupported Failures")
         lines.append("")
         lines.append("| File | Directive class | Outcome | Detail |")
         lines.append("| --- | --- | --- | --- |")
-        for r in non_pass:
+        for r in hard_fails:
             detail = r.get("detail") or r.get("js_diff") or r.get("diag_error") or (
                 f"tsc={r.get('tsc_diags')} tsrt={r.get('tsrt_diags')}" if "diag_diff" in r["outcome"] else ""
             )
-            detail_clean = str(detail).replace("|", "\\|")[:140]
+            detail_clean = str(detail).replace("|", "\\|")[:160]
             lines.append(f"| `{r['file']}` | `{r['directive_class']}` | `{r['outcome']}` | {detail_clean} |")
+        lines.append("")
+
+    unsup = [r for r in report["results"] if r["outcome"] == "unsupported_exit1"]
+    if unsup:
+        lines.append(f"## Explicit `unsupported_exit1` Rejections ({len(unsup)})")
+        lines.append("")
+        lines.append("| File | Directive class | Diagnostic |")
+        lines.append("| --- | --- | --- |")
+        for r in unsup:
+            detail_clean = str(r.get("detail", "")).replace("|", "\\|")[:120]
+            lines.append(f"| `{r['file']}` | `{r['directive_class']}` | {detail_clean} |")
         lines.append("")
 
     passes = [r for r in report["results"] if r["outcome"] == "pass"]
     if passes:
-        lines.append("## Matching Cases (`pass`)")
+        lines.append(f"## Matching Cases (`pass`, {len(passes)})")
         lines.append("")
         for r in passes:
             lines.append(
@@ -463,7 +519,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--compiler", type=Path, default=DEFAULT_COMPILER, help="Target TsRT executable (default: build/rts-o3)")
     p.add_argument("--upstream-dir", type=Path, default=DEFAULT_UPSTREAM_DIR, help="Ignored dir for pinned TypeScript 7.1.2 sparse checkout")
     p.add_argument("--fetch", action="store_true", help="Run pinned shallow blob-filtered sparse checkout if missing")
-    p.add_argument("--max-eligible", type=int, default=100, help="Deterministic cap on executed eligible cases (default: 100; 0 = unlimited)")
+    p.add_argument("--max-eligible", type=int, default=0, help="Optional cap on executed eligible cases (default: 0 = all eligible)")
     p.add_argument("--strict-no-directives", action="store_true", help="Only execute files with zero // @option directives")
     p.add_argument("--timeout", type=float, default=10.0, help="Per-file per-compiler timeout in seconds (default: 10.0)")
     p.add_argument("--json", type=Path, default=DEFAULT_OUT_DIR / "report.json", help="Output JSON report path")
@@ -501,6 +557,9 @@ def main() -> int:
 
     by_outcome = Counter(r["outcome"] for r in results)
     by_dir_class = Counter(c.directive_class for c in selected)
+    by_dir_class_outcomes: dict[str, Counter[str]] = defaultdict(Counter)
+    for r in results:
+        by_dir_class_outcomes[r["directive_class"]][r["outcome"]] += 1
     by_incompat = Counter(c.status for c in incompatible)
     group_map: dict[str, dict[str, Any]] = defaultdict(
         lambda: {"scanned": 0, "incompatible": 0, "run": 0, "outcomes": Counter()}
@@ -537,6 +596,9 @@ def main() -> int:
             "capped_not_run": len(capped),
             "incompatible": len(incompatible),
             "by_directive_class": dict(by_dir_class),
+            "by_directive_class_outcomes": {
+                k: dict(v) for k, v in sorted(by_dir_class_outcomes.items())
+            },
             "by_outcome": dict(by_outcome),
             "by_incompatible_reason": dict(by_incompat),
         },
