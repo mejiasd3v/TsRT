@@ -92,7 +92,7 @@ TSC_LINE_RE = re.compile(r".+\.ts\((\d+),(\d+)\): error (TS\d+): .*")
 EMIT_NS_RE = re.compile(rb"^emit_ns ([1-9][0-9]*)\n$")
 
 UNSUPPORTED_SUBSET_SNIPPETS = (
-    "const xs = [1];",
+    "const xs = [1, ...a];",
     "function f() { return 1;",
     "let n: Date = 2;",
 )

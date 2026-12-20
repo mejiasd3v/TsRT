@@ -107,7 +107,7 @@ BODY_MUTATION_CASES: tuple[tuple[str, bytes, list[str]], ...] = (
     ),
 )
 UNSUPPORTED_SUBSET_SNIPPETS = (
-    "const xs = [1];",
+    "const xs = [1, ...a];",
     "function f() { return 1;",
     "let n: Date = 2;",
 )

@@ -16,10 +16,13 @@
 
 use crate::checker::{self, split_var_decl};
 use crate::parser::{
-    self, Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EMPTY_STATEMENT,
+    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK,
+    NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
-    NODE_FUNCTION_DECLARATION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
-    NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_RETURN_STATEMENT,
+    NODE_FLAG_TRAILING_COMMA, NODE_FUNCTION_DECLARATION, NODE_INTERFACE_DECLARATION,
+    NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
+    NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
+    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::{Kind, FLAG_CONTAINS_LEADING_ZERO, FLAG_OCTAL};
@@ -415,6 +418,35 @@ fn find_byte_outside_comments(
     None
 }
 
+#[inline(always)]
+fn is_erased_declaration(kind: u16) -> bool {
+    kind == NODE_INTERFACE_DECLARATION || kind == NODE_TYPE_ALIAS_DECLARATION
+}
+
+/// Return true if `bytes[start..end]` contains at least two line breaks (a blank line)
+/// before any non-whitespace byte.
+fn has_blank_line(bytes: &[u8], start: usize, end: usize) -> bool {
+    let limit = if end < bytes.len() { end } else { bytes.len() };
+    let mut i = start;
+    let mut nl_count = 0u32;
+    while i < limit {
+        let lb = line_break_len(bytes, i);
+        if lb > 0 {
+            nl_count += 1;
+            if nl_count >= 2 {
+                return true;
+            }
+            i += lb;
+            continue;
+        }
+        if !is_ascii_ws_no_nl(bytes[i]) {
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Return true if a numeric literal contains no `.`, `e`, or `E` (and thus needs `..`
 /// before property access when no trailing comment or whitespace intervenes).
 fn needs_dot_dot_after_numeric(bytes: &[u8], start: usize, end: usize) -> bool {
@@ -699,6 +731,280 @@ impl<'a> Emitter<'a> {
         indented
     }
 
+    /// Emit leading detached (copyright header) comments before the first statement of a
+    /// `SourceFile` when that statement is erased (matching TSRS
+    /// `emit_detached_comments_before_statement_list`).
+    fn emit_detached_comments(&mut self, raw_start: u32, token_start: u32) {
+        let end = token_start as usize;
+        let start = self.gap_start(raw_start);
+        if start >= end || !has_byte(self.bytes, start, end, b'/') {
+            return;
+        }
+        let mut pos = start;
+        let mut detached_end = start;
+        let mut prev_c_end = 0usize;
+        let mut have_prev = false;
+        let mut found_blank = false;
+        while let Some(c) = scan_next_comment(self.bytes, pos, end) {
+            if have_prev && has_blank_line(self.bytes, prev_c_end, c.start as usize) {
+                detached_end = prev_c_end;
+                found_blank = true;
+                break;
+            }
+            prev_c_end = c.end as usize;
+            have_prev = true;
+            pos = c.end as usize;
+        }
+        if !have_prev {
+            return;
+        }
+        if !found_blank {
+            if has_blank_line(self.bytes, prev_c_end, end) {
+                detached_end = prev_c_end;
+            } else {
+                return;
+            }
+        }
+        let mut emit_pos = start;
+        while let Some(c) = scan_next_comment(self.bytes, emit_pos, detached_end) {
+            self.w.write_comment(self.source, self.bytes, c);
+            emit_pos = c.end as usize;
+            self.last_comment_pos = c.end;
+            if c.is_line {
+                self.w.write_line();
+            } else {
+                let mut p = emit_pos;
+                let mut nl_after = false;
+                while p < end && is_ascii_ws_no_nl(self.bytes[p]) {
+                    p += 1;
+                }
+                if p < end && line_break_len(self.bytes, p) > 0 {
+                    nl_after = true;
+                }
+                if nl_after || emit_pos == detached_end {
+                    self.w.write_line();
+                } else {
+                    self.w.write_space();
+                }
+            }
+        }
+    }
+
+    /// Emit comments strictly inside `[raw_start..raw_end]` before `,` in an object/array list.
+    /// Increases indent lazily if a line break precedes a comment.
+    fn emit_list_comments_gap(&mut self, raw_start: u32, raw_end: u32, indented: &mut bool) {
+        let end = raw_end as usize;
+        let mut pos = self.gap_start(raw_start);
+        if pos >= end || !has_byte(self.bytes, pos, end, b'/') {
+            return;
+        }
+        let mut emitted = false;
+        while let Some(c) = scan_next_comment(self.bytes, pos, end) {
+            if c.had_nl_before {
+                if !*indented {
+                    self.w.increase_indent();
+                    *indented = true;
+                }
+                self.w.write_line();
+            } else if !self.w.line_start && !self.w.last_byte_ws {
+                self.w.write_space();
+            }
+            self.w.write_comment(self.source, self.bytes, c);
+            emitted = true;
+            pos = c.end as usize;
+            self.last_comment_pos = c.end;
+            if c.is_line {
+                if !*indented {
+                    self.w.increase_indent();
+                    *indented = true;
+                }
+                self.w.write_line();
+            }
+        }
+        if emitted && !self.w.line_start && checker::has_line_break(self.bytes, pos, end) {
+            if !*indented {
+                self.w.increase_indent();
+                *indented = true;
+            }
+            self.w.write_line();
+        }
+    }
+
+    fn emit_object_member(&mut self, id: u32) -> Result<(), EmitError> {
+        let m = *self.ast.node(id);
+        if m.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
+            let name_id = m.first_child;
+            self.w.write_str(self.node_text(name_id));
+            return Ok(());
+        }
+        if m.kind == NODE_PROPERTY_ASSIGNMENT {
+            let name_id = m.first_child;
+            let init_id = self.ast.node(name_id).next_sibling;
+            let name_end = self.ast.node(name_id).end;
+            let init_start = self.ast.first_token_start(init_id);
+            let colon_pos = match find_byte_outside_comments(
+                self.bytes,
+                name_end as usize,
+                init_start as usize,
+                b':',
+            ) {
+                Some(p) => p as u32,
+                None => {
+                    return Err(EmitError {
+                        pos: name_end,
+                        reason: "expected :",
+                    });
+                }
+            };
+            self.w.write_str(self.node_text(name_id));
+            self.emit_inline_comments(name_end, colon_pos, true, false);
+            self.w.write_ascii(':');
+            self.emit_inline_comments(colon_pos + 1, init_start, true, false);
+            if !self.w.line_start {
+                self.w.write_space();
+            }
+            return self.emit_expr(init_id);
+        }
+        Err(EmitError {
+            pos: self.ast.first_token_start(id),
+            reason: "unsupported object member",
+        })
+    }
+
+    fn emit_list_literal(&mut self, n: parser::Node, is_object: bool) -> Result<(), EmitError> {
+        let open_char = if is_object { '{' } else { '[' };
+        let close_char = if is_object { '}' } else { ']' };
+        let open_pos = n.data;
+        let close_pos = if n.end > 0 { n.end - 1 } else { n.end };
+        let open_nl = (n.flags & NODE_FLAG_MULTILINE) != 0;
+        let has_trailing_comma = (n.flags & NODE_FLAG_TRAILING_COMMA) != 0;
+
+        self.w.write_ascii(open_char);
+        let first_item = n.first_child;
+        if first_item == NONE {
+            if open_nl || checker::has_line_break(self.bytes, (open_pos + 1) as usize, close_pos as usize) {
+                self.skip_same_line_comments(open_pos + 1, close_pos);
+                self.w.write_line();
+                self.emit_leading_comments(open_pos + 1, close_pos, false);
+                self.w.write_line();
+            } else {
+                self.emit_inline_comments(open_pos + 1, close_pos, true, false);
+            }
+            self.skip_comments_to(n.end);
+            self.w.write_ascii(close_char);
+            return Ok(());
+        }
+
+        let first_start = self.ast.first_token_start(first_item);
+        let mut indented = false;
+        if open_nl || checker::has_line_break(self.bytes, (open_pos + 1) as usize, first_start as usize) {
+            self.skip_same_line_comments(open_pos + 1, first_start);
+            self.w.increase_indent();
+            indented = true;
+            self.w.write_line();
+            self.emit_leading_comments(open_pos + 1, first_start, false);
+        } else {
+            if is_object {
+                self.w.write_space();
+            }
+            self.emit_inline_comments(open_pos + 1, first_start, false, true);
+        }
+
+        let mut cur = first_item;
+        while cur != NONE {
+            let cn = *self.ast.node(cur);
+            if is_object {
+                self.emit_object_member(cur)?;
+            } else {
+                self.emit_expr(cur)?;
+            }
+            let next = cn.next_sibling;
+            if next != NONE {
+                let next_start = self.ast.first_token_start(next);
+                let comma_pos = match find_byte_outside_comments(
+                    self.bytes,
+                    cn.end as usize,
+                    next_start as usize,
+                    b',',
+                ) {
+                    Some(p) => p as u32,
+                    None => {
+                        return Err(EmitError {
+                            pos: cn.end,
+                            reason: "expected ,",
+                        });
+                    }
+                };
+                self.emit_list_comments_gap(cn.end, comma_pos, &mut indented);
+                self.w.write_ascii(',');
+                if checker::has_line_break(self.bytes, cn.end as usize, next_start as usize) {
+                    self.emit_trailing_comments(comma_pos + 1, next_start);
+                    if !indented {
+                        self.w.increase_indent();
+                        indented = true;
+                    }
+                    self.w.write_line();
+                    self.emit_leading_comments(comma_pos + 1, next_start, false);
+                } else {
+                    self.emit_inline_comments(comma_pos + 1, next_start, true, false);
+                    if !self.w.line_start {
+                        self.w.write_space();
+                    }
+                }
+                cur = next;
+            } else {
+                let after_pos = if has_trailing_comma {
+                    let comma_pos = match find_byte_outside_comments(
+                        self.bytes,
+                        cn.end as usize,
+                        close_pos as usize,
+                        b',',
+                    ) {
+                        Some(p) => p as u32,
+                        None => {
+                            return Err(EmitError {
+                                pos: cn.end,
+                                reason: "expected ,",
+                            });
+                        }
+                    };
+                    self.emit_list_comments_gap(cn.end, comma_pos, &mut indented);
+                    self.w.write_ascii(',');
+                    comma_pos + 1
+                } else {
+                    cn.end
+                };
+                let close_nl = open_nl
+                    || checker::has_line_break(self.bytes, after_pos as usize, close_pos as usize);
+                if close_nl {
+                    self.emit_trailing_comments(after_pos, close_pos);
+                    if !indented {
+                        self.w.increase_indent();
+                        indented = true;
+                    }
+                    self.w.write_line();
+                    self.emit_leading_comments(after_pos, close_pos, false);
+                    if indented {
+                        self.w.decrease_indent();
+                    }
+                    self.w.write_line();
+                } else {
+                    self.emit_inline_comments(after_pos, close_pos, true, false);
+                    if indented {
+                        self.w.decrease_indent();
+                    }
+                    if is_object && !self.w.line_start {
+                        self.w.write_space();
+                    }
+                }
+                break;
+            }
+        }
+        self.skip_comments_to(n.end);
+        self.w.write_ascii(close_char);
+        Ok(())
+    }
+
     fn emit_shebang(&mut self) {
         if self.bytes.len() >= 2 && self.bytes[0] == b'#' && self.bytes[1] == b'!' {
             let mut i = 2usize;
@@ -864,6 +1170,42 @@ impl<'a> Emitter<'a> {
             || k == Kind::Identifier as u16
         {
             self.w.write_str(self.node_text(id));
+            return Ok(());
+        }
+        if k == NODE_OBJECT_LITERAL_EXPRESSION {
+            return self.emit_list_literal(n, true);
+        }
+        if k == NODE_ARRAY_LITERAL_EXPRESSION {
+            return self.emit_list_literal(n, false);
+        }
+        if k == NODE_ELEMENT_ACCESS_EXPRESSION {
+            let base_id = n.first_child;
+            let index_id = self.ast.node(base_id).next_sibling;
+            let base_end = self.ast.node(base_id).end;
+            let index_start = self.ast.first_token_start(index_id);
+            let lbracket = match find_byte_outside_comments(
+                self.bytes,
+                base_end as usize,
+                index_start as usize,
+                b'[',
+            ) {
+                Some(p) => p as u32,
+                None => {
+                    return Err(EmitError {
+                        pos: base_end,
+                        reason: "expected [",
+                    });
+                }
+            };
+            self.emit_expr(base_id)?;
+            self.emit_inline_comments(base_end, lbracket, true, false);
+            self.w.write_ascii('[');
+            self.emit_inline_comments(lbracket + 1, index_start, true, false);
+            self.emit_expr(index_id)?;
+            let index_end = self.ast.node(index_id).end;
+            let rbracket = if n.end > 0 { n.end - 1 } else { index_end };
+            self.emit_inline_comments(index_end, rbracket, true, false);
+            self.w.write_ascii(']');
             return Ok(());
         }
         if k == NODE_CALL_EXPRESSION {
@@ -1318,10 +1660,17 @@ impl<'a> Emitter<'a> {
         single_line_container: bool,
     ) -> Result<(), EmitError> {
         let sn = *self.ast.node(stmt_id);
+        let kind = sn.kind;
+        if is_erased_declaration(kind) {
+            self.skip_comments_to(sn.end);
+            if !single_line_container {
+                self.skip_same_line_comments(sn.end, next_tok_pos);
+            }
+            return Ok(());
+        }
         let stmt_start = self.ast.first_token_start(stmt_id);
         self.emit_leading_comments(prev_end, stmt_start, single_line_container);
 
-        let kind = sn.kind;
         if kind == NODE_FUNCTION_DECLARATION {
             self.emit_function(stmt_id)?;
         } else if kind == NODE_VARIABLE_STATEMENT {
@@ -1391,6 +1740,10 @@ impl<'a> Emitter<'a> {
         } else {
             self.w.write_str("\"use strict\";");
             self.w.write_line();
+            if stmt != NONE && is_erased_declaration(self.ast.node(stmt).kind) {
+                let first_tok = self.ast.first_token_start(stmt);
+                self.emit_detached_comments(self.last_comment_pos, first_tok);
+            }
         }
 
         // Emit any remaining prologue directives immediately after strict directive.
