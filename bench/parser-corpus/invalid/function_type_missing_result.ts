@@ -1,0 +1,1 @@
+type Incomplete = (value: number) => ;

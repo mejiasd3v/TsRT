@@ -18,9 +18,9 @@ use crate::checker::{self, split_var_decl};
 use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
-    NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
+    NODE_EXPRESSION_STATEMENT, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
     NODE_FLAG_TRAILING_COMMA, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
-    NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
+    NODE_MODULE_DECLARATION, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION,
     NODE_TYPE_PARAMETER, NODE_TYPEOF_EXPRESSION,
@@ -421,9 +421,36 @@ fn find_byte_outside_comments(
 
 #[inline(always)]
 fn is_erased_declaration(ast: &Ast, node: &parser::Node) -> bool {
+    if node.kind == NODE_MODULE_DECLARATION {
+        return node.flags & NODE_FLAG_AMBIENT_CONTEXT != 0
+            || ast.has_declaration_modifier(node, Kind::DeclareKeyword)
+            || namespace_is_type_only(ast, node);
+    }
     node.kind == NODE_INTERFACE_DECLARATION || node.kind == NODE_TYPE_ALIAS_DECLARATION
         || (node.kind == NODE_FUNCTION_DECLARATION || node.kind == NODE_VARIABLE_STATEMENT)
-            && ast.node(node.first_child).kind == Kind::DeclareKeyword as u16
+            && (node.flags & NODE_FLAG_AMBIENT_CONTEXT != 0
+                || ast.has_declaration_modifier(node, Kind::DeclareKeyword))
+}
+
+fn namespace_is_type_only(ast: &Ast, node: &parser::Node) -> bool {
+    let name = ast.declaration_child(node);
+    let body = ast.node(ast.node(name).next_sibling);
+    if body.kind == NODE_MODULE_DECLARATION {
+        return namespace_is_type_only(ast, body);
+    }
+    let mut statement = body.first_child;
+    while statement != NONE {
+        let child = ast.node(statement);
+        // Ambient members still instantiate the enclosing namespace if their
+        // declaration kind would have a value outside an ambient context.
+        if child.kind != NODE_INTERFACE_DECLARATION && child.kind != NODE_TYPE_ALIAS_DECLARATION
+            && (child.kind != NODE_MODULE_DECLARATION || !namespace_is_type_only(ast, child))
+        {
+            return false;
+        }
+        statement = child.next_sibling;
+    }
+    true
 }
 
 /// Return true if `bytes[start..end]` contains at least two line breaks (a blank line)
@@ -1785,12 +1812,18 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         let sn = *self.ast.node(stmt_id);
         let kind = sn.kind;
+        if self.ast.has_declaration_modifier(&sn, Kind::ExportKeyword) {
+            return Err(EmitError { pos: sn.data, reason: "external module emission" });
+        }
         if is_erased_declaration(self.ast, &sn) {
             self.skip_comments_to(sn.end);
             if !single_line_container {
                 self.skip_same_line_comments(sn.end, next_tok_pos);
             }
             return Ok(());
+        }
+        if kind == NODE_MODULE_DECLARATION {
+            return Err(EmitError { pos: sn.data, reason: "value namespace emission" });
         }
         let stmt_start = self.ast.first_token_start(stmt_id);
         self.emit_leading_comments(prev_end, stmt_start, single_line_container);

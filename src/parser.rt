@@ -22,12 +22,14 @@ use crate::scanner::{
 pub const NONE: u32 = u32::MAX;
 
 // TSRS `tsrs_ast::Kind` discriminants for parse-tree nodes (commit 9551cbe0ec390411cd563b46068ea008ab336dfb).
+pub const NODE_QUALIFIED_NAME: u16 = 167;
 pub const NODE_TYPE_PARAMETER: u16 = 169;
 pub const NODE_PARAMETER: u16 = 170;
 pub const NODE_PROPERTY_SIGNATURE: u16 = 172;
 pub const NODE_METHOD_SIGNATURE: u16 = 174;
 pub const NODE_INDEX_SIGNATURE: u16 = 182;
 pub const NODE_TYPE_REFERENCE: u16 = 184;
+pub const NODE_FUNCTION_TYPE: u16 = 185;
 pub const NODE_TYPE_LITERAL: u16 = 188;
 pub const NODE_ARRAY_TYPE: u16 = 189;
 pub const NODE_TUPLE_TYPE: u16 = 190;
@@ -54,6 +56,8 @@ pub const NODE_VARIABLE_DECLARATION_LIST: u16 = 262;
 pub const NODE_FUNCTION_DECLARATION: u16 = 263;
 pub const NODE_INTERFACE_DECLARATION: u16 = 265;
 pub const NODE_TYPE_ALIAS_DECLARATION: u16 = 266;
+pub const NODE_MODULE_DECLARATION: u16 = 268;
+pub const NODE_MODULE_BLOCK: u16 = 269;
 pub const NODE_HERITAGE_CLAUSE: u16 = 299;
 pub const NODE_PROPERTY_ASSIGNMENT: u16 = 303;
 pub const NODE_SHORTHAND_PROPERTY_ASSIGNMENT: u16 = 304;
@@ -67,6 +71,9 @@ pub const NODE_FLAG_CONST: u16 = 2;
 // `Block`, `TypeLiteral`, `ArrayLiteralExpression`, `ObjectLiteralExpression` flags.
 pub const NODE_FLAG_MULTILINE: u16 = 1;
 pub const NODE_FLAG_TRAILING_COMMA: u16 = 2;
+
+// Namespace, variable statement and function declaration flags.
+pub const NODE_FLAG_AMBIENT_CONTEXT: u16 = 1;
 
 // TSRS `OperatorPrecedence` values.
 const PREC_INVALID: u8 = 0;
@@ -94,10 +101,11 @@ pub struct Node {
     pub next_sibling: u32,
     // For tokens/literals/identifiers/keyword-types: non-trivia `token_start`.
     // For PrefixUnaryExpression: operator `token_start` (operator Kind is in `flags`).
-    // For statements/Block/ParenthesizedExpression/TypeLiteral/ArrayLiteral/ObjectLiteral:
-    // leading keyword or opening punct `token_start`. Ambient statements point at `declare`.
+    // For statements/Block/ModuleBlock/ParenthesizedExpression/TypeLiteral/ArrayLiteral/ObjectLiteral:
+    // leading keyword, modifier or opening punct `token_start`.
+    // For a dotted namespace tail: the identifier's `token_start`.
     // For IndexSignature: `[` or the leading `readonly` `token_start`.
-    // For TypeOfExpression/ParenthesizedType/TupleType/UnionType: leading `token_start`.
+    // For TypeOfExpression/FunctionType/ParenthesizedType/TupleType/UnionType: leading `token_start`.
     // For CallExpression: number of explicit type arguments following the callee.
     // For PropertySignature/MethodSignature/ArrayType/PropertyAssignment/
     // ShorthandPropertyAssignment/ElementAccessExpression: `0` (use `first_token_start`).
@@ -127,6 +135,38 @@ impl Ast {
         &source[n.data as usize..n.end as usize]
     }
 
+    /// Return the first payload child after supported declaration modifiers.
+    pub fn declaration_child(&self, node: &Node) -> u32 {
+        let mut child = node.first_child;
+        while child != NONE {
+            let modifier = self.node(child);
+            if modifier.kind != Kind::ExportKeyword as u16
+                && modifier.kind != Kind::DeclareKeyword as u16
+            {
+                break;
+            }
+            child = modifier.next_sibling;
+        }
+        child
+    }
+
+    pub fn has_declaration_modifier(&self, node: &Node, kind: Kind) -> bool {
+        let mut child = node.first_child;
+        while child != NONE {
+            let modifier = self.node(child);
+            if modifier.kind != Kind::ExportKeyword as u16
+                && modifier.kind != Kind::DeclareKeyword as u16
+            {
+                return false;
+            }
+            if modifier.kind == kind as u16 {
+                return true;
+            }
+            child = modifier.next_sibling;
+        }
+        false
+    }
+
     #[inline]
     pub fn first_token_start(&self, mut id: u32) -> u32 {
         loop {
@@ -141,6 +181,7 @@ impl Ast {
                 || n.kind == NODE_PARAMETER
                 || n.kind == NODE_PROPERTY_SIGNATURE
                 || n.kind == NODE_METHOD_SIGNATURE
+                || n.kind == NODE_QUALIFIED_NAME
                 || n.kind == NODE_TYPE_REFERENCE
                 || n.kind == NODE_TYPE_PARAMETER
                 || n.kind == NODE_LITERAL_TYPE
@@ -340,6 +381,34 @@ pub struct Parser<'a> {
     unsupported_call_type: Option<ParseError>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementContext {
+    SourceFile,
+    Block,
+    Namespace,
+    AmbientNamespace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParameterContext {
+    Declaration,
+    MethodSignature,
+    FunctionType,
+}
+
+#[derive(Clone, Copy)]
+struct DeclarationModifiers {
+    first: u32,
+    last: u32,
+    declare: bool,
+}
+
+const NO_MODIFIERS: DeclarationModifiers = DeclarationModifiers {
+    first: NONE,
+    last: NONE,
+    declare: false,
+};
+
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Parser<'a> {
         let cap = source.len() / 2 + 16;
@@ -364,7 +433,7 @@ impl<'a> Parser<'a> {
         let mut last_stmt = NONE;
 
         while self.token != Kind::EndOfFile && self.error.is_none() {
-            let stmt = self.parse_statement(true);
+            let stmt = self.parse_statement(StatementContext::SourceFile);
             if self.error.is_some() {
                 break;
             }
@@ -560,15 +629,17 @@ impl<'a> Parser<'a> {
     }
 
     fn peek_token_on_same_line(&mut self) -> Kind {
+        let (next, line_break) = self.peek_token();
+        if line_break { Kind::Unknown } else { next }
+    }
+
+    fn peek_token(&mut self) -> (Kind, bool) {
         let saved_scanner = self.scanner.save_state();
         let next = self.scanner.scan();
-        let result = if self.scanner.error().is_none() && !self.has_preceding_line_break() {
-            next
-        } else {
-            Kind::Unknown
-        };
+        let next = if self.scanner.error().is_none() { next } else { Kind::Unknown };
+        let line_break = self.has_preceding_line_break();
         self.scanner.restore_state(saved_scanner);
-        result
+        (next, line_break)
     }
 
     fn parse_property_name(&mut self, reason: &'static str) -> u32 {
@@ -678,16 +749,20 @@ impl<'a> Parser<'a> {
             let tok_start = self.token_start();
             let kind = self.token as u16;
             self.next_token();
-            if self.probing_call_types && self.token == Kind::DotToken {
-                self.probe_qualified_type_name();
-            }
             let end = self.node_pos();
+            if kind != Kind::VoidKeyword as u16 && self.token == Kind::DotToken {
+                let name = self.alloc_node(Kind::Identifier as u16, 0, pos, end, NONE, tok_start);
+                return self.parse_type_reference_rest(pos, name, false);
+            }
             return self.alloc_node(kind, 0, pos, end, NONE, tok_start);
         }
         let pos = self.node_pos();
-        match self.token {
+        let token = self.token;
+        match token {
             Kind::OpenBraceToken => self.parse_type_literal(),
             Kind::OpenBracketToken => self.parse_tuple_type(),
+            Kind::LessThanToken => self.parse_function_type(),
+            Kind::OpenParenToken if self.is_function_type_head() => self.parse_function_type(),
             Kind::OpenParenToken => {
                 let start = self.token_start();
                 self.next_token();
@@ -727,15 +802,18 @@ impl<'a> Parser<'a> {
                 name
             }
             Kind::KeyOfKeyword | Kind::UniqueKeyword | Kind::ReadonlyKeyword | Kind::InferKeyword => {
+                if self.peek_token().0 == Kind::DotToken {
+                    let name = self.parse_binding_identifier();
+                    if self.error.is_some() {
+                        return NONE;
+                    }
+                    return self.parse_type_reference_rest(pos, name, false);
+                }
                 let start = self.token_start();
                 if !self.allow_type_probe("type operator") {
                     return NONE;
                 }
                 self.next_token();
-                if self.token == Kind::DotToken {
-                    self.probe_qualified_type_name();
-                    return self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, self.node_pos(), NONE, 0);
-                }
                 if self.token == Kind::GreaterThanToken {
                     return self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, self.node_pos(), NONE, start);
                 }
@@ -749,19 +827,69 @@ impl<'a> Parser<'a> {
                 if self.error.is_some() {
                     return NONE;
                 }
-                self.probe_qualified_type_name();
-                if self.error.is_some() {
-                    return NONE;
-                }
-                if self.token == Kind::LessThanToken && !self.has_preceding_line_break() {
-                    self.parse_type_arguments(name, false);
-                    if self.error.is_some() {
-                        return NONE;
-                    }
-                }
-                self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, self.node_pos(), name, 0)
+                self.parse_type_reference_rest(pos, name, false)
             }
         }
+    }
+
+    fn parse_type_reference_rest(&mut self, pos: u32, mut name: u32, heritage: bool) -> u32 {
+        while self.parse_optional(Kind::DotToken) {
+            let right = self.parse_identifier_name();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.nodes[name as usize].next_sibling = right;
+            name = self.alloc_node(NODE_QUALIFIED_NAME, 0, pos, self.node_pos(), name, 0);
+        }
+        if self.token == Kind::LessThanToken && (heritage || !self.has_preceding_line_break()) {
+            self.parse_type_arguments(name, false);
+            if self.error.is_some() {
+                return NONE;
+            }
+        }
+        self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, self.node_pos(), name, 0)
+    }
+
+    fn is_function_type_head(&mut self) -> bool {
+        // Distinguish an initial parameter from a parenthesized type.
+        let saved = self.scanner.save_state();
+        let first = self.scanner.scan();
+        let is_function = if first == Kind::DotDotDotToken {
+            true
+        } else if first == Kind::CloseParenToken {
+            self.scanner.scan() == Kind::EqualsGreaterThanToken
+        } else if is_binding_identifier_kind(first) {
+            match self.scanner.scan() {
+                Kind::ColonToken | Kind::QuestionToken | Kind::CommaToken => true,
+                Kind::CloseParenToken => self.scanner.scan() == Kind::EqualsGreaterThanToken,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        self.scanner.restore_state(saved);
+        is_function
+    }
+
+    fn parse_function_type(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        let mut first = NONE;
+        let mut last = NONE;
+        self.parse_type_parameters(&mut first, &mut last);
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.parse_parameters(&mut first, &mut last, ParameterContext::FunctionType);
+        if self.error.is_some() || !self.parse_expected(Kind::EqualsGreaterThanToken, "expected => in function type") {
+            return NONE;
+        }
+        let result = self.parse_type();
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.link_child(&mut first, &mut last, result);
+        self.alloc_node(NODE_FUNCTION_TYPE, 0, pos, self.node_pos(), first, start)
     }
 
     fn probe_qualified_type_name(&mut self) {
@@ -943,7 +1071,7 @@ impl<'a> Parser<'a> {
             if self.error.is_some() {
                 return NONE;
             }
-            self.parse_parameters(&mut first, &mut last, true);
+            self.parse_parameters(&mut first, &mut last, ParameterContext::MethodSignature);
             if self.error.is_some() {
                 return NONE;
             }
@@ -970,7 +1098,7 @@ impl<'a> Parser<'a> {
 
     fn parse_index_signature(&mut self, pos: u32, start: u32, mut first: u32, mut last: u32) -> u32 {
         self.next_token(); // [
-        let parameter = self.parse_parameter(false);
+        let parameter = self.parse_parameter(ParameterContext::Declaration);
         if self.error.is_some() {
             return NONE;
         }
@@ -997,8 +1125,22 @@ impl<'a> Parser<'a> {
         self.parse_optional(Kind::CommaToken) || self.parse_semicolon()
     }
 
-    fn parse_statement(&mut self, source_file: bool) -> u32 {
-        match self.token {
+    fn parse_statement(&mut self, context: StatementContext) -> u32 {
+        let token = self.token;
+        match token {
+            Kind::ExportKeyword => self.parse_export_statement(context),
+            Kind::DeclareKeyword => self.parse_declare_statement(context, NO_MODIFIERS),
+            Kind::VarKeyword | Kind::LetKeyword | Kind::ConstKeyword | Kind::FunctionKeyword => {
+                self.parse_declaration(context, NO_MODIFIERS)
+            }
+            Kind::InterfaceKeyword | Kind::TypeKeyword | Kind::NamespaceKeyword
+                if is_binding_identifier_kind(self.peek_token_on_same_line()) =>
+            {
+                self.parse_declaration(context, NO_MODIFIERS)
+            }
+            _ if context == StatementContext::AmbientNamespace => {
+                self.set_error(self.token_start(), "statement in ambient namespace")
+            }
             Kind::SemicolonToken => {
                 let pos = self.node_pos();
                 let tok_start = self.token_start();
@@ -1006,24 +1148,8 @@ impl<'a> Parser<'a> {
                 let end = self.node_pos();
                 self.alloc_node(NODE_EMPTY_STATEMENT, 0, pos, end, NONE, tok_start)
             }
-            Kind::VarKeyword | Kind::LetKeyword | Kind::ConstKeyword => {
-                self.parse_variable_statement(NONE)
-            }
-            Kind::FunctionKeyword => self.parse_function_declaration(NONE),
-            Kind::DeclareKeyword => self.parse_declare_statement(source_file),
-            Kind::InterfaceKeyword => {
-                if is_binding_identifier_kind(self.peek_token_on_same_line()) {
-                    self.parse_interface_declaration(NONE)
-                } else {
-                    self.parse_expression_statement()
-                }
-            }
-            Kind::TypeKeyword => {
-                if is_binding_identifier_kind(self.peek_token_on_same_line()) {
-                    self.parse_type_alias_declaration()
-                } else {
-                    self.parse_expression_statement()
-                }
+            Kind::ReturnKeyword if context == StatementContext::Namespace => {
+                self.set_error(self.token_start(), "return in namespace body")
             }
             Kind::ReturnKeyword => self.parse_return_statement(),
             Kind::IfKeyword => self.parse_if_statement(),
@@ -1032,25 +1158,120 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_declare_statement(&mut self, source_file: bool) -> u32 {
+    fn parse_export_statement(&mut self, context: StatementContext) -> u32 {
+        if context == StatementContext::Block {
+            return self.set_error(self.token_start(), "export requires source-file or namespace scope");
+        }
+        let export = self.parse_token_node();
+        let modifiers = DeclarationModifiers { first: export, last: export, declare: false };
+        if self.token == Kind::DeclareKeyword {
+            return self.parse_declare_statement(context, modifiers);
+        }
+        self.parse_declaration(context, modifiers)
+    }
+
+    fn parse_declare_statement(
+        &mut self,
+        context: StatementContext,
+        mut modifiers: DeclarationModifiers,
+    ) -> u32 {
         match self.peek_token_on_same_line() {
             Kind::VarKeyword | Kind::LetKeyword | Kind::ConstKeyword
-            | Kind::FunctionKeyword | Kind::InterfaceKeyword => {}
-            Kind::ClassKeyword | Kind::EnumKeyword | Kind::TypeKeyword | Kind::NamespaceKeyword
-            | Kind::ModuleKeyword | Kind::GlobalKeyword => {
+            | Kind::FunctionKeyword | Kind::InterfaceKeyword | Kind::TypeKeyword
+            | Kind::NamespaceKeyword => {}
+            Kind::ClassKeyword | Kind::EnumKeyword | Kind::ModuleKeyword | Kind::GlobalKeyword => {
                 return self.set_error(self.token_start(), "ambient declaration kind");
+            }
+            _ if modifiers.first != NONE => {
+                return self.set_error(self.token_start(), "expected exported declaration after declare");
+            }
+            _ if context == StatementContext::AmbientNamespace => {
+                return self.set_error(self.token_start(), "statement in ambient namespace");
             }
             _ => return self.parse_expression_statement(),
         }
-        if !source_file {
-            return self.set_error(self.token_start(), "ambient declaration requires source-file scope");
+        if context == StatementContext::Block {
+            return self.set_error(self.token_start(), "ambient declaration requires source-file or namespace scope");
         }
-        let modifier = self.parse_token_node();
+        if context == StatementContext::AmbientNamespace {
+            return self.set_error(self.token_start(), "declare in already ambient namespace");
+        }
+        let declare = self.parse_token_node();
+        self.link_child(&mut modifiers.first, &mut modifiers.last, declare);
+        modifiers.declare = true;
+        self.parse_declaration(context, modifiers)
+    }
+
+    fn parse_declaration(&mut self, context: StatementContext, modifiers: DeclarationModifiers) -> u32 {
+        let inherited_ambient = context == StatementContext::AmbientNamespace;
         match self.token {
-            Kind::FunctionKeyword => self.parse_function_declaration(modifier),
-            Kind::InterfaceKeyword => self.parse_interface_declaration(modifier),
-            _ => self.parse_variable_statement(modifier),
+            Kind::VarKeyword | Kind::LetKeyword | Kind::ConstKeyword => {
+                self.parse_variable_statement(modifiers, inherited_ambient)
+            }
+            Kind::FunctionKeyword => self.parse_function_declaration(modifiers, inherited_ambient),
+            Kind::InterfaceKeyword => self.parse_interface_declaration(modifiers),
+            Kind::TypeKeyword => self.parse_type_alias_declaration(modifiers),
+            Kind::NamespaceKeyword if context != StatementContext::Block => {
+                let (pos, start) = self.declaration_start(modifiers.first);
+                self.next_token();
+                if self.has_preceding_line_break() {
+                    return self.set_error(self.token_start(), "line break not permitted after namespace");
+                }
+                self.parse_namespace(pos, start, modifiers, inherited_ambient, false)
+            }
+            Kind::NamespaceKeyword => {
+                self.set_error(self.token_start(), "namespace declaration requires source-file or namespace scope")
+            }
+            _ => self.set_error(self.token_start(), "exported declaration kind"),
         }
+    }
+
+    fn parse_namespace(
+        &mut self,
+        pos: u32,
+        start: u32,
+        modifiers: DeclarationModifiers,
+        inherited_ambient: bool,
+        dotted: bool,
+    ) -> u32 {
+        let mut first = modifiers.first;
+        let mut last = modifiers.last;
+        let name = if dotted { self.parse_identifier_name() } else { self.parse_binding_identifier() };
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.link_child(&mut first, &mut last, name);
+
+        let body = if self.parse_optional(Kind::DotToken) {
+            let tail_pos = self.node_pos();
+            let tail_start = self.token_start();
+            // TSRS includes a zero-width implicit ExportKeyword before every dotted tail.
+            let export = self.alloc_node(Kind::ExportKeyword as u16, 0, tail_pos, tail_pos, NONE, tail_pos);
+            let tail = DeclarationModifiers { first: export, last: export, declare: false };
+            self.parse_namespace(tail_pos, tail_start, tail, inherited_ambient || modifiers.declare, true)
+        } else {
+            self.parse_namespace_block(inherited_ambient || modifiers.declare)
+        };
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.link_child(&mut first, &mut last, body);
+        let flags = if inherited_ambient { NODE_FLAG_AMBIENT_CONTEXT } else { 0 };
+        self.alloc_node(NODE_MODULE_DECLARATION, flags, pos, self.node_pos(), first, start)
+    }
+
+    fn parse_namespace_block(&mut self, ambient: bool) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        if !self.parse_expected(Kind::OpenBraceToken, "expected { in namespace declaration") {
+            return NONE;
+        }
+        let context = if ambient { StatementContext::AmbientNamespace } else { StatementContext::Namespace };
+        let first = self.parse_block_statements(context);
+        if self.error.is_some() || !self.parse_expected(Kind::CloseBraceToken, "expected } in namespace") {
+            return NONE;
+        }
+        self.alloc_node(NODE_MODULE_BLOCK, 0, pos, self.node_pos(), first, start)
     }
 
     fn declaration_start(&self, modifier: u32) -> (u32, u32) {
@@ -1062,16 +1283,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_interface_declaration(&mut self, modifier: u32) -> u32 {
-        let (pos, kw_start) = self.declaration_start(modifier);
+    fn parse_interface_declaration(&mut self, modifiers: DeclarationModifiers) -> u32 {
+        let (pos, kw_start) = self.declaration_start(modifiers.first);
         if !self.parse_expected(Kind::InterfaceKeyword, "expected interface") {
             return NONE;
         }
-        if modifier != NONE && self.has_preceding_line_break() {
+        if self.has_preceding_line_break() {
             return self.set_error(self.token_start(), "line break not permitted after interface");
         }
-        let mut first = modifier;
-        let mut last = modifier;
+        let mut first = modifiers.first;
+        let mut last = modifiers.last;
 
         let name = self.parse_binding_identifier();
         if self.error.is_some() {
@@ -1115,35 +1336,28 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        if self.token == Kind::LessThanToken {
-            self.parse_type_arguments(base_name, false);
-            if self.error.is_some() {
-                return NONE;
-            }
-        }
-        if self.token == Kind::DotToken {
-            return self.set_error(self.token_start(), "qualified interface base");
+        // TSRS lowers identifier bases to TypeReference.
+        let base_ref = self.parse_type_reference_rest(base_pos, base_name, true);
+        if self.error.is_some() {
+            return NONE;
         }
         if self.token == Kind::CommaToken {
             return self.set_error(self.token_start(), "multiple interface bases");
         }
         let base_end = self.node_pos();
-        // TSRS `parse_type_heritage_clause_element` lowers identifier bases to TypeReference (184).
-        let base_ref = self.alloc_node(NODE_TYPE_REFERENCE, 0, base_pos, base_end, base_name, 0);
         self.alloc_node(NODE_HERITAGE_CLAUSE, 0, clause_pos, base_end, base_ref, extends_start)
     }
 
-    fn parse_type_alias_declaration(&mut self) -> u32 {
-        let pos = self.node_pos();
-        let kw_start = self.token_start();
+    fn parse_type_alias_declaration(&mut self, modifiers: DeclarationModifiers) -> u32 {
+        let (pos, kw_start) = self.declaration_start(modifiers.first);
         if !self.parse_expected(Kind::TypeKeyword, "expected type") {
             return NONE;
         }
         if self.has_preceding_line_break() {
             return self.set_error(self.token_start(), "line break not permitted after type");
         }
-        let mut first = NONE;
-        let mut last = NONE;
+        let mut first = modifiers.first;
+        let mut last = modifiers.last;
 
         let name = self.parse_binding_identifier();
         if self.error.is_some() {
@@ -1173,21 +1387,19 @@ impl<'a> Parser<'a> {
         self.alloc_node(NODE_TYPE_ALIAS_DECLARATION, 0, pos, end, first, kw_start)
     }
 
-    fn parse_variable_statement(&mut self, modifier: u32) -> u32 {
-        let (pos, kw_start) = self.declaration_start(modifier);
-        let ambient = modifier != NONE;
+    fn parse_variable_statement(&mut self, modifiers: DeclarationModifiers, inherited_ambient: bool) -> u32 {
+        let (pos, kw_start) = self.declaration_start(modifiers.first);
+        let ambient = inherited_ambient || modifiers.declare;
         let decl_list = self.parse_variable_declaration_list(ambient);
         if self.error.is_some() || !self.parse_semicolon() {
             return NONE;
         }
-        let first = if ambient {
-            self.nodes[modifier as usize].next_sibling = decl_list;
-            modifier
-        } else {
-            decl_list
-        };
+        let mut first = modifiers.first;
+        let mut last = modifiers.last;
+        self.link_child(&mut first, &mut last, decl_list);
         let end = self.node_pos();
-        self.alloc_node(NODE_VARIABLE_STATEMENT, 0, pos, end, first, kw_start)
+        let flags = if inherited_ambient { NODE_FLAG_AMBIENT_CONTEXT } else { 0 };
+        self.alloc_node(NODE_VARIABLE_STATEMENT, flags, pos, end, first, kw_start)
     }
 
     fn parse_variable_declaration_list(&mut self, ambient: bool) -> u32 {
@@ -1250,13 +1462,13 @@ impl<'a> Parser<'a> {
         self.alloc_node(NODE_VARIABLE_DECLARATION, 0, pos, end, first, 0)
     }
 
-    fn parse_function_declaration(&mut self, modifier: u32) -> u32 {
-        let (pos, fn_start) = self.declaration_start(modifier);
+    fn parse_function_declaration(&mut self, modifiers: DeclarationModifiers, inherited_ambient: bool) -> u32 {
+        let (pos, fn_start) = self.declaration_start(modifiers.first);
         if !self.parse_expected(Kind::FunctionKeyword, "expected function") {
             return NONE;
         }
-        let mut first = modifier;
-        let mut last = modifier;
+        let mut first = modifiers.first;
+        let mut last = modifiers.last;
 
         let name = self.parse_binding_identifier();
         if self.error.is_some() {
@@ -1268,7 +1480,7 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        self.parse_parameters(&mut first, &mut last, false);
+        self.parse_parameters(&mut first, &mut last, ParameterContext::Declaration);
         if self.error.is_some() {
             return NONE;
         }
@@ -1279,7 +1491,7 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, ret_type);
 
-        if modifier != NONE {
+        if inherited_ambient || modifiers.declare {
             if self.token == Kind::OpenBraceToken {
                 return self.set_error(self.token_start(), "ambient function body");
             }
@@ -1295,23 +1507,31 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.node_pos();
-        self.alloc_node(NODE_FUNCTION_DECLARATION, 0, pos, end, first, fn_start)
+        let flags = if inherited_ambient { NODE_FLAG_AMBIENT_CONTEXT } else { 0 };
+        self.alloc_node(NODE_FUNCTION_DECLARATION, flags, pos, end, first, fn_start)
     }
 
-    fn parse_parameters(&mut self, first: &mut u32, last: &mut u32, require_types: bool) {
+    fn parse_parameters(&mut self, first: &mut u32, last: &mut u32, context: ParameterContext) {
         if !self.parse_expected(Kind::OpenParenToken, "expected (")
             || self.parse_optional(Kind::CloseParenToken)
         {
             return;
         }
         loop {
-            let param = self.parse_parameter(require_types);
+            let rest = context == ParameterContext::FunctionType && self.token == Kind::DotDotDotToken;
+            let param = self.parse_parameter(context);
             if self.error.is_some() {
                 return;
             }
             self.link_child(first, last, param);
-            if self.parse_optional(Kind::CloseParenToken)
-                || !self.parse_expected(Kind::CommaToken, "expected ,")
+            if self.parse_optional(Kind::CloseParenToken) {
+                return;
+            }
+            if rest {
+                self.set_error(self.token_start(), "rest parameter must be last");
+                return;
+            }
+            if !self.parse_expected(Kind::CommaToken, "expected ,")
                 || self.parse_optional(Kind::CloseParenToken)
             {
                 return;
@@ -1319,22 +1539,34 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_parameter(&mut self, require_type: bool) -> u32 {
+    fn parse_parameter(&mut self, context: ParameterContext) -> u32 {
         let pos = self.node_pos();
         let mut first = NONE;
         let mut last = NONE;
+        let in_function_type = context == ParameterContext::FunctionType;
+        if in_function_type && self.token == Kind::DotDotDotToken {
+            let rest = self.parse_token_node();
+            self.link_child(&mut first, &mut last, rest);
+        }
 
         let name = self.parse_binding_identifier();
         if self.error.is_some() {
             return NONE;
         }
         self.link_child(&mut first, &mut last, name);
+        if in_function_type && self.token == Kind::QuestionToken {
+            if first != name {
+                return self.set_error(self.token_start(), "optional rest parameter");
+            }
+            let question = self.parse_token_node();
+            self.link_child(&mut first, &mut last, question);
+        }
 
         let type_node = self.parse_type_annotation();
         if self.error.is_some() {
             return NONE;
         }
-        if require_type && type_node == NONE {
+        if context == ParameterContext::MethodSignature && type_node == NONE {
             return self.set_error(self.token_start(), "expected method parameter type");
         }
         self.link_child(&mut first, &mut last, type_node);
@@ -1354,23 +1586,28 @@ impl<'a> Parser<'a> {
         } else {
             0
         };
+        let first = self.parse_block_statements(StatementContext::Block);
+        if self.error.is_some() || !self.parse_expected(Kind::CloseBraceToken, "expected }") {
+            return NONE;
+        }
+        let end = self.node_pos();
+        self.alloc_node(NODE_BLOCK, multiline, pos, end, first, lbrace_start)
+    }
+
+    fn parse_block_statements(&mut self, context: StatementContext) -> u32 {
         let mut first = NONE;
         let mut last = NONE;
         while self.token != Kind::CloseBraceToken
             && self.token != Kind::EndOfFile
             && self.error.is_none()
         {
-            let stmt = self.parse_statement(false);
+            let stmt = self.parse_statement(context);
             if self.error.is_some() {
                 return NONE;
             }
             self.link_child(&mut first, &mut last, stmt);
         }
-        if !self.parse_expected(Kind::CloseBraceToken, "expected }") {
-            return NONE;
-        }
-        let end = self.node_pos();
-        self.alloc_node(NODE_BLOCK, multiline, pos, end, first, lbrace_start)
+        first
     }
 
     fn parse_return_statement(&mut self) -> u32 {
@@ -1423,7 +1660,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_if_branch(&mut self) -> u32 {
-        let branch = self.parse_statement(false);
+        let branch = self.parse_statement(StatementContext::Block);
         if self.error.is_some() {
             return NONE;
         }
