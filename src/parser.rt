@@ -25,9 +25,11 @@ pub const NONE: u32 = u32::MAX;
 pub const NODE_TYPE_PARAMETER: u16 = 169;
 pub const NODE_PARAMETER: u16 = 170;
 pub const NODE_PROPERTY_SIGNATURE: u16 = 172;
+pub const NODE_METHOD_SIGNATURE: u16 = 174;
 pub const NODE_TYPE_REFERENCE: u16 = 184;
 pub const NODE_TYPE_LITERAL: u16 = 188;
 pub const NODE_ARRAY_TYPE: u16 = 189;
+pub const NODE_TUPLE_TYPE: u16 = 190;
 pub const NODE_UNION_TYPE: u16 = 193;
 pub const NODE_PARENTHESIZED_TYPE: u16 = 197;
 pub const NODE_LITERAL_TYPE: u16 = 202;
@@ -92,10 +94,10 @@ pub struct Node {
     // For PrefixUnaryExpression: operator `token_start` (operator Kind is in `flags`).
     // For statements/Block/ParenthesizedExpression/TypeLiteral/ArrayLiteral/ObjectLiteral:
     // leading keyword or opening punct `token_start`.
-    // For TypeOfExpression/ParenthesizedType/UnionType: leading `token_start`.
+    // For TypeOfExpression/ParenthesizedType/TupleType/UnionType: leading `token_start`.
     // For CallExpression: number of explicit type arguments following the callee.
-    // For PropertySignature/ArrayType/PropertyAssignment/ShorthandPropertyAssignment/
-    // ElementAccessExpression: `0` (use `first_token_start`).
+    // For PropertySignature/MethodSignature/ArrayType/PropertyAssignment/
+    // ShorthandPropertyAssignment/ElementAccessExpression: `0` (use `first_token_start`).
     pub data: u32,
 }
 
@@ -135,6 +137,7 @@ impl Ast {
                 || n.kind == NODE_VARIABLE_DECLARATION
                 || n.kind == NODE_PARAMETER
                 || n.kind == NODE_PROPERTY_SIGNATURE
+                || n.kind == NODE_METHOD_SIGNATURE
                 || n.kind == NODE_TYPE_REFERENCE
                 || n.kind == NODE_TYPE_PARAMETER
                 || n.kind == NODE_LITERAL_TYPE
@@ -670,7 +673,7 @@ impl<'a> Parser<'a> {
         let pos = self.node_pos();
         match self.token {
             Kind::OpenBraceToken => self.parse_type_literal(),
-            Kind::OpenBracketToken => self.probe_tuple_type(),
+            Kind::OpenBracketToken => self.parse_tuple_type(),
             Kind::OpenParenToken => {
                 let start = self.token_start();
                 self.next_token();
@@ -755,22 +758,32 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn probe_tuple_type(&mut self) -> u32 {
-        if !self.allow_type_probe("tuple type") {
-            return NONE;
-        }
+    fn parse_tuple_type(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
         self.next_token();
+        let mut first = NONE;
+        let mut last = NONE;
         while self.token != Kind::CloseBracketToken {
-            self.parse_type();
-            if self.error.is_some() || !self.parse_optional(Kind::CommaToken) {
+            if self.token == Kind::DotDotDotToken {
+                return self.set_error(self.token_start(), "rest tuple element");
+            }
+            let element = self.parse_type();
+            if self.error.is_some() {
+                return NONE;
+            }
+            if self.token == Kind::ColonToken || self.token == Kind::QuestionToken {
+                return self.set_error(self.token_start(), "labeled or optional tuple element");
+            }
+            self.link_child(&mut first, &mut last, element);
+            if !self.parse_optional(Kind::CommaToken) {
                 break;
             }
         }
-        self.parse_expected(Kind::CloseBracketToken, "expected ] in tuple");
-        // The probe never publishes its nodes. Keep only a placeholder span.
-        self.alloc_node(NODE_TYPE_LITERAL, 0, pos, self.node_pos(), NONE, start)
+        if !self.parse_expected(Kind::CloseBracketToken, "expected , or ] in tuple type") {
+            return NONE;
+        }
+        self.alloc_node(NODE_TUPLE_TYPE, 0, pos, self.node_pos(), first, start)
     }
 
     fn parse_type_arguments(&mut self, mut last: u32, in_expression: bool) -> u32 {
@@ -848,7 +861,7 @@ impl<'a> Parser<'a> {
         };
         let mut first = NONE;
         let mut last = NONE;
-        self.parse_property_signature_list(&mut first, &mut last);
+        self.parse_type_members(&mut first, &mut last);
         if self.error.is_some() {
             return NONE;
         }
@@ -859,12 +872,12 @@ impl<'a> Parser<'a> {
         self.alloc_node(NODE_TYPE_LITERAL, multiline, pos, end, first, lbrace_start)
     }
 
-    fn parse_property_signature_list(&mut self, first: &mut u32, last: &mut u32) {
+    fn parse_type_members(&mut self, first: &mut u32, last: &mut u32) {
         while self.token != Kind::CloseBraceToken
             && self.token != Kind::EndOfFile
             && self.error.is_none()
         {
-            let member = self.parse_property_signature();
+            let member = self.parse_type_member();
             if self.error.is_some() {
                 return;
             }
@@ -872,11 +885,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_property_signature(&mut self) -> u32 {
+    fn parse_type_member(&mut self) -> u32 {
         let pos = self.node_pos();
         if !is_identifier_or_keyword(self.token) {
             return self.set_error(self.token_start(), "expected property signature");
         }
+        let named_new = self.token == Kind::NewKeyword;
         let mut first = NONE;
         let mut last = NONE;
 
@@ -886,12 +900,24 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, name);
 
-        if self.token == Kind::QuestionToken {
+        let optional = self.token == Kind::QuestionToken;
+        if optional {
             let question = self.parse_token_node();
             self.link_child(&mut first, &mut last, question);
         }
-        if self.token == Kind::OpenParenToken || self.token == Kind::LessThanToken {
-            return self.set_error(self.token_start(), "method signature");
+        let is_method = self.token == Kind::OpenParenToken || self.token == Kind::LessThanToken;
+        if is_method {
+            if named_new && !optional {
+                return self.set_error(self.nodes[name as usize].data, "construct signature");
+            }
+            self.parse_type_parameters(&mut first, &mut last);
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.parse_parameters(&mut first, &mut last, true);
+            if self.error.is_some() {
+                return NONE;
+            }
         }
         if self.parse_optional(Kind::ColonToken) {
             let type_node = self.parse_type();
@@ -899,6 +925,8 @@ impl<'a> Parser<'a> {
                 return NONE;
             }
             self.link_child(&mut first, &mut last, type_node);
+        } else if is_method {
+            return self.set_error(self.token_start(), "expected method result type");
         } else if !self.allow_type_probe("expected :") {
             return NONE;
         }
@@ -910,7 +938,8 @@ impl<'a> Parser<'a> {
             }
         }
         let end = self.node_pos();
-        self.alloc_node(NODE_PROPERTY_SIGNATURE, 0, pos, end, first, 0)
+        let kind = if is_method { NODE_METHOD_SIGNATURE } else { NODE_PROPERTY_SIGNATURE };
+        self.alloc_node(kind, 0, pos, end, first, 0)
     }
 
     fn parse_statement(&mut self) -> u32 {
@@ -976,7 +1005,7 @@ impl<'a> Parser<'a> {
         if !self.parse_expected(Kind::OpenBraceToken, "expected {") {
             return NONE;
         }
-        self.parse_property_signature_list(&mut first, &mut last);
+        self.parse_type_members(&mut first, &mut last);
         if self.error.is_some() {
             return NONE;
         }
@@ -998,9 +1027,11 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        let base_end = self.node_pos();
         if self.token == Kind::LessThanToken {
-            return self.set_error(self.token_start(), "generic interface base");
+            self.parse_type_arguments(base_name, false);
+            if self.error.is_some() {
+                return NONE;
+            }
         }
         if self.token == Kind::DotToken {
             return self.set_error(self.token_start(), "qualified interface base");
@@ -1008,6 +1039,7 @@ impl<'a> Parser<'a> {
         if self.token == Kind::CommaToken {
             return self.set_error(self.token_start(), "multiple interface bases");
         }
+        let base_end = self.node_pos();
         // TSRS `parse_type_heritage_clause_element` lowers identifier bases to TypeReference (184).
         let base_ref = self.alloc_node(NODE_TYPE_REFERENCE, 0, base_pos, base_end, base_name, 0);
         self.alloc_node(NODE_HERITAGE_CLAUSE, 0, clause_pos, base_end, base_ref, extends_start)
@@ -1139,26 +1171,9 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        if !self.parse_expected(Kind::OpenParenToken, "expected (") {
+        self.parse_parameters(&mut first, &mut last, false);
+        if self.error.is_some() {
             return NONE;
-        }
-        if !self.parse_optional(Kind::CloseParenToken) {
-            loop {
-                let param = self.parse_parameter();
-                if self.error.is_some() {
-                    return NONE;
-                }
-                self.link_child(&mut first, &mut last, param);
-                if self.parse_optional(Kind::CloseParenToken) {
-                    break;
-                }
-                if !self.parse_expected(Kind::CommaToken, "expected ,") {
-                    return NONE;
-                }
-                if self.parse_optional(Kind::CloseParenToken) {
-                    break;
-                }
-            }
         }
 
         let ret_type = self.parse_type_annotation();
@@ -1177,7 +1192,28 @@ impl<'a> Parser<'a> {
         self.alloc_node(NODE_FUNCTION_DECLARATION, 0, pos, end, first, fn_start)
     }
 
-    fn parse_parameter(&mut self) -> u32 {
+    fn parse_parameters(&mut self, first: &mut u32, last: &mut u32, require_types: bool) {
+        if !self.parse_expected(Kind::OpenParenToken, "expected (")
+            || self.parse_optional(Kind::CloseParenToken)
+        {
+            return;
+        }
+        loop {
+            let param = self.parse_parameter(require_types);
+            if self.error.is_some() {
+                return;
+            }
+            self.link_child(first, last, param);
+            if self.parse_optional(Kind::CloseParenToken)
+                || !self.parse_expected(Kind::CommaToken, "expected ,")
+                || self.parse_optional(Kind::CloseParenToken)
+            {
+                return;
+            }
+        }
+    }
+
+    fn parse_parameter(&mut self, require_type: bool) -> u32 {
         let pos = self.node_pos();
         let mut first = NONE;
         let mut last = NONE;
@@ -1191,6 +1227,9 @@ impl<'a> Parser<'a> {
         let type_node = self.parse_type_annotation();
         if self.error.is_some() {
             return NONE;
+        }
+        if require_type && type_node == NONE {
+            return self.set_error(self.token_start(), "expected method parameter type");
         }
         self.link_child(&mut first, &mut last, type_node);
 
