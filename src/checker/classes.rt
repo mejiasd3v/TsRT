@@ -3,7 +3,7 @@
 use super::*;
 use crate::parser::{
     NODE_CLASS_EXPRESSION, NODE_EXPRESSION_WITH_TYPE_ARGUMENTS, NODE_FLAG_CLASS_FIELD_INITIALIZER,
-    NODE_GET_ACCESSOR, NODE_METHOD_DECLARATION, NODE_NEW_TYPE_ARGUMENT_SHIFT,
+    NODE_GET_ACCESSOR, NODE_METHOD_DECLARATION,
     NODE_PROPERTY_DECLARATION, NODE_SEMICOLON_CLASS_ELEMENT, NODE_SET_ACCESSOR,
 };
 
@@ -30,7 +30,7 @@ impl<'a> Checker<'a> {
                 return;
             }
         }
-        let code = if self.class_constructor(ty).is_some() { DIAG_CLASS_NOT_CALLABLE } else { DIAG_NOT_CALLABLE };
+        let code = if self.construct_target(ty) != NONE { DIAG_CLASS_NOT_CALLABLE } else { DIAG_NOT_CALLABLE };
         self.error_at(pos, code);
     }
 
@@ -47,21 +47,6 @@ impl<'a> Checker<'a> {
         }
         self.resolve_class(symbol)?;
         Ok(self.sym_types[symbol as usize])
-    }
-
-    pub(super) fn check_class_new(&mut self, id: u32) -> Result<u32, CheckError> {
-        let node = *self.ast.node(id);
-        let callee = node.first_child;
-        let pos = self.ast.first_token_start(callee);
-        let ty = self.check_expr(callee)?;
-        let arguments = self.ast.node(callee).next_sibling;
-        if node.flags >> NODE_NEW_TYPE_ARGUMENT_SHIFT != 0 {
-            return Err(CheckError { pos, reason: "generic construction" });
-        }
-        let Some(signature) = self.class_constructor(ty) else {
-            return Err(CheckError { pos, reason: "construction target outside checked class declarations" });
-        };
-        self.check_callable_application(signature, arguments, NONE, 0, TY_UNRESOLVED, node.data, pos)
     }
 
     pub(super) fn resolve_class(&mut self, symbol: u32) -> Result<u32, CheckError> {

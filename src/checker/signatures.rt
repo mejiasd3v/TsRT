@@ -1,0 +1,258 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const DIAG_NOT_CONSTRUCTABLE: u32 = 2351;
+const DIAG_NEW_IMPLICIT_ANY: u32 = 7009;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ObjectSignatures {
+    pub call: u32,
+    pub construct: u32,
+}
+
+pub(super) const NO_SIGNATURES: ObjectSignatures = ObjectSignatures {
+    call: NONE,
+    construct: NONE,
+};
+
+impl<'a> Checker<'a> {
+    pub(super) fn object_signatures(&self, ty: u32) -> ObjectSignatures {
+        if ty < TY_STRUCT_BASE {
+            return NO_SIGNATURES;
+        }
+        self.signature_sets.get((ty - TY_STRUCT_BASE) as usize).copied().unwrap_or(NO_SIGNATURES)
+    }
+
+    pub(super) fn store_object_signatures(&mut self, ty: u32, signatures: ObjectSignatures) {
+        if signatures == NO_SIGNATURES {
+            return;
+        }
+        let index = (ty - TY_STRUCT_BASE) as usize;
+        if index >= self.signature_sets.len() {
+            self.signature_sets.resize(index + 1, NO_SIGNATURES);
+        }
+        self.signature_sets[index] = signatures;
+    }
+
+    pub(super) fn append_signature(&mut self, set: u32, added: u32) -> u32 {
+        if set == NONE {
+            added
+        } else if added == NONE {
+            set
+        } else {
+            self.merge_overloads(set, added, true)
+        }
+    }
+
+    pub(super) fn append_object_signatures(
+        &mut self, current: ObjectSignatures, added: ObjectSignatures,
+    ) -> ObjectSignatures {
+        ObjectSignatures {
+            call: self.append_signature(current.call, added.call),
+            construct: self.append_signature(current.construct, added.construct),
+        }
+    }
+
+    pub(super) fn resolve_signature_member(
+        &mut self, member: u32, signatures: &mut ObjectSignatures,
+    ) -> Result<bool, CheckError> {
+        let node = *self.ast.node(member);
+        let slot = match node.kind {
+            NODE_CALL_SIGNATURE => &mut signatures.call,
+            NODE_CONSTRUCT_SIGNATURE => &mut signatures.construct,
+            _ => return Ok(false),
+        };
+        let ty = self.resolve_signature_type(node.first_child, 0, false)?;
+        *slot = self.append_signature(*slot, ty);
+        Ok(true)
+    }
+
+    pub(super) fn resolve_constructor_type(&mut self, id: u32) -> Result<u32, CheckError> {
+        let node = *self.ast.node(id);
+        if self.ast.node(node.first_child).kind == Kind::AbstractKeyword as u16 {
+            return Err(CheckError { pos: node.data, reason: "abstract constructor type" });
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: node.data, reason: "type nesting depth exceeded" });
+        }
+        self.struct_depth += 1;
+        let result = self.resolve_signature_type(node.first_child, 0, false);
+        self.struct_depth -= 1;
+        let signature = result?;
+        let ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+        self.store_object_signatures(ty, ObjectSignatures { call: NONE, construct: signature });
+        Ok(ty)
+    }
+
+    // Ordinary function types already are callable sets. Callable object types
+    // retain their properties and expose the stored set only at a call boundary.
+    pub(super) fn call_target(&self, ty: u32) -> u32 {
+        if !self.signature_sets.is_empty() {
+            let from = self.effective_constraint(ty);
+            let signature = self.object_signatures(from).call;
+            if signature != NONE {
+                return signature;
+            }
+        }
+        ty
+    }
+
+    pub(super) fn construct_target(&self, ty: u32) -> u32 {
+        let ty = self.effective_constraint(ty);
+        self.class_constructor(ty).unwrap_or_else(|| self.object_signatures(ty).construct)
+    }
+
+    pub(super) fn satisfies_object_signatures(&mut self, want: ObjectSignatures, source: u32) -> bool {
+        if want.call != NONE && !self.is_assignable(want.call, self.call_target(source)) {
+            return false;
+        }
+        if want.construct == NONE {
+            return true;
+        }
+        let got = self.construct_target(source);
+        got != NONE && self.is_assignable(want.construct, got)
+    }
+
+    pub(super) fn object_signatures_comparable(
+        &mut self, want: ObjectSignatures, source: u32, pos: u32,
+    ) -> Result<bool, CheckError> {
+        if want.call != NONE && !self.signature_set_comparable(want.call, self.call_target(source), pos)? {
+            return Ok(false);
+        }
+        Ok(want.construct == NONE || self.signature_set_comparable(want.construct, self.construct_target(source), pos)?)
+    }
+
+    pub(super) fn signature_set_comparable(&mut self, want: u32, got: u32, pos: u32) -> Result<bool, CheckError> {
+        if got == NONE {
+            return Ok(false);
+        }
+        let targets = self.overload_slot(want);
+        let sources = self.overload_slot(got);
+        for i in 0..targets.map_or(1, |set| set.prop_count) {
+            let target = targets.map_or(want, |set| self.type_list[(set.prop_start + i) as usize]);
+            let mut found = false;
+            for j in 0..sources.map_or(1, |set| set.prop_count) {
+                let source = sources.map_or(got, |set| self.type_list[(set.prop_start + j) as usize]);
+                if self.signature_comparable(target, source, pos)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn signature_comparable(&mut self, target: u32, source: u32, pos: u32) -> Result<bool, CheckError> {
+        let (Some(wanted), Some(offered)) = (self.callable_type(target), self.callable_type(source)) else {
+            return Ok(false);
+        };
+        let target = self.erase_comparison_signature(target, wanted, pos)?;
+        let source = self.erase_comparison_signature(source, offered, pos)?;
+        let wanted = self.callable_type(target).unwrap();
+        let offered = self.callable_type(source).unwrap();
+        let target_arity = CallArity::from_signature(wanted);
+        let source_arity = CallArity::from_signature(offered);
+        if source_arity.required > target_arity.limit() {
+            return Ok(false);
+        }
+        let bivariant = wanted.table_mask & METHOD_CALLABLE != 0 || !self.opts.strict_function_types;
+        for i in 0..target_arity.shared_parameters(source_arity) {
+            let a = self.type_list[wanted.prop_start as usize + target_arity.parameter_index(i)];
+            let b = self.type_list[offered.prop_start as usize + source_arity.parameter_index(i)];
+            if !self.signature_type_comparable(b, a, pos)? && !(bivariant && self.signature_type_comparable(a, b, pos)?) {
+                return Ok(false);
+            }
+        }
+        Ok(wanted.type_sym_id == TY_VOID
+            || self.signature_type_comparable(wanted.type_sym_id, offered.type_sym_id, pos)?)
+    }
+
+    fn signature_type_comparable(&mut self, target: u32, source: u32, pos: u32) -> Result<bool, CheckError> {
+        if self.is_assignable(target, source) {
+            return Ok(true);
+        }
+        if let Some((start, end)) = self.union_range(source) {
+            for i in start..end {
+                if self.signature_type_comparable(target, self.type_list[i], pos)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let Some((start, end)) = self.union_range(target) {
+            for i in start..end {
+                if self.signature_type_comparable(self.type_list[i], source, pos)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if self.is_struct_object(target) && self.is_struct_object(source) {
+            return self.object_types_comparable(target, source, pos);
+        }
+        if self.callable_type(target).is_some() && self.callable_type(source).is_some() {
+            return self.signature_set_comparable(target, source, pos);
+        }
+        let target_base = self.literal_base(target);
+        let source_base = self.literal_base(source);
+        Ok(target_base == source_base && target_base < TY_STRUCT_BASE && self.is_assignable(source, target))
+    }
+
+    pub(super) fn substitute_object_signatures(
+        &mut self, signatures: ObjectSignatures, start: usize, pos: u32, depth: u32,
+    ) -> Result<ObjectSignatures, CheckError> {
+        let mut result = signatures;
+        for entry in [&mut result.call, &mut result.construct] {
+            if *entry != NONE {
+                *entry = self.substitute_type(*entry, start, pos, depth)?;
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn check_new(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
+        let node = *self.ast.node(id);
+        let callee = node.first_child;
+        let pos = self.ast.first_token_start(callee);
+        let ty = self.check_expr(callee)?;
+        let first_type_arg = self.ast.node(callee).next_sibling;
+        let type_count = u32::from(node.flags >> parser::NODE_NEW_TYPE_ARGUMENT_SHIFT);
+        let mut first_arg = first_type_arg;
+        for _ in 0..type_count {
+            first_arg = self.ast.node(first_arg).next_sibling;
+        }
+        let target = self.construct_target(ty);
+        if target != NONE {
+            return self.check_callable_application(target, first_arg, first_type_arg, type_count, context, node.data, pos);
+        }
+        if self.union_range(ty).is_some() || self.intersection(ty).is_some() {
+            return Err(CheckError { pos, reason: "union or intersection construction target" });
+        }
+        if ty != TY_ANY && ty != TY_ERROR {
+            let code = if self.has_callable_arm(ty) { DIAG_NEW_IMPLICIT_ANY } else { DIAG_NOT_CONSTRUCTABLE };
+            self.error_at(if code == DIAG_NEW_IMPLICIT_ANY { node.data } else { pos }, code);
+        }
+        if type_count != 0 && ty == TY_ANY {
+            self.error_at(pos, DIAG_UNTYPED_CALL_TYPE_ARGS);
+        }
+        self.check_invalid_type_arguments_until(first_type_arg, type_count)?;
+        let mut arg = first_arg;
+        while arg != NONE {
+            self.check_expr(arg)?;
+            arg = self.ast.node(arg).next_sibling;
+        }
+        Ok(if ty == TY_ANY { TY_ANY } else { TY_ERROR })
+    }
+
+    fn check_invalid_type_arguments_until(&mut self, mut arg: u32, count: u32) -> Result<(), CheckError> {
+        for _ in 0..count {
+            self.resolve_type_node(arg)?;
+            arg = self.ast.node(arg).next_sibling;
+        }
+        Ok(())
+    }
+}
