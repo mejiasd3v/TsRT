@@ -64,6 +64,9 @@ cargo build \
     --manifest-path "$REF_DIR/Cargo.toml" \
     --target-dir "$TARGET_DIR"
 
-cp "$TARGET_DIR/release/tsrs_bind_bench" "$OUT_BIN"
-chmod +x "$OUT_BIN"
+tmp_out="$OUT_BIN.tmp.$$"
+trap 'rm -f "$tmp_out"' EXIT
+cp "$TARGET_DIR/release/tsrs_bind_bench" "$tmp_out"
+chmod +x "$tmp_out"
+mv -f "$tmp_out" "$OUT_BIN"
 echo "built $OUT_BIN (tsrs $ACTUAL_REV, $(rustc --version))"

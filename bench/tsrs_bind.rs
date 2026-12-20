@@ -1,11 +1,16 @@
 //! Standalone TSRS binder benchmark/differential driver.
 //!
 //! Usage:
-//!   tsrs-bind FILE.ts 0         dump one line per named declaration in AST preorder:
-//!                               `declaration_kind name_pos name_end scope_kind scope_pos scope_end symbol_flags first_name_pos declaration_count`
-//!   tsrs-bind FILE.ts REPEATS   read FILE.ts once, parse and bind to a fresh AST + symbol tables
-//!                               REPEATS times in-process, collect the same 9-field rows, and print:
-//!                               `<total_rows> <checksum>`
+//!   tsrs-bind FILE.ts 0               dump one line per named declaration in AST preorder:
+//!                                     `declaration_kind name_pos name_end scope_kind scope_pos scope_end symbol_flags first_name_pos declaration_count`
+//!   tsrs-bind FILE.ts REPEATS         read FILE.ts once, parse and bind to a fresh AST + symbol tables
+//!                                     REPEATS times in-process, collect the same 9-field rows, and print:
+//!                                     `<total_rows> <checksum>` (no clock calls)
+//!   tsrs-bind --bind-time FILE.ts REPEATS
+//!                                     same as REPEATS >= 1, timing only `tsrs_binder::bind_source_file`
+//!                                     per iteration with `std::time::Instant` (no batching), printing
+//!                                     `<total_rows> <checksum>` on stdout and `bind_ns <total>` on stderr
+//!                                     on success only.
 //!
 //! Invokes upstream `tsrs_parser::parse_source_file_embedded` (`ScriptKind::TS`) followed by
 //! `tsrs_binder::bind_source_file`, with no type checker.
@@ -27,6 +32,7 @@
 
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use tsrs_ast::{Kind, Node, SourceFile, SourceFileParseOptions, Symbol};
 use tsrs_binder::ContainerFlags;
@@ -38,7 +44,7 @@ use tsrs_core::{P, ScriptKind, SourcePos, TextPos};
 static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 const SCRATCH_INITIAL_BYTES: usize = 64 * 1024;
-const USAGE: &str = "usage: tsrs-bind FILE.ts REPEATS";
+const USAGE: &str = "usage: tsrs-bind [--bind-time] FILE.ts REPEATS";
 
 #[derive(Clone, Copy)]
 struct DeclRow {
@@ -437,9 +443,97 @@ fn bind_repeats(
     Ok((total_rows, checksum))
 }
 
+fn parse_and_bind_timed(
+    opts: SourceFileParseOptions,
+    text: &'static str,
+) -> Result<(P<SourceFile>, u64), RunError> {
+    let file = tsrs_parser::parse_source_file_embedded(opts, text, ScriptKind::TS);
+    if let Some(msg) = format_syntax_diagnostics(file) {
+        eprint!("{msg}");
+        return Err(RunError::AlreadyReported);
+    }
+    if file.is_bound() {
+        return Err(RunError::Message(
+            "unexpected pre-bound AST returned by parser".to_string(),
+        ));
+    }
+    let t0 = Instant::now();
+    tsrs_binder::bind_source_file(file);
+    let elapsed = t0.elapsed();
+    let bind_ns = elapsed
+        .as_secs()
+        .checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(u64::from(elapsed.subsec_nanos())))
+        .ok_or_else(|| RunError::Message("bind elapsed nanoseconds overflowed u64".to_string()))?;
+    if !file.is_bound() {
+        return Err(RunError::Message(
+            "source file was not marked bound after bind_source_file".to_string(),
+        ));
+    }
+    if let Some(msg) = format_bind_diagnostics(file) {
+        eprint!("{msg}");
+        return Err(RunError::AlreadyReported);
+    }
+    Ok((file, bind_ns))
+}
+
+fn bind_repeats_timed(
+    base_opts: SourceFileParseOptions,
+    text: &'static str,
+    repeats: u64,
+) -> Result<(u64, u64, u64), RunError> {
+    let mut total_rows: u64 = 0;
+    let mut checksum: u64 = 0;
+    let mut total_bind_ns: u64 = 0;
+
+    for _ in 0..repeats {
+        let region = Region::new_scratch(SCRATCH_INITIAL_BYTES);
+        let scope = region.enter();
+        let (file, bind_ns) = match parse_and_bind_timed(base_opts.clone(), text) {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(scope);
+                drop(region);
+                return Err(err);
+            }
+        };
+        total_bind_ns = match total_bind_ns.checked_add(bind_ns) {
+            Some(total) => total,
+            None => {
+                drop(scope);
+                drop(region);
+                return Err(RunError::Message(
+                    "accumulated bind_ns overflowed u64".to_string(),
+                ));
+            }
+        };
+        let walk_res = walk_bound_ast(file.as_node(), None, None, &mut |row| {
+            total_rows = total_rows.wrapping_add(1);
+            update_checksum(&mut checksum, row);
+            Ok(())
+        });
+        drop(scope);
+        drop(region);
+        walk_res.map_err(RunError::Message)?;
+    }
+
+    if total_bind_ns == 0 {
+        return Err(RunError::Message(
+            "bind_ns measured 0; expected positive monotonic elapsed nanoseconds".to_string(),
+        ));
+    }
+    Ok((total_rows, checksum, total_bind_ns))
+}
+
 fn run() -> Result<(), RunError> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().ok_or_else(|| USAGE.to_string())?;
+    let first = args.next().ok_or_else(|| USAGE.to_string())?;
+    let (bind_time, path) = if first == "--bind-time" {
+        let path = args.next().ok_or_else(|| USAGE.to_string())?;
+        (true, path)
+    } else {
+        (false, first)
+    };
     let repeats_arg = args.next().ok_or_else(|| USAGE.to_string())?;
     if args.next().is_some() {
         return Err(USAGE.to_string().into());
@@ -451,6 +545,9 @@ fn run() -> Result<(), RunError> {
     let repeats: u64 = repeats_str
         .parse()
         .map_err(|_| format!("invalid REPEATS value: {repeats_str}"))?;
+    if bind_time && repeats == 0 {
+        return Err("--bind-time requires REPEATS >= 1".to_string().into());
+    }
 
     let bytes = std::fs::read(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.to_string_lossy()))?;
@@ -463,7 +560,11 @@ fn run() -> Result<(), RunError> {
     // Leaked once per process invocation; bounded by the single input file size.
     let text: &'static str = Box::leak(text.into_boxed_str());
 
-    if repeats == 0 {
+    if bind_time {
+        let (total_rows, checksum, bind_ns) = bind_repeats_timed(opts, text, repeats)?;
+        println!("{total_rows} {checksum}");
+        eprintln!("bind_ns {bind_ns}");
+    } else if repeats == 0 {
         dump_bindings(opts, text)?;
     } else {
         let (total_rows, checksum) = bind_repeats(opts, text, repeats)?;
