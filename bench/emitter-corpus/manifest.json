@@ -82,6 +82,10 @@
     "typed_erasure.ts": {
       "tier": "compiler",
       "topic": "type annotation erasure on variables, parameters, and return types with trailing commas"
+    },
+    "void_unknown_and_paren_calls.ts": {
+      "tier": "compiler",
+      "topic": "void/unknown/any/never annotations and parenthesized call targets (including Error.isError and whole-call self-recursion)"
     }
   },
   "errors": {
@@ -116,6 +120,27 @@
       "tsc_diags": [
         "1:13 TS2451",
         "3:7 TS2451"
+      ]
+    },
+    "void_unknown_and_paren_calls.errors.ts": {
+      "tier": "compiler",
+      "topic": "TS1345 void truthiness, unknown assignability, TS18046 vs TS2571, parenthesized call diagnostic spans (TS2349/TS2554/TS2345/TS2304), and TS7023 on parenthesized self-callee",
+      "tsc_diags": [
+        "2:22 TS1345",
+        "3:26 TS2322",
+        "4:26 TS1345",
+        "6:5 TS2322",
+        "7:1 TS18046",
+        "8:1 TS2571",
+        "10:1 TS2349",
+        "12:1 TS2554",
+        "13:13 TS2554",
+        "14:10 TS2345",
+        "15:2 TS2304",
+        "16:7 TS2322",
+        "16:27 TS2554",
+        "17:22 TS2554",
+        "18:10 TS7023"
       ]
     }
   },

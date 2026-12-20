@@ -73,6 +73,8 @@ pub const DIAG_USED_BEFORE_ASSIGNED: u32 = 2454;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
 pub const DIAG_IMPLICIT_ANY_PARAM: u32 = 7006;
 pub const DIAG_IMPLICIT_ANY_RETURN_CIRCULAR: u32 = 7023;
+pub const DIAG_VOID_TRUTHINESS: u32 = 1345;
+pub const DIAG_OBJECT_UNKNOWN: u32 = 2571;
 pub const DIAG_TYPE_UNKNOWN: u32 = 18046;
 pub const DIAG_NULL_OR_UNDEFINED_VALUE: u32 = 18050;
 pub const DIAG_ALWAYS_FALSY: u32 = 2873;
@@ -905,21 +907,21 @@ impl<'a> Checker<'a> {
         if k == Kind::BooleanKeyword as u16 {
             return Ok(TAG_BOOLEAN);
         }
+        if k == Kind::VoidKeyword as u16 {
+            return Ok(TAG_VOID);
+        }
+        if k == Kind::AnyKeyword as u16 {
+            return Ok(TAG_ANY);
+        }
+        if k == Kind::NeverKeyword as u16 {
+            return Ok(TAG_NEVER);
+        }
+        if k == Kind::UnknownKeyword as u16 {
+            return Ok(TAG_UNKNOWN);
+        }
         if self.opts.allow_extended_types {
-            if k == Kind::VoidKeyword as u16 {
-                return Ok(TAG_VOID);
-            }
-            if k == Kind::AnyKeyword as u16 {
-                return Ok(TAG_ANY);
-            }
             if k == Kind::UndefinedKeyword as u16 {
                 return Ok(TAG_UNDEFINED);
-            }
-            if k == Kind::NeverKeyword as u16 {
-                return Ok(TAG_NEVER);
-            }
-            if k == Kind::UnknownKeyword as u16 {
-                return Ok(TAG_UNKNOWN);
             }
             if k == Kind::NullKeyword as u16 {
                 return Ok(TAG_NULL);
@@ -1176,10 +1178,13 @@ impl<'a> Checker<'a> {
     }
 
     fn check_call(&mut self, call_id: u32, callee_id: u32, first_arg: u32) -> Result<u8, CheckError> {
-        let is_direct_self = call_id != NONE && call_id == self.direct_self_call;
+        let is_paren_callee = self.ast.node(callee_id).kind == NODE_PARENTHESIZED_EXPRESSION;
+        let outer_callee_pos = self.ast.first_token_start(callee_id);
+        let inner_callee_id = unwrap_parens(self.ast, callee_id);
+        let is_direct_self = !is_paren_callee && call_id != NONE && call_id == self.direct_self_call;
         let save_direct_self = self.direct_self_call;
         self.direct_self_call = NONE;
-        let callee_node = *self.ast.node(callee_id);
+        let callee_node = *self.ast.node(inner_callee_id);
         let (callee_pos, callee_ty, fn_id) = if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             let obj_id = callee_node.first_child;
             let prop_id = self.ast.node(obj_id).next_sibling;
@@ -1189,26 +1194,41 @@ impl<'a> Checker<'a> {
                 || self.node_bytes(prop_id) != b"isError"
             {
                 return Err(CheckError {
-                    pos: self.ast.first_token_start(callee_id),
+                    pos: outer_callee_pos,
                     reason: "property access",
                 });
             }
-            (self.ast.node(prop_id).data, TAG_IS_ERROR, NONE)
+            let pos = if is_paren_callee {
+                outer_callee_pos
+            } else {
+                self.ast.node(prop_id).data
+            };
+            (pos, TAG_IS_ERROR, NONE)
         } else if callee_node.kind == Kind::Identifier as u16 {
-            let name_bytes = self.node_bytes(callee_id);
-            let pos = callee_node.data;
-            let (ty, sym_id) = self.resolve_identifier(name_bytes, pos, true)?;
+            let name_bytes = self.node_bytes(inner_callee_id);
+            let inner_pos = callee_node.data;
+            let (ty, sym_id) = self.resolve_identifier(name_bytes, inner_pos, true)?;
             if ty == TAG_ERROR_CTOR {
                 return Err(CheckError {
-                    pos,
+                    pos: inner_pos,
                     reason: "expected .",
                 });
             }
+            let pos = if is_paren_callee {
+                outer_callee_pos
+            } else {
+                inner_pos
+            };
             let fid = if ty == TAG_FUNCTION {
                 self.sym_fn_id[sym_id as usize]
             } else {
                 if ty == TAG_UNKNOWN {
-                    self.error_at(pos, DIAG_TYPE_UNKNOWN);
+                    let code = if is_paren_callee {
+                        DIAG_OBJECT_UNKNOWN
+                    } else {
+                        DIAG_TYPE_UNKNOWN
+                    };
+                    self.error_at(pos, code);
                 } else if ty != TAG_ANY {
                     self.error_at(pos, DIAG_NOT_CALLABLE);
                 }
@@ -1217,7 +1237,7 @@ impl<'a> Checker<'a> {
             (pos, ty, fid)
         } else {
             return Err(CheckError {
-                pos: self.ast.first_token_start(callee_id),
+                pos: outer_callee_pos,
                 reason: "call target",
             });
         };
@@ -1466,7 +1486,9 @@ impl<'a> Checker<'a> {
             let op_pos = self.ast.first_token_start(operand);
             let operand_ty = self.check_expr(operand)?;
             if op_kind == Kind::ExclamationToken as u16 {
-                if !self.opts.reject_extended_syntax
+                if operand_ty == TAG_VOID {
+                    self.error_at(op_pos, DIAG_VOID_TRUTHINESS);
+                } else if !self.opts.reject_extended_syntax
                     && (operand_ty == TAG_NULL || operand_ty == TAG_UNDEFINED)
                 {
                     self.error_at(op_pos, DIAG_ALWAYS_FALSY);
