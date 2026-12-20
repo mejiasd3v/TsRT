@@ -131,6 +131,13 @@ pub struct Ast {
     pub root: u32,
 }
 
+pub struct ParameterParts {
+    pub rest: u32,
+    pub name: u32,
+    pub optional: u32,
+    pub type_node: u32,
+}
+
 impl Ast {
     #[inline(always)]
     pub fn node(&self, id: u32) -> &Node {
@@ -169,6 +176,28 @@ impl Ast {
             child = modifier.next_sibling;
         }
         false
+    }
+
+    #[inline]
+    pub fn parameter_parts(&self, id: u32) -> ParameterParts {
+        let parameter = self.node(id);
+        let mut name = parameter.first_child;
+        let rest = if self.node(name).kind == Kind::DotDotDotToken as u16 {
+            let token = name;
+            name = self.node(token).next_sibling;
+            token
+        } else {
+            NONE
+        };
+        let mut next = self.node(name).next_sibling;
+        let optional = if next != NONE && self.node(next).kind == Kind::QuestionToken as u16 {
+            let token = next;
+            next = self.node(token).next_sibling;
+            token
+        } else {
+            NONE
+        };
+        ParameterParts { rest, name, optional, type_node: next }
     }
 
     #[inline]
@@ -406,6 +435,7 @@ enum ParameterContext {
     Declaration,
     MethodSignature,
     FunctionType,
+    IndexSignature,
 }
 
 #[derive(Clone, Copy)]
@@ -1119,7 +1149,7 @@ impl<'a> Parser<'a> {
 
     fn parse_index_signature(&mut self, pos: u32, start: u32, mut first: u32, mut last: u32) -> u32 {
         self.next_token(); // [
-        let parameter = self.parse_parameter(ParameterContext::Declaration);
+        let parameter = self.parse_parameter(ParameterContext::IndexSignature);
         if self.error.is_some() {
             return NONE;
         }
@@ -1555,6 +1585,7 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
+        let ambient = inherited_ambient || modifiers.declare;
         self.parse_parameters(&mut first, &mut last, ParameterContext::Declaration);
         if self.error.is_some() {
             return NONE;
@@ -1566,7 +1597,7 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, ret_type);
 
-        if inherited_ambient || modifiers.declare {
+        if ambient {
             if self.token == Kind::OpenBraceToken {
                 return self.set_error(self.token_start(), "ambient function body");
             }
@@ -1596,7 +1627,7 @@ impl<'a> Parser<'a> {
             return;
         }
         loop {
-            let rest = context == ParameterContext::FunctionType && self.token == Kind::DotDotDotToken;
+            let rest = self.token == Kind::DotDotDotToken;
             let param = self.parse_parameter(context);
             if self.error.is_some() {
                 return;
@@ -1621,8 +1652,11 @@ impl<'a> Parser<'a> {
         let pos = self.node_pos();
         let mut first = NONE;
         let mut last = NONE;
-        let in_function_type = context == ParameterContext::FunctionType;
-        if in_function_type && self.token == Kind::DotDotDotToken {
+        let rest = self.token == Kind::DotDotDotToken;
+        if rest {
+            if context == ParameterContext::IndexSignature {
+                return self.set_error(self.token_start(), "rest index signature parameter");
+            }
             let rest = self.parse_token_node();
             self.link_child(&mut first, &mut last, rest);
         }
@@ -1632,8 +1666,12 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         self.link_child(&mut first, &mut last, name);
-        if in_function_type && self.token == Kind::QuestionToken {
-            if first != name {
+        let optional = self.token == Kind::QuestionToken;
+        if optional {
+            if context == ParameterContext::IndexSignature {
+                return self.set_error(self.token_start(), "optional index signature parameter");
+            }
+            if rest {
                 return self.set_error(self.token_start(), "optional rest parameter");
             }
             let question = self.parse_token_node();
@@ -1649,6 +1687,9 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, type_node);
 
+        if self.token == Kind::EqualsToken {
+            return self.set_error(self.token_start(), "default parameter initializer");
+        }
         let end = self.node_pos();
         self.alloc_node(NODE_PARAMETER, 0, pos, end, first, 0)
     }

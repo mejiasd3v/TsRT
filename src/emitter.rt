@@ -1564,15 +1564,12 @@ impl<'a> Emitter<'a> {
         let mut has_params = false;
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
             has_params = true;
-            let param_node = *self.ast.node(cur);
-            let pname_id = param_node.first_child;
-            let pname_node = *self.ast.node(pname_id);
-            let ptype_id = pname_node.next_sibling;
+            let param_start = self.ast.first_token_start(cur);
             if !first {
                 let comma_pos = match find_byte_outside_comments(
                     self.bytes,
                     prev_end as usize,
-                    pname_node.data as usize,
+                    param_start as usize,
                     b',',
                 ) {
                     Some(p) => p as u32,
@@ -1585,32 +1582,16 @@ impl<'a> Emitter<'a> {
                 };
                 self.emit_inline_comments(prev_end, comma_pos, true, false);
                 self.w.write_ascii(',');
-                self.emit_inline_comments(comma_pos + 1, pname_node.data, true, false);
+                self.emit_inline_comments(comma_pos + 1, param_start, true, false);
                 if !self.w.line_start {
                     self.w.write_space();
                 }
             } else {
-                self.emit_inline_comments(prev_end, pname_node.data, false, true);
+                self.emit_inline_comments(prev_end, param_start, false, true);
             }
             first = false;
-            self.w.write_str(self.node_text(pname_id));
-            if ptype_id != NONE {
-                let ptype_start = self.ast.first_token_start(ptype_id);
-                if let Some(colon_pos) = find_byte_outside_comments(
-                    self.bytes,
-                    pname_node.end as usize,
-                    ptype_start as usize,
-                    b':',
-                ) {
-                    self.emit_inline_comments(pname_node.end, colon_pos as u32, true, false);
-                }
-                let ptype_end = self.ast.node(ptype_id).end;
-                self.skip_comments_to(ptype_end);
-                prev_end = ptype_end;
-            } else {
-                prev_end = pname_node.end;
-            }
-            cur = param_node.next_sibling;
+            prev_end = self.emit_function_parameter(cur)?;
+            cur = self.ast.node(cur).next_sibling;
         }
         let rparen_limit = if ret_type_id != NONE {
             self.ast.first_token_start(ret_type_id)
@@ -1633,17 +1614,16 @@ impl<'a> Emitter<'a> {
         };
         if !has_params {
             self.emit_inline_comments(prev_end, rparen_pos, false, false);
-        } else if find_byte_outside_comments(
+        } else if let Some(comma) = find_byte_outside_comments(
             self.bytes,
             prev_end as usize,
             rparen_pos as usize,
             b',',
-        )
-        .is_none()
-        {
-            self.emit_inline_comments(prev_end, rparen_pos, true, false);
-        } else {
+        ) {
+            self.emit_trailing_comments(prev_end, comma as u32);
             self.skip_comments_to(rparen_pos);
+        } else {
+            self.emit_inline_comments(prev_end, rparen_pos, true, false);
         }
         self.w.write_ascii(')');
 
@@ -1655,6 +1635,35 @@ impl<'a> Emitter<'a> {
         self.skip_comments_to(body_lbrace);
         self.w.write_space();
         self.emit_block_body(body_id, false)
+    }
+
+    fn emit_function_parameter(&mut self, id: u32) -> Result<u32, EmitError> {
+        let parts = self.ast.parameter_parts(id);
+        let name = *self.ast.node(parts.name);
+        if parts.rest != NONE {
+            self.w.write_str("...");
+            self.emit_inline_comments(self.ast.node(parts.rest).end, name.data, true, false);
+        }
+        self.w.write_str(self.node_text(parts.name));
+
+        let mut end = name.end;
+        if parts.optional != NONE {
+            let question = *self.ast.node(parts.optional);
+            self.emit_inline_comments(end, question.data, true, false);
+            end = question.end;
+        }
+
+        if parts.type_node != NONE {
+            let type_start = self.ast.first_token_start(parts.type_node);
+            let colon = find_byte_outside_comments(self.bytes, end as usize, type_start as usize, b':')
+                .ok_or(EmitError { pos: end, reason: "expected parameter type annotation" })? as u32;
+            if parts.optional == NONE {
+                self.emit_inline_comments(end, colon, true, false);
+            }
+            end = self.ast.node(parts.type_node).end;
+            self.skip_comments_to(end);
+        }
+        Ok(end)
     }
 
     fn emit_variable_statement(&mut self, stmt_id: u32) -> Result<(), EmitError> {
