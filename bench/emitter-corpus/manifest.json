@@ -1,0 +1,122 @@
+{
+  "description": "Focused emitter/printer differential fixtures verified against pinned TypeScript 7.1.2 --strict (exact JS bytes, no whitespace/newline normalization, diagnostics formatted as 'line:column TS<code>\\n').",
+  "tsc_version": "7.1.2",
+  "tsc_flags": [
+    "--ignoreConfig",
+    "--strict",
+    "--target",
+    "es2026",
+    "--module",
+    "esnext",
+    "--moduleDetection",
+    "legacy",
+    "--newLine",
+    "lf",
+    "--pretty",
+    "false",
+    "--skipLibCheck",
+    "--types",
+    ""
+  ],
+  "valid": {
+    "block_and_multistmt_formatting.ts": {
+      "tier": "extended",
+      "topic": "empty/single-line/multiline blocks and multi-statement function bodies"
+    },
+    "comments_only.ts": {
+      "tier": "compiler",
+      "topic": "comments only (no statements)"
+    },
+    "comments_trivia.ts": {
+      "tier": "compiler",
+      "topic": "leading/trailing/inline/consecutive/multiline comments and spacing around erased types"
+    },
+    "crlf_formatting.ts": {
+      "tier": "compiler",
+      "topic": "CRLF input normalized to LF output"
+    },
+    "empty.ts": {
+      "tier": "compiler",
+      "topic": "empty source file emits only use strict prologue"
+    },
+    "function_formatting.ts": {
+      "tier": "compiler",
+      "topic": "single-line, multiline, mixed-end, and trailing-comma function formatting"
+    },
+    "literals.ts": {
+      "tier": "compiler",
+      "topic": "simple decimal numeric, single/double-quoted string, and boolean literals"
+    },
+    "literals_and_ops_extended.ts": {
+      "tier": "extended",
+      "topic": "escaped strings, null/undefined, exponentiation, shifts, bitwise, logical ops, unary ~"
+    },
+    "multi_declarations.ts": {
+      "tier": "extended",
+      "topic": "multi-declarator lists, uninitialized var/let, empty statement, inline comment"
+    },
+    "nested_scopes_and_shadowing.ts": {
+      "tier": "extended",
+      "topic": "nested blocks, shadowing, var hoisting, parameter reuse across functions"
+    },
+    "strict_directive_after_comment.ts": {
+      "tier": "compiler",
+      "topic": "existing use strict directive preceded by leading line comment"
+    },
+    "strict_directive_double.ts": {
+      "tier": "compiler",
+      "topic": "existing double-quoted use strict directive (no duplicate prologue)"
+    },
+    "strict_directive_single.ts": {
+      "tier": "compiler",
+      "topic": "existing single-quoted use strict directive preserved"
+    },
+    "token_separation_and_precedence.ts": {
+      "tier": "compiler",
+      "topic": "unary/binary token separation (- -1, + +1, 1 - -2), grouping, arithmetic and comparisons"
+    },
+    "typed_erasure.ts": {
+      "tier": "compiler",
+      "topic": "type annotation erasure on variables, parameters, and return types with trailing commas"
+    }
+  },
+  "errors": {
+    "comments_and_type_errors.errors.ts": {
+      "tier": "compiler",
+      "topic": "semantic and binder errors with interleaved comments",
+      "tsc_diags": [
+        "1:16 TS2322",
+        "2:25 TS2300",
+        "2:45 TS2300",
+        "3:5 TS2451",
+        "4:5 TS2451",
+        "5:7 TS2322",
+        "5:34 TS2345"
+      ]
+    },
+    "crlf_semantic.errors.ts": {
+      "tier": "compiler",
+      "topic": "CRLF semantic error positions and LF-normalized emitted JS",
+      "tsc_diags": [
+        "1:7 TS2322",
+        "2:14 TS2365",
+        "4:12 TS2304",
+        "6:7 TS2322",
+        "6:28 TS2345"
+      ]
+    },
+    "deleted_comment_redecl.errors.ts": {
+      "tier": "compiler",
+      "topic": "known deleted-comment case on redeclared let",
+      "known_note": "Known deleted-comment test case (`let /* c */ x = 1;\\n// line\\nlet   x = 2;\\n`). tsc 7.1.2 keeps `/* c */` and `// line` and emits `\"use strict\";\\nlet /* c */ x = 1;\\n// line\\nlet x = 2;\\n` with TS2451 at 1:13 and 3:7. Any divergence is reported loudly, never silently ignored.",
+      "tsc_diags": [
+        "1:13 TS2451",
+        "3:7 TS2451"
+      ]
+    }
+  },
+  "fixtures_es2026": {
+    "es2026.ts": "Uses ES2026 Error.isError",
+    "es2026.errors.ts": "Uses ES2026 Error.isError with type/arity errors"
+  }
+}

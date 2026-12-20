@@ -1,0 +1,18 @@
+const u1: number = - -1;
+const u2: number = + +1;
+const u3: number = -(-1);
+const u4: number = +(-1);
+const u5: number = -(+1);
+const u6: boolean = !(!true);
+const b1: number = 1 - -2;
+const b2: number = 1 + +2;
+const b3: number = 1 - +2;
+const p1: number = (1 + 2) * 3;
+const p2: number = 1 + 2 * 3;
+const p3: number = (10 - 2) / 4 + 7 % 3;
+const cmp1: boolean = p1 < p2;
+const cmp2: boolean = p1 <= p2;
+const cmp3: boolean = p1 > p3;
+const cmp4: boolean = p2 >= p3;
+const cmp5: boolean = (p1 === 9) !== (p2 == 7);
+const cmp6: boolean = (cmp1 != cmp2) === cmp3;

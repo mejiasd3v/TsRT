@@ -1,0 +1,11 @@
+const u7: number = ~~5;
+const p4: number = 2 ** 3 ** 2;
+const p5: number = (-2) ** 2;
+const p6: number = (1 << 2) + (8 >> 1) + (8 >>> 1);
+const p7: number = (5 & 3) | (6 ^ 2);
+const p8: boolean = true && false || true;
+const p9: boolean = (true || false) && (1 === 1);
+const z0 = null;
+const z1 = undefined;
+const sEsc1 = "a\nb\t\"c";
+const sEsc2 = 'it\'s';

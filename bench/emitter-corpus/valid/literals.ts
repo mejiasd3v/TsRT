@@ -1,0 +1,9 @@
+const n0: number = 0;
+const n1: number = 42;
+const n2: number = 3.14;
+const s0: string = "";
+const s1: string = "hello";
+const s2: string = 'world';
+const b0: boolean = true;
+const b1: boolean = false;
+let sumLit: string = s1 + " " + s2 + " " + n1 + " " + n2 + " " + b0 + " " + b1 + " " + n0 + s0;
