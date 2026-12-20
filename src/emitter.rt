@@ -420,8 +420,10 @@ fn find_byte_outside_comments(
 }
 
 #[inline(always)]
-fn is_erased_declaration(kind: u16) -> bool {
-    kind == NODE_INTERFACE_DECLARATION || kind == NODE_TYPE_ALIAS_DECLARATION
+fn is_erased_declaration(ast: &Ast, node: &parser::Node) -> bool {
+    node.kind == NODE_INTERFACE_DECLARATION || node.kind == NODE_TYPE_ALIAS_DECLARATION
+        || (node.kind == NODE_FUNCTION_DECLARATION || node.kind == NODE_VARIABLE_STATEMENT)
+            && ast.node(node.first_child).kind == Kind::DeclareKeyword as u16
 }
 
 /// Return true if `bytes[start..end]` contains at least two line breaks (a blank line)
@@ -872,7 +874,7 @@ impl<'a> Emitter<'a> {
                     });
                 }
             };
-            self.w.write_str(self.node_text(name_id));
+            self.emit_expr(name_id)?;
             self.emit_inline_comments(name_end, colon_pos, true, false);
             self.w.write_ascii(':');
             self.emit_inline_comments(colon_pos + 1, init_start, true, false);
@@ -1783,7 +1785,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         let sn = *self.ast.node(stmt_id);
         let kind = sn.kind;
-        if is_erased_declaration(kind) {
+        if is_erased_declaration(self.ast, &sn) {
             self.skip_comments_to(sn.end);
             if !single_line_container {
                 self.skip_same_line_comments(sn.end, next_tok_pos);
@@ -1864,7 +1866,7 @@ impl<'a> Emitter<'a> {
         } else {
             self.w.write_str("\"use strict\";");
             self.w.write_line();
-            if stmt != NONE && is_erased_declaration(self.ast.node(stmt).kind) {
+            if stmt != NONE && is_erased_declaration(self.ast, self.ast.node(stmt)) {
                 let first_tok = self.ast.first_token_start(stmt);
                 self.emit_detached_comments(self.last_comment_pos, first_tok);
             }
