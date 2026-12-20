@@ -16,11 +16,12 @@
 
 use crate::checker::{self, split_var_decl};
 use crate::parser::{
-    self, Ast, NODE_ARRAY_BINDING_PATTERN, NODE_ARRAY_LITERAL_EXPRESSION, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION,
+    self, Ast, NODE_ARRAY_BINDING_PATTERN, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARROW_FUNCTION,
+    NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION,
     NODE_BLOCK, NODE_BREAK_STATEMENT, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
-    NODE_FLAG_TRAILING_COMMA, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
+    NODE_FLAG_TRAILING_COMMA, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_EXPRESSION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
     NODE_MODULE_DECLARATION, NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION,
@@ -1311,6 +1312,7 @@ impl<'a> Emitter<'a> {
                 parser::get_binary_operator_precedence(self.operator_kind(operator))
             }
             NODE_CONDITIONAL_EXPRESSION => parser::PREC_CONDITIONAL,
+            NODE_ARROW_FUNCTION => parser::PREC_ASSIGNMENT,
             NODE_PREFIX_UNARY_EXPRESSION | NODE_TYPEOF_EXPRESSION => PREC_UNARY,
             _ => PREC_PRIMARY,
         }
@@ -1385,13 +1387,15 @@ impl<'a> Emitter<'a> {
         true
     }
 
-    fn starts_with_object_literal(&self, mut id: u32) -> bool {
+    fn starts_with_expression_kind(&self, mut id: u32, kind: u16) -> bool {
         loop {
             let value = self.emitted_value(id);
             let n = self.ast.node(value);
+            if n.kind == kind {
+                return true;
+            }
             let left = n.first_child;
             match n.kind {
-                NODE_OBJECT_LITERAL_EXPRESSION => return true,
                 NODE_BINARY_EXPRESSION => {
                     let operator = self.ast.node(left).next_sibling;
                     if self.binary_operand_needs_parentheses(left, operator, left) {
@@ -1488,6 +1492,12 @@ impl<'a> Emitter<'a> {
     fn emit_expr(&mut self, id: u32) -> Result<(), EmitError> {
         let n = *self.ast.node(id);
         let k = n.kind;
+        if k == NODE_FUNCTION_EXPRESSION {
+            return self.emit_function(id);
+        }
+        if k == NODE_ARROW_FUNCTION {
+            return self.emit_arrow_function(n);
+        }
         if k == NODE_AS_EXPRESSION {
             let operand = n.first_child;
             self.emit_expr(operand)?;
@@ -1815,19 +1825,19 @@ impl<'a> Emitter<'a> {
 
     fn emit_function(&mut self, fn_id: u32) -> Result<(), EmitError> {
         let fn_node = *self.ast.node(fn_id);
-        let name_id = fn_node.first_child;
-        let name_node = *self.ast.node(name_id);
+        let mut cur = fn_node.first_child;
+        let mut head_end = fn_node.data + 8;
         self.w.write_str("function");
-        let fn_kw_end = fn_node.data + 8; // "function".len()
-        // Note: tsc drops comments between `function` keyword and function name.
-        self.skip_comments_to(name_node.data);
         self.w.write_space();
-        self.w.write_str(self.node_text(name_id));
-
-        // Find `(` after function name (preserving comments after name).
-        let mut cur = name_node.next_sibling;
+        if cur != NONE && self.ast.node(cur).kind == Kind::Identifier as u16 {
+            let name = self.ast.node(cur);
+            self.skip_comments_to(name.data);
+            self.w.write_str(self.node_text(cur));
+            head_end = name.end;
+            cur = name.next_sibling;
+        }
         let first_type = cur;
-        let mut type_end = name_node.end;
+        let mut type_end = head_end;
         while cur != NONE && self.ast.node(cur).kind == NODE_TYPE_PARAMETER {
             let parameter = self.ast.node(cur);
             type_end = parameter.end;
@@ -1863,16 +1873,87 @@ impl<'a> Emitter<'a> {
             Some(p) => p as u32,
             None => {
                 return Err(EmitError {
-                    pos: name_node.end,
+                    pos: head_end,
                     reason: "expected (",
                 });
             }
         };
         if first_type != cur {
-            self.emit_erased_type_list_gap(name_node.end, first_type, lparen_pos)?;
+            self.emit_erased_type_list_gap(head_end, first_type, lparen_pos)?;
         } else {
-            self.emit_inline_comments(name_node.end, lparen_pos, true, false);
+            self.emit_inline_comments(head_end, lparen_pos, true, false);
         }
+        let rparen_limit = if ret_type_id != NONE {
+            self.ast.first_token_start(ret_type_id)
+        } else {
+            body_lbrace
+        };
+        self.emit_parameters(cur, lparen_pos, rparen_limit)?;
+        if ret_type_id != NONE {
+            self.skip_comments_to(self.ast.node(ret_type_id).end);
+        }
+        self.skip_comments_to(body_lbrace);
+        self.w.write_space();
+        self.emit_block_body(body_id, false)
+    }
+
+    fn emit_arrow_function(&mut self, n: parser::Node) -> Result<(), EmitError> {
+        let mut cur = n.first_child;
+        let mut type_end = n.data;
+        while cur != NONE && self.ast.node(cur).kind == NODE_TYPE_PARAMETER {
+            let parameter = self.ast.node(cur);
+            type_end = parameter.end;
+            cur = parameter.next_sibling;
+        }
+        let first = cur;
+        while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
+            cur = self.ast.node(cur).next_sibling;
+        }
+        let mut result = NONE;
+        if cur != NONE && self.ast.node(cur).kind != Kind::EqualsGreaterThanToken as u16 {
+            result = cur;
+            cur = self.ast.node(cur).next_sibling;
+        }
+        if cur == NONE {
+            return Err(EmitError { pos: n.data, reason: "expected =>" });
+        }
+        let arrow = *self.ast.node(cur);
+        let body = arrow.next_sibling;
+        let body_start = self.ast.first_token_start(body);
+        let mut head_end = if matches!(self.bytes[n.data as usize], b'(' | b'<') {
+            let lparen = find_byte_outside_comments(self.bytes, type_end as usize, arrow.data as usize, b'(')
+                .ok_or(EmitError { pos: type_end, reason: "expected (" })? as u32;
+            if first != n.first_child {
+                self.emit_erased_type_list_gap(n.data, n.first_child, lparen)?;
+            }
+            let rparen_limit = if result != NONE { self.ast.first_token_start(result) } else { arrow.data };
+            self.emit_parameters(first, lparen, rparen_limit)? + 1
+        } else {
+            self.emit_function_parameter(first)?
+        };
+        if result != NONE {
+            let start = self.ast.first_token_start(result);
+            let colon = find_byte_outside_comments(self.bytes, head_end as usize, start as usize, b':')
+                .ok_or(EmitError { pos: head_end, reason: "expected arrow result annotation" })? as u32;
+            self.emit_inline_comments(head_end, colon, true, false);
+            head_end = self.ast.node(result).end;
+            self.skip_comments_to(head_end);
+        }
+        self.emit_inline_comments(head_end, arrow.data, true, false);
+        self.w.write_str(" =>");
+        self.emit_inline_comments(arrow.end, body_start, true, false);
+        if !self.w.line_start {
+            self.w.write_space();
+        }
+        if self.ast.node(body).kind == NODE_BLOCK {
+            self.emit_block_body(body, false)
+        } else {
+            let group_object = self.starts_with_expression_kind(body, NODE_OBJECT_LITERAL_EXPRESSION);
+            self.emit_grouped_expr(body, group_object)
+        }
+    }
+
+    fn emit_parameters(&mut self, mut cur: u32, lparen_pos: u32, rparen_limit: u32) -> Result<u32, EmitError> {
         self.w.write_ascii('(');
 
         let mut prev_end = lparen_pos + 1;
@@ -1909,11 +1990,6 @@ impl<'a> Emitter<'a> {
             prev_end = self.emit_function_parameter(cur)?;
             cur = self.ast.node(cur).next_sibling;
         }
-        let rparen_limit = if ret_type_id != NONE {
-            self.ast.first_token_start(ret_type_id)
-        } else {
-            body_lbrace
-        };
         let rparen_pos = match find_byte_outside_comments(
             self.bytes,
             prev_end as usize,
@@ -1943,14 +2019,7 @@ impl<'a> Emitter<'a> {
         }
         self.w.write_ascii(')');
 
-        // Erase return type annotation (and any comments inside it).
-        let _ = fn_kw_end;
-        if ret_type_id != NONE {
-            self.skip_comments_to(self.ast.node(ret_type_id).end);
-        }
-        self.skip_comments_to(body_lbrace);
-        self.w.write_space();
-        self.emit_block_body(body_id, false)
+        Ok(rparen_pos)
     }
 
     fn emit_function_parameter(&mut self, id: u32) -> Result<u32, EmitError> {
@@ -2328,7 +2397,10 @@ impl<'a> Emitter<'a> {
             self.emit_switch_statement(sn)?;
         } else if kind == NODE_EXPRESSION_STATEMENT {
             let may_erase_prefix = matches!(self.bytes[stmt_start as usize], b'(' | b'<');
-            let grouped = may_erase_prefix && self.starts_with_object_literal(sn.first_child);
+            let grouped = may_erase_prefix && (
+                self.starts_with_expression_kind(sn.first_child, NODE_OBJECT_LITERAL_EXPRESSION)
+                    || self.starts_with_expression_kind(sn.first_child, NODE_FUNCTION_EXPRESSION)
+            );
             if grouped {
                 self.w.write_ascii('(');
             }

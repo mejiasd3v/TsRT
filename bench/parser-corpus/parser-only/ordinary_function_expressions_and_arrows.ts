@@ -1,0 +1,13 @@
+const classic = function name<T>(x: T): T { return x; };
+const anonymous = function (x: number) { return x; };
+const one: (value: number) => number = value => value;
+const typed = (n: number, x = 1): number => n + x;
+const wrap = <T>(x: T): T => x;
+const block = () => { return 1; };
+const destructured = ({ start }: { start: number }) => start;
+const pattern = () => ({ value: 1 });
+declare const choose: boolean;
+const choice = choose ? (1) : (item: number) => item;
+const castOnly = <number>(1);
+const assertedObject = () => <{ value: number }>{ value: 1 };
+const invoked = (function (n: number) { return n; })(1);

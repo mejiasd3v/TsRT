@@ -62,6 +62,8 @@ pub const NODE_ELEMENT_ACCESS_EXPRESSION: u16 = 213;
 pub const NODE_CALL_EXPRESSION: u16 = 214;
 pub const NODE_TYPE_ASSERTION_EXPRESSION: u16 = 217;
 pub const NODE_PARENTHESIZED_EXPRESSION: u16 = 218;
+pub const NODE_FUNCTION_EXPRESSION: u16 = 219;
+pub const NODE_ARROW_FUNCTION: u16 = 220;
 pub const NODE_TYPEOF_EXPRESSION: u16 = 222;
 pub const NODE_PREFIX_UNARY_EXPRESSION: u16 = 225;
 pub const NODE_BINARY_EXPRESSION: u16 = 227;
@@ -150,7 +152,8 @@ pub struct Node {
     // For ComputedPropertyName, CallSignature and TypePredicate: leading `token_start`.
     // For TypeOfExpression/FunctionType/ConstructorType/ConstructSignature/ParenthesizedType/
     // TupleType/UnionType/IntersectionType: leading `token_start`.
-    // For TypeAssertionExpression/ConditionalExpression: leading `token_start`.
+    // For TypeAssertionExpression/ConditionalExpression/FunctionExpression/ArrowFunction:
+    // leading `token_start`.
     // For AsExpression: the `as` token start.
     // For CallExpression: number of explicit type arguments following the callee.
     // For PropertySignature/MethodSignature/ArrayType/PropertyAssignment/
@@ -2117,22 +2120,12 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, name);
 
-        self.parse_type_parameters(&mut first, &mut last);
-        if self.error.is_some() {
-            return NONE;
-        }
         let ambient = inherited_ambient || modifiers.declare;
         let context = if ambient { ParameterContext::AmbientFunction } else { ParameterContext::Implementation };
-        self.parse_parameters(&mut first, &mut last, context);
+        self.parse_function_signature(&mut first, &mut last, context);
         if self.error.is_some() {
             return NONE;
         }
-
-        let ret_type = self.parse_return_type_annotation();
-        if self.error.is_some() {
-            return NONE;
-        }
-        self.link_child(&mut first, &mut last, ret_type);
 
         if ambient {
             if self.token == Kind::OpenBraceToken {
@@ -2142,10 +2135,7 @@ impl<'a> Parser<'a> {
                 return NONE;
             }
         } else {
-            let enclosing_switch = self.in_switch;
-            self.in_switch = false;
-            let body = self.parse_block();
-            self.in_switch = enclosing_switch;
+            let body = self.parse_function_body();
             if self.error.is_some() {
                 return NONE;
             }
@@ -2155,6 +2145,55 @@ impl<'a> Parser<'a> {
         let end = self.node_pos();
         let flags = if inherited_ambient { NODE_FLAG_AMBIENT_CONTEXT } else { 0 };
         self.alloc_node(NODE_FUNCTION_DECLARATION, flags, pos, end, first, fn_start)
+    }
+
+    fn parse_function_expression(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.require_type_semantics(start, "function expression");
+        self.next_token();
+        if self.token == Kind::AsteriskToken {
+            return self.set_error(self.token_start(), "generator function expression");
+        }
+        let mut first = NONE;
+        let mut last = NONE;
+        if !matches!(self.token, Kind::OpenParenToken | Kind::LessThanToken) {
+            let name = self.parse_binding_identifier();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.link_child(&mut first, &mut last, name);
+        }
+        self.parse_function_signature(&mut first, &mut last, ParameterContext::Implementation);
+        if self.error.is_some() {
+            return NONE;
+        }
+        let body = self.parse_function_body();
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.link_child(&mut first, &mut last, body);
+        self.alloc_node(NODE_FUNCTION_EXPRESSION, 0, pos, self.node_pos(), first, start)
+    }
+
+    fn parse_function_signature(&mut self, first: &mut u32, last: &mut u32, context: ParameterContext) {
+        self.parse_type_parameters(first, last);
+        if self.error.is_some() {
+            return;
+        }
+        self.parse_parameters(first, last, context);
+        if self.error.is_none() {
+            let result = self.parse_return_type_annotation();
+            self.link_child(first, last, result);
+        }
+    }
+
+    fn parse_function_body(&mut self) -> u32 {
+        let enclosing_switch = self.in_switch;
+        self.in_switch = false;
+        let body = self.parse_block();
+        self.in_switch = enclosing_switch;
+        body
     }
 
     fn parse_parameters(&mut self, first: &mut u32, last: &mut u32, context: ParameterContext) {
@@ -2587,18 +2626,36 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment_expression(&mut self) -> u32 {
+        self.parse_assignment_or_arrow(true)
+    }
+
+    fn parse_assignment_or_arrow(&mut self, allow_arrow_result: bool) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
+        if self.can_start_arrow_head(allow_arrow_result) {
+            let arrow = self.try_parse_arrow(allow_arrow_result);
+            if arrow != NONE || self.error.is_some() {
+                return arrow;
+            }
+        }
         let left = self.parse_binary_expression_or_higher(PREC_CONDITIONAL);
         if self.error.is_some() {
             return NONE;
+        }
+        if self.at_arrow_token() && self.nodes[left as usize].kind == Kind::Identifier as u16 {
+            let end = self.nodes[left as usize].end;
+            let parameter = self.alloc_node(NODE_PARAMETER, 0, pos, end, left, 0);
+            if self.error.is_some() {
+                return NONE;
+            }
+            return self.finish_arrow(pos, start, parameter, parameter, allow_arrow_result);
         }
         if self.token == Kind::EqualsToken {
             if !self.is_assignment_target(left) {
                 return self.set_error(self.token_start(), "assignment target");
             }
             let operator = self.parse_token_node();
-            let right = self.parse_assignment_expression();
+            let right = self.parse_assignment_or_arrow(allow_arrow_result);
             if self.error.is_some() {
                 return NONE;
             }
@@ -2608,7 +2665,7 @@ impl<'a> Parser<'a> {
             return left;
         }
         let question = self.parse_token_node();
-        let when_true = self.parse_assignment_expression();
+        let when_true = self.parse_assignment_or_arrow(false);
         if self.error.is_some() {
             return NONE;
         }
@@ -2616,7 +2673,7 @@ impl<'a> Parser<'a> {
             return self.set_error(self.token_start(), "expected : in conditional expression");
         }
         let colon = self.parse_token_node();
-        let when_false = self.parse_assignment_expression();
+        let when_false = self.parse_assignment_or_arrow(allow_arrow_result);
         if self.error.is_some() {
             return NONE;
         }
@@ -2625,6 +2682,92 @@ impl<'a> Parser<'a> {
         self.nodes[when_true as usize].next_sibling = colon;
         self.nodes[colon as usize].next_sibling = when_false;
         self.alloc_node(NODE_CONDITIONAL_EXPRESSION, 0, pos, self.node_pos(), left, start)
+    }
+
+    fn at_arrow_token(&self) -> bool {
+        self.token == Kind::EqualsGreaterThanToken && !self.has_preceding_line_break()
+    }
+
+    fn can_start_arrow_head(&mut self, allow_arrow_result: bool) -> bool {
+        if self.token == Kind::LessThanToken {
+            return is_binding_identifier_kind(self.peek_token().0);
+        }
+        if self.token != Kind::OpenParenToken {
+            return false;
+        }
+        let saved = self.scanner.save_state();
+        let first = self.scanner.scan();
+        let next = if is_binding_identifier_kind(first) || first == Kind::ThisKeyword {
+            self.scanner.scan()
+        } else {
+            first
+        };
+        let possible = match next {
+            Kind::CloseParenToken => {
+                let after = self.scanner.scan();
+                after == Kind::EqualsGreaterThanToken || allow_arrow_result && after == Kind::ColonToken
+            }
+            Kind::ColonToken | Kind::QuestionToken | Kind::EqualsToken | Kind::CommaToken => first != next,
+            Kind::OpenBraceToken | Kind::OpenBracketToken | Kind::DotDotDotToken => first == next,
+            _ => false,
+        };
+        self.scanner.restore_state(saved);
+        possible
+    }
+
+    fn try_parse_arrow(&mut self, allow_arrow_result: bool) -> u32 {
+        let saved_scanner = self.scanner.save_state();
+        let saved_token = self.token;
+        let node_count = self.nodes.len();
+        let type_semantics = self.unsupported_type_semantics;
+        let unsupported_call_type = self.unsupported_call_type;
+        let probing_call_types = self.probing_call_types;
+        let pos = self.node_pos();
+        let start = self.token_start();
+        let mut first = NONE;
+        let mut last = NONE;
+        self.parse_type_parameters(&mut first, &mut last);
+        if self.error.is_none() {
+            self.parse_parameters(&mut first, &mut last, ParameterContext::Implementation);
+        }
+        if allow_arrow_result && self.error.is_none() {
+            let result = self.parse_return_type_annotation();
+            self.link_child(&mut first, &mut last, result);
+        }
+        if self.error.is_none() && self.at_arrow_token() {
+            return self.finish_arrow(pos, start, first, last, allow_arrow_result);
+        }
+        self.scanner.restore_state(saved_scanner);
+        self.token = saved_token;
+        self.nodes.truncate(node_count);
+        self.unsupported_type_semantics = type_semantics;
+        self.unsupported_call_type = unsupported_call_type;
+        self.probing_call_types = probing_call_types;
+        self.error = None;
+        NONE
+    }
+
+    fn finish_arrow(
+        &mut self,
+        pos: u32,
+        start: u32,
+        mut first: u32,
+        mut last: u32,
+        allow_arrow_result: bool,
+    ) -> u32 {
+        self.require_type_semantics(start, "arrow function");
+        let arrow_token = self.parse_token_node();
+        self.link_child(&mut first, &mut last, arrow_token);
+        let body = if self.token == Kind::OpenBraceToken {
+            self.parse_function_body()
+        } else {
+            self.parse_assignment_or_arrow(allow_arrow_result)
+        };
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.link_child(&mut first, &mut last, body);
+        self.alloc_node(NODE_ARROW_FUNCTION, 0, pos, self.node_pos(), first, start)
     }
 
     fn make_binary_expression(&mut self, pos: u32, left: u32, operator: u32, right: u32) -> u32 {
@@ -3049,6 +3192,7 @@ impl<'a> Parser<'a> {
             }
             Kind::OpenBracketToken => self.parse_array_literal_expression(),
             Kind::OpenBraceToken => self.parse_object_literal_expression(),
+            Kind::FunctionKeyword => self.parse_function_expression(),
             Kind::NumericLiteral | Kind::StringLiteral => self.parse_literal(),
             Kind::TrueKeyword | Kind::FalseKeyword | Kind::NullKeyword | Kind::ThisKeyword => self.parse_token_node(),
             Kind::BigIntLiteral => self.set_error(self.token_start(), "bigint literal"),
