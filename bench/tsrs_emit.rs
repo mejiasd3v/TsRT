@@ -92,7 +92,10 @@ interface Boolean {}
 interface Number {}
 interface RegExp {}
 interface IArguments {}
-interface Array<T> {}
+interface Array<T> {
+    length: number;
+    [n: number]: T;
+}
 interface Error {}
 interface ErrorConstructor {
     isError(error: unknown): error is Error;

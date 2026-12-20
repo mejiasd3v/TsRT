@@ -69,12 +69,16 @@ import bench as sb  # noqa: E402
 import bench_binder as bb  # noqa: E402
 import bench_checker as bc  # noqa: E402
 import bench_parser as bp  # noqa: E402
+import structural_workloads as sw  # noqa: E402
 
 EMITTER_CORPUS_DIR = BENCH_DIR / "emitter-corpus"
 VALID_CORPUS_DIR = EMITTER_CORPUS_DIR / "valid"
 ERRORS_CORPUS_DIR = EMITTER_CORPUS_DIR / "errors"
 MANIFEST_PATH = EMITTER_CORPUS_DIR / "manifest.json"
 DEFAULT_WORKLOAD_DIR = sb.REPO_ROOT / "build" / "emitter-harness" / "workloads"
+DEFAULT_STRUCTURAL_WORKLOAD_DIR = (
+    sb.REPO_ROOT / "build" / "emitter-harness" / "structural-workloads"
+)
 
 # Exact strict flags matching tests/differential.py (bb.TSC_FLAGS without --noEmit).
 TSC_EMIT_FLAGS: tuple[str, ...] = tuple(f for f in bb.TSC_FLAGS if f != "--noEmit")
@@ -419,11 +423,16 @@ def generate_workload_bytes(profile: str) -> bytes:
     return b"".join(chunks)
 
 
-def ensure_workloads(workload_dir: Path, names: list[str]) -> list[tuple[str, Path, int, str]]:
+def ensure_workloads(
+    workload_dir: Path, names: list[str], suite: str = "legacy"
+) -> list[tuple[str, Path, int, str]]:
     workload_dir.mkdir(parents=True, exist_ok=True)
     result: list[tuple[str, Path, int, str]] = []
     for name in names:
-        data = generate_workload_bytes(name)
+        if suite == "structural":
+            data = sw.generate_structural_workload_bytes(name)
+        else:
+            data = generate_workload_bytes(name)
         path = workload_dir / f"{name}.ts"
         digest = hashlib.sha256(data).hexdigest()
         if not path.is_file() or sb.sha256_file(path) != digest:
@@ -1498,10 +1507,16 @@ def run_self_test() -> int:
         assert w1 == w2 and len(w1) >= min_bytes
         assert b"\r" not in w1
         w1.decode("ascii")
+    for name in sw.STRUCTURAL_WORKLOADS:
+        w1 = sw.generate_structural_workload_bytes(name)
+        w2 = sw.generate_structural_workload_bytes(name)
+        assert w1 == w2 and len(w1) >= sw.STRUCTURAL_SIZES[name]
+        assert b"\r" not in w1
+        w1.decode("ascii")
 
     print(
-        f"Self-test PASS ({len(ALL_WORKLOADS)} workload generators, "
-        f"tsc flags, byte checksums, --emit-time parser, diagnostic parser, manifest)"
+        f"Self-test PASS ({len(ALL_WORKLOADS)} legacy + {len(sw.STRUCTURAL_WORKLOADS)} structural "
+        f"workload generators, tsc flags, byte checksums, --emit-time parser, diagnostic parser, manifest)"
     )
     return 0
 
@@ -1559,11 +1574,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-invalid", action="store_true", help="Skip bench/parser-corpus/invalid/*.ts")
     p.add_argument("--extra-corpus", action="append", default=[], help="Extra valid .ts file for diff check")
     p.add_argument(
-        "--workloads",
-        default=",".join(ALL_WORKLOADS),
-        help=f"Comma-separated workload profiles (default: {','.join(ALL_WORKLOADS)})",
+        "--suite",
+        choices=("legacy", "structural"),
+        default="legacy",
+        help="Workload suite: 'legacy' (default, unchanged) or 'structural' (interfaces/aliases/objects/arrays/indexing)",
     )
-    p.add_argument("--workload-dir", default=str(DEFAULT_WORKLOAD_DIR), help="Directory for generated workloads")
+    p.add_argument(
+        "--workloads",
+        default=None,
+        help=(
+            f"Comma-separated workload profiles "
+            f"(default: {','.join(ALL_WORKLOADS)} for legacy, "
+            f"{','.join(sw.STRUCTURAL_WORKLOADS)} for structural)"
+        ),
+    )
+    p.add_argument(
+        "--workload-dir",
+        default=None,
+        help="Directory for generated workloads (default depends on --suite)",
+    )
     p.add_argument(
         "--target-mib",
         type=float,
@@ -1597,14 +1626,22 @@ def main() -> int:
     if args.target_mib <= 0:
         raise SystemExit("error: --target-mib must be > 0")
 
-    workload_names = [w.strip() for w in args.workloads.split(",") if w.strip()]
-    unknown = [w for w in workload_names if w not in ALL_WORKLOADS]
+    suite_workloads = sw.STRUCTURAL_WORKLOADS if args.suite == "structural" else ALL_WORKLOADS
+    default_workload_dir = (
+        DEFAULT_STRUCTURAL_WORKLOAD_DIR if args.suite == "structural" else DEFAULT_WORKLOAD_DIR
+    )
+    raw_workloads = ",".join(suite_workloads) if args.workloads is None else args.workloads
+    workload_names = [w.strip() for w in raw_workloads.split(",") if w.strip()]
+    unknown = [w for w in workload_names if w not in suite_workloads]
     if unknown:
-        raise SystemExit(f"error: unknown workload(s): {unknown}; valid: {list(ALL_WORKLOADS)}")
+        raise SystemExit(
+            f"error: unknown workload(s) for suite {args.suite!r}: {unknown}; valid: {list(suite_workloads)}"
+        )
 
     manifest = load_manifest()
     overall_ok = True
     json_data: dict[str, Any] = {
+        "suite": args.suite,
         "mode": args.mode,
         "flags": {
             "emit_time": bool(args.emit_time),
@@ -1627,7 +1664,12 @@ def main() -> int:
     error_entries = collect_error_entries(args, manifest)
     workloads: list[tuple[str, Path, int, str]] = []
     if args.tsc_only or not args.diff_only:
-        workloads = ensure_workloads(Path(args.workload_dir).expanduser(), workload_names)
+        wl_dir = (
+            Path(args.workload_dir).expanduser()
+            if args.workload_dir is not None
+            else default_workload_dir
+        )
+        workloads = ensure_workloads(wl_dir, workload_names, suite=args.suite)
 
     if args.tsc_only:
         tsc_ok, tsc_details = verify_with_tsc(valid_entries, error_entries, workloads)
