@@ -6615,9 +6615,9 @@ impl<'a> Checker<'a> {
                 prev = self.ast.node(prev).next_sibling;
             }
             self.add_parameter(&parameter, &mut arity);
-            if let Some(tuple) = self.conditional_rest_parameter(&parameter)? {
+            if let Some(tuple) = self.tuple_rest_parameter(&parameter)? {
                 if cur != first_param || type_params != 0 || method {
-                    return Err(CheckError { pos: self.ast.node(name).data, reason: "conditional capture with fixed or generic parameters" });
+                    return Err(CheckError { pos: self.ast.node(name).data, reason: "tuple rest signature with fixed or local generic parameters" });
                 }
                 captured_rest = Some((tuple, self.ast.first_token_start(parameter.type_node)));
             } else {
@@ -9272,6 +9272,9 @@ impl<'a> Checker<'a> {
 
     fn infer_type_argument(&mut self, pattern: u32, actual: u32, start: usize, depth: u32, merge: bool) {
         if pattern < TY_STRUCT_BASE || actual == TY_ERROR || depth >= MAX_STRUCT_DEPTH {
+            return;
+        }
+        if self.conditionals.tuple_rest_templates && self.infer_tuple_rest_callable(pattern, actual, start, depth, merge) {
             return;
         }
         if self.is_type_parameter(pattern) {
@@ -14149,6 +14152,9 @@ impl<'a> Checker<'a> {
             }
         }
         if let Some(error) = self.conditionals.relation_error {
+            return Err(error);
+        }
+        if let Some(error) = self.conditionals.tuple_rest_error {
             return Err(error);
         }
         if self.opts.no_unused_locals || self.opts.no_unused_parameters {

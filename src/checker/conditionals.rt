@@ -34,6 +34,8 @@ pub(super) struct Conditionals {
     pub(super) never_pattern_rests: Vec<u32>,
     inferred: Vec<u32>,
     tuple_captures: Vec<u32>,
+    pub(super) tuple_rest_templates: bool,
+    pub(super) tuple_rest_error: Option<CheckError>,
     pub(super) declarations: Vec<u32>,
     pub(super) references: Vec<(u32, u32)>,
     pub(super) resolving: u32,
@@ -75,7 +77,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn check_conditional_relation(&mut self, target: u32, source: u32) -> bool {
-        if self.conditionals.types.is_empty() && self.conditionals.tuple_captures.is_empty() {
+        if self.conditionals.types.is_empty() && !self.conditionals.tuple_rest_templates {
             return false;
         }
         let Some(pos) = self.unresolved_conditional_pos(target).or_else(|| self.unresolved_conditional_pos(source)) else {
@@ -88,7 +90,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn require_reduced_conditional(&self, ty: u32, pos: u32) -> Result<u32, CheckError> {
-        if ty < TY_STRUCT_BASE || (self.conditionals.types.is_empty() && self.conditionals.tuple_captures.is_empty()) {
+        if ty < TY_STRUCT_BASE || (self.conditionals.types.is_empty() && !self.conditionals.tuple_rest_templates) {
             return Ok(ty);
         }
         if self.unresolved_conditional_pos(ty).is_some() || self.union_range(ty).is_some_and(|(start, end)| {
@@ -99,10 +101,12 @@ impl<'a> Checker<'a> {
         Ok(ty)
     }
 
-    pub(super) fn conditional_rest_parameter(&mut self, parts: &parser::ParameterParts)
+    pub(super) fn tuple_rest_parameter(&mut self, parts: &parser::ParameterParts)
         -> Result<Option<u32>, CheckError>
     {
-        if parts.rest == NONE || (self.conditionals.active_infers.is_empty() && self.conditionals.tuple_captures.is_empty()) {
+        if parts.rest == NONE || (!self.has_generic_clauses && self.conditionals.active_infers.is_empty()
+            && self.conditionals.tuple_captures.is_empty())
+        {
             return Ok(None);
         }
         let mut annotation = parts.type_node;
@@ -118,20 +122,39 @@ impl<'a> Checker<'a> {
         }
         if self.ast.node(annotation).kind == parser::NODE_TYPE_REFERENCE {
             let name = self.ast.node(annotation).first_child;
+            if self.ast.node(name).kind != Kind::Identifier as u16 || self.ast.node(name).next_sibling != NONE {
+                return Ok(None);
+            }
             let reference = self.node_bytes(name);
             for &(id, ty) in self.method_params[self.method_param_floor..].iter().rev() {
                 if self.node_bytes(id) == reference {
-                    if self.conditionals.tuple_captures.contains(&ty) {
+                    if self.conditionals.tuple_captures.contains(&ty) || self.has_tuple_rest_constraint(ty) {
                         return Ok(Some(self.resolve_type_node(annotation)?));
                     }
-                    break;
+                    return Ok(None);
+                }
+            }
+            if self.current_scope != NONE {
+                if let Some(symbol) = self.bound.resolve_type(self.bytes, self.current_scope, reference) {
+                    if self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_PARAMETER != 0 {
+                        let ty = self.resolve_type_symbol(symbol)?;
+                        if self.has_tuple_rest_constraint(ty) {
+                            return Ok(Some(ty));
+                        }
+                    }
                 }
             }
         }
         Ok(None)
     }
 
+    fn has_tuple_rest_constraint(&self, ty: u32) -> bool {
+        let constraint = self.effective_constraint(ty);
+        self.is_struct_array(constraint) || self.tuple_range(constraint).is_some()
+    }
+
     pub(super) fn defer_conditional_rest(&mut self, tuple: u32, receiver: u32, result: u32, pos: u32) -> u32 {
+        self.conditionals.tuple_rest_templates = true;
         let ty = self.alloc_struct_slot(STRUCT_CONDITIONAL_REST_CALLABLE, result);
         let slot = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
         slot.prop_start = tuple;
@@ -152,9 +175,10 @@ impl<'a> Checker<'a> {
             self.callable_scratch.extend_from_slice(&self.type_list[first..end]);
             return Ok(self.finish_callable_with_receiver(scratch, 0, result, receiver));
         }
-        if self.is_struct_array(tuple) {
+        if self.is_struct_array(tuple) || tuple == TY_ANY {
             let scratch = self.callable_scratch.len();
-            self.callable_scratch.push(self.array_elem_type(tuple));
+            let element = if tuple == TY_ANY { TY_ANY } else { self.array_elem_type(tuple) };
+            self.callable_scratch.push(element);
             return Ok(self.finish_callable_with_receiver(scratch, REST_PARAMETER, result, receiver));
         }
         if self.is_type_parameter(tuple) {
@@ -165,6 +189,41 @@ impl<'a> Checker<'a> {
             });
         }
         Err(CheckError { pos: template.pos, reason: "rest capture did not produce a fixed tuple or an array" })
+    }
+
+    fn capture_fixed_parameters(&mut self, signature: StructType, pos: u32) -> Result<u32, CheckError> {
+        let arity = CallArity::from_signature(signature);
+        if arity.rest || arity.fixed != arity.required || signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 {
+            return Err(CheckError { pos, reason: "capture of an optional, open or generic parameter tuple" });
+        }
+        let scratch = self.tuple_scratch.len();
+        let first = signature.prop_start as usize;
+        self.tuple_scratch.extend_from_slice(&self.type_list[first..first + arity.fixed]);
+        Ok(self.finish_tuple(scratch))
+    }
+
+    pub(super) fn infer_tuple_rest_callable(
+        &mut self, pattern: u32, actual: u32, start: usize, depth: u32, merge: bool,
+    ) -> bool {
+        let Some(pattern) = self.conditional_rest_callable(pattern) else {
+            return false;
+        };
+        let actual = self.call_target(actual);
+        let Some(signature) = self.callable_type(actual) else {
+            return true;
+        };
+        let receiver = self.signature_receiver(signature);
+        if pattern.receiver != TY_UNRESOLVED && receiver != TY_UNRESOLVED {
+            self.infer_type_argument(pattern.receiver, receiver, start, depth + 1, merge);
+        }
+        self.infer_type_argument(pattern.result, signature.type_sym_id, start, depth + 1, merge);
+        if self.matching_binding(pattern.tuple, start).is_some() {
+            match self.capture_fixed_parameters(signature, pattern.pos) {
+                Ok(tuple) => self.infer_type_argument(pattern.tuple, tuple, start, depth + 1, merge),
+                Err(error) => self.conditionals.tuple_rest_error = Some(error),
+            }
+        }
+        true
     }
 
     fn collect_conditional_infers(&mut self, pattern: u32, group: u32, start: usize) -> Result<(), CheckError> {
@@ -522,14 +581,9 @@ impl<'a> Checker<'a> {
         let Some(signature) = self.callable_type(actual) else {
             return Ok(false);
         };
-        let arity = CallArity::from_signature(signature);
-        if arity.rest || arity.fixed != arity.required || signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 {
-            return Err(CheckError { pos, reason: "conditional capture of an optional, open or generic parameter tuple" });
-        }
-        let scratch = self.tuple_scratch.len();
-        let first = signature.prop_start as usize;
-        self.tuple_scratch.extend_from_slice(&self.type_list[first..first + arity.fixed]);
-        self.bindings[binding].argument = self.finish_tuple(scratch);
+        self.bindings[binding].argument = self.capture_fixed_parameters(signature, pos).map_err(|_| {
+            CheckError { pos, reason: "conditional capture of an optional, open or generic parameter tuple" }
+        })?;
         let receiver = self.signature_receiver(signature);
         if pattern.receiver != TY_UNRESOLVED && receiver != TY_UNRESOLVED {
             self.infer_type_argument(pattern.receiver, receiver, captures, 0, false);
