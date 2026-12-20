@@ -42,7 +42,20 @@ Supported compiler checking and emit subset:
 
 - Single or multi-declarator `const`, `let`, and `var` declarations (initialized
   and uninitialized, with `TS1155`/`TS2454` checks) with optional `number`,
-  `boolean`, `string`, `void`, `any`, `never`, or `unknown` annotations.
+  `boolean`, `string`, `void`, `any`, `never`, `unknown`, `TypeReference`,
+  inline object type literal (`{ x: number; y: string }`), or array (`T[]`)
+  annotations.
+- Non-generic `interface` declarations (required identifier-named properties,
+  declaration merging, optional single-base `extends` with safe narrower
+  overrides and `TS2430`/`TS2310`/`TS2312` checks) and `type` aliases
+  (primitives, named references, object literals, `T[]`, forward references,
+  alias chains with `TS2456` cycle detection, recursive object/array aliases),
+  coexisting with same-name values in the binder.
+- Object literals (normal `x: expr` and shorthand `x`, optional trailing comma,
+  duplicate `TS1117`, excess `TS2353`, missing `TS2741`/`TS2739`), homogeneous
+  array literals (and contextually checked annotated `T[]`), property access
+  `.prop` (`TS2339`), array and string `.length`, and numeric/numeric-string
+  element access `xs[i]` (`TS2538`/`TS7015`/`TS7053`).
 - Named functions (including multi-statement bodies, locals, nested functions,
   empty bodies, bare or expression `return`, and trailing commas in parameters
   and calls), inferred or annotated return types (including forward calls to
@@ -88,12 +101,38 @@ merged `var` declarations (`var`+`var`, `TS2403`, still gated by
 `function` conflicting with `var`/`let`/`const` in either order, keyword type
 annotations beyond `number`/`boolean`/`string`/`void`/`any`/`never`/`unknown`
 (`undefined`, `bigint`, `symbol`, `object` under `allow_extended_types: false`,
-and `null` which the parser does not emit), `TypeReference` annotations,
-general property access beyond `Error.isError`, non-identifier/non-`Error.isError`
-(and non-parenthesized forms thereof) call targets, raw non-ASCII Unicode bytes
-inside string literals, legacy octal (`010`) and leading-zero decimal (`08`)
-literals, union return types, and mixed-type logical expressions
-(`&&`/`||`/`??`).
+and `null` which the parser does not emit), unimplemented built-in library type
+annotations such as `Date` (never widened to `any`), generic/multiple/qualified
+`interface extends` bases, array type alias bases (`interface D extends Arr`),
+optional/readonly/method/index/call signatures, spread/elisions/computed keys/
+methods in object or array literals, heterogeneous unannotated array literals,
+nesting beyond depth 64, non-identifier/non-`Error.isError`/non-property-access
+call targets, raw non-ASCII Unicode bytes inside string literals, legacy octal
+(`010`) and leading-zero decimal (`08`) literals, union return types, and
+mixed-type logical expressions (`&&`/`||`/`??`).
+
+Example (verified for exact status `0`, empty stderr, and identical JS bytes
+against both `tsc 7.1.2` and private Rattle stage5 `-O3` at `30810ed`):
+
+```ts
+interface Base { x: number; }
+interface Point extends Base { y: number; }
+type Points = Point[];
+const y = 2;
+const p: Point = { x: 1, y };
+const ps: Points = [p];
+const z = ps[0].x + ps.length;
+```
+
+Emits:
+
+```js
+"use strict";
+const y = 2;
+const p = { x: 1, y };
+const ps = [p];
+const z = ps[0].x + ps.length;
+```
 Malformed numeric exponents/radix literals (`1e`, `1e+`, `0x`, `0b`, `0o`) and
 invalid `\x`/`\u`/`\u{...}` string escapes are flagged by the scanner and
 rejected unrecovered by the parser (exit status 1, empty stdout) rather than
@@ -162,9 +201,10 @@ Rows cover named `FunctionDeclaration` (`263`), `Parameter` (`170`), and
 `Kind`, full-start UTF-8 byte offsets (including leading trivia), and exclusive
 byte ends (same as `--bind`). `type_tag` comes from the checked symbol type of
 variables and parameters and the signature return type of functions, normalized
-to primitive families for observation only: `1=number`, `2=string`, `3=boolean`,
-`4=void`, `5=any`, `6=undefined`, `7=never`, `8=unknown`, `9=null`. Every dumped
-and timed row verifies owner-scope table lookup and tag bounds (`1..=9`);
+to primitive and structural families for observation only: `1=number`,
+`2=string`, `3=boolean`, `4=void`, `5=any`, `6=undefined`, `7=never`,
+`8=unknown`, `9=null`, `10=object`, `11=array` (`1..=9` unchanged). Every
+dumped and timed row verifies owner-scope table lookup and tag bounds (`1..=11`);
 unsupported projections fail with exit status 1 rather than guessing. Positive
 `REPEATS` seeds `checksum = 0u64` once and accumulates
 `checksum = checksum.wrapping_mul(31).wrapping_add(value)` across all 4 fields
@@ -319,6 +359,18 @@ Ported core script checker (`src/checker.rt`):
   statements infer `never` while still checking call arguments; indirect/mutual
   unannotated return cycles mark every participating frame on `resolving_fns`
   with `TS7023` and resolve to `any` (explicit return annotations break cycles).
+- Structural types through `30810ed`: `u32` internal type IDs (`0..=9` match
+  primitive tags directly; `>= 16` index flat `struct_types`/`props`/`prop_slots`
+  with open-addressing hash lookup above 8 properties and interned `T[]` array
+  types). Supports required identifier-named properties on interfaces (merging,
+  single non-generic `extends` via two-phase base/member resolution with
+  cross-reference peeking and `TS2310`/`TS2312`/`TS2430`) and inline object
+  type literals, type aliases (forward refs, alias chains with `TS2456`,
+  recursive object/array aliases), normal/shorthand object literals (`TS1117`,
+  `TS2353`, `TS2739`, `TS2741`, `TS18004`), homogeneous and contextually checked
+  arrays, `.prop` (`TS2339`), array/string `.length`, element access `xs[i]`
+  (`TS2538`, `TS7015`, `TS7053`), value/type namespace diagnostics (`TS2693`,
+  `TS2749`), and coinductive assignability capped at depth 64.
 - In `--check`/`--check-time` mode, also supports multi-statement function
   bodies, nested lexical blocks, shadowing, `var` hoisting, `var` merging
   (`TS2403`), duplicate functions (`TS2393`), uninitialized `const` (`TS1155`)
@@ -331,12 +383,15 @@ Limitations relative to TSRS:
 - No standard library (`lib.*.d.ts`), only the minimal ES2026 `Error.isError`
   global hook; strict-mode `eval`/`arguments` reports `TS1100` without
   lib-collision `TS2451`/`TS2300`.
-- No general control-flow narrowing, no union/intersection/object/generic/enum/
-  symbol/bigint types, no `null` type annotation (not emitted by
-  `src/parser.rt`), and no full literal types (literals normalize to primitive
-  families for observation; only direct-literal `==`/`!=`/`===`/`!==` checks
-  compare literal values). Union return types and mixed-type logical
-  expressions (`&&`/`||`/`??`) fail explicitly as `unsupported` (exit status 1).
+- No general control-flow narrowing, no union/intersection/generic/tuple/enum/
+  symbol/bigint types, no optional/readonly/method/index/call signatures, no
+  multiple/generic/qualified `interface extends` bases, no `array` alias bases,
+  no unimplemented built-in library types (e.g. `Date`), no `null` type
+  annotation (not emitted by `src/parser.rt`), and no full literal types
+  (literals normalize to primitive families for observation; only direct-literal
+  `==`/`!=`/`===`/`!==` checks compare literal values). Union return types,
+  heterogeneous unannotated array literals, and mixed-type logical expressions
+  (`&&`/`||`/`??`) fail explicitly as `unsupported` (exit status 1).
 - Normal compiler mode sets `reject_extended_syntax: false` (enabling
   multi-statement function bodies, nested blocks, multi-declarators,
   uninitialized variables, empty statements, `null`/`undefined`, `~`, and
@@ -363,7 +418,10 @@ Ported core script binder (`src/binder.rt`):
   functions-first binding order in `SourceFile` and `Block`, shadowing, and
   declaration merging (`var`+`var`, `Parameter`+`var`, `function`+`function`)
   with exact `SymbolFlags` (`FunctionScopedVariable`, `BlockScopedVariable`,
-  `Function`).
+  `Function`, `Interface`, `TypeAlias`). Same-name value and type declarations
+  merge in the same scope table (pass-1 functions; pass-2 variables, blocks,
+  interfaces, and type aliases), preserving `--bind` 9-field rows with no
+  type-only runtime rows.
 - Reports bind diagnostics with non-trivia byte spans and upstream ordering:
   `TS1100` (`eval`/`arguments` declaration names), `TS2451` (conflicts with an
   existing `BlockScopedVariable`), and `TS2300` (other duplicate conflicts).
@@ -373,7 +431,7 @@ Ported core script binder (`src/binder.rt`):
 Limitations relative to TSRS:
 
 - No control-flow graph (CFG) construction, no modules/exports, classes,
-  interfaces, enums, namespaces, destructuring binding patterns, JSDoc, or error
+  enums, namespaces, destructuring binding patterns, JSDoc, or error
   recovery. Expression, return, and empty statements are skipped during binding
   because the parser subset cannot place declarations or bind diagnostics inside
   them.
@@ -398,15 +456,20 @@ Ported core grammar (`src/parser.rt`):
   optional types and trailing commas), `Block`, `ReturnStatement`,
   `ExpressionStatement`, and `EmptyStatement`.
 - Types: keyword types (`any`, `unknown`, `string`, `number`, `bigint`,
-  `symbol`, `boolean`, `undefined`, `never`, `object`, `void`) and
-  identifier-only `TypeReference`.
+  `symbol`, `boolean`, `undefined`, `never`, `object`, `void`), identifier-only
+  `TypeReference`, inline object `TypeLiteral` (`{ name: Type; ... }`), and
+  postfix `ArrayType` (`T[]`). Non-generic `InterfaceDeclaration` (optional
+  single-base `HeritageClause`) and `TypeAliasDeclaration` are parsed with
+  TSRS contextual `type`/`interface` lookahead.
 - Expressions: parenthesized grouping, prefix unary (`+`, `-`, `!`, `~`),
   precedence-climbing binary operators (`||`, `??`, `&&`, `|`, `^`, `&`, `==`,
   `!=`, `===`, `!==`, `<`, `>`, `<=`, `>=`, `<<`, `>>`, `>>>`, `+`, `-`, `*`,
   `/`, `%`, right-associative `**`) with parser-driven
   `re_scan_greater_than_token()`, chained property access (allowing keyword
-  names), nested calls (with trailing commas), identifiers (including contextual
-  keywords), numeric/string literals, and `true`/`false`/`null`.
+  names), element access (`expr[index]`), nested calls (with trailing commas),
+  object literals (normal and shorthand, trailing commas), array literals
+  (trailing commas), identifiers (including contextual keywords),
+  numeric/string literals, and `true`/`false`/`null`.
 - Trivia/ASI: comments, whitespace, line breaks, semicolons, and ASI matching
   TSRS `can_parse_semicolon()`. Rejects unparenthesized prefix unary on the left
   of `**`, unterminated strings, incomplete exponent/radix literals (`1e`,
@@ -416,7 +479,8 @@ Ported core grammar (`src/parser.rt`):
 Limitations relative to TSRS:
 
 - TSRS supports a substantially fuller TypeScript/JavaScript grammar (control
-  flow, classes, interfaces, objects, arrays, assignments, conditionals,
+  flow, classes, generic/multiple/qualified interface bases, optional/method/
+  index signatures, spread/computed keys, assignments, conditionals,
   modules, generics, templates, JSX, JSDoc, regexes, etc.) and much richer AST
   metadata (parent pointers, full node flags, cooked literal/identifier values,
   full diagnostics, and error recovery).
@@ -496,7 +560,10 @@ python3 tests/test_literals.py
 python3 bench/bench_parser.py --diff-only
 python3 bench/bench_binder.py --diff-only --verify-tsc --bind-time
 python3 bench/bench_checker.py --diff-only --verify-tsc --check-time
+python3 bench/bench_checker.py --diff-only --suite structural --verify-tsc --check-time --tsrs build/tsrs-check --rattle build/rts-o3 --host build/rts-host
 python3 bench/bench_emitter.py --diff-only --emit-time
+python3 bench/bench_emitter.py --diff-only --suite structural --rattle build/rts-o3 --host build/rts-host
+python3 tests/conformance.py --suite structural --compiler build/rts-o3
 ```
 
 `scripts/test-host.sh` stages `src/*.rt` as `.rs` (stripping
