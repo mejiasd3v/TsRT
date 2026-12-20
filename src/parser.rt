@@ -14,7 +14,9 @@
 //   and reason (no error-recovery swallowing).
 
 use crate::scanner::{
-    self, Kind, Scanner, FLAG_PRECEDING_LINE_BREAK, FLAG_UNTERMINATED,
+    self, Kind, Scanner, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_INVALID_ESCAPE, FLAG_HEX_SPECIFIER,
+    FLAG_INVALID_NUMERIC, FLAG_OCTAL_SPECIFIER, FLAG_PRECEDING_LINE_BREAK, FLAG_SCIENTIFIC,
+    FLAG_UNTERMINATED,
 };
 
 pub const NONE: u32 = u32::MAX;
@@ -911,8 +913,26 @@ impl<'a> Parser<'a> {
                 let pos = self.node_pos();
                 let tok_start = self.token_start();
                 let tok_flags = self.token_flags();
-                if self.token == Kind::StringLiteral && (tok_flags & FLAG_UNTERMINATED) != 0 {
-                    return self.set_error(tok_start, "unterminated string");
+                if self.token == Kind::StringLiteral {
+                    if (tok_flags & FLAG_UNTERMINATED) != 0 {
+                        return self.set_error(tok_start, "unterminated string");
+                    }
+                    if (tok_flags & FLAG_CONTAINS_INVALID_ESCAPE) != 0 {
+                        return self.set_error(tok_start, "invalid escape sequence");
+                    }
+                } else if (tok_flags & FLAG_INVALID_NUMERIC) != 0 {
+                    let reason = if (tok_flags & FLAG_SCIENTIFIC) != 0 {
+                        "digit expected in exponent"
+                    } else if (tok_flags & FLAG_HEX_SPECIFIER) != 0 {
+                        "hexadecimal digit expected"
+                    } else if (tok_flags & FLAG_BINARY_SPECIFIER) != 0 {
+                        "binary digit expected"
+                    } else if (tok_flags & FLAG_OCTAL_SPECIFIER) != 0 {
+                        "octal digit expected"
+                    } else {
+                        "invalid numeric literal"
+                    };
+                    return self.set_error(tok_start, reason);
                 }
                 let kind = self.token as u16;
                 self.next_token();
