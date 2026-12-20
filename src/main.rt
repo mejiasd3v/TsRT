@@ -12,7 +12,7 @@ use scanner::{Kind, Scanner, UTF8_BOM};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time|--emit|--emit-time] FILE.ts [REPEATS]\n       rts -p|--project PATH --noEmit --incremental false --pretty false [--skipLibCheck [BOOL]] [--skipDefaultLibCheck [BOOL]] [--listFilesOnly]";
+const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time|--emit|--emit-time] FILE.ts [REPEATS]\n       rts --check-conformance FILE.ts\n       rts -p|--project PATH --noEmit --incremental false --pretty false [--skipLibCheck [BOOL]] [--skipDefaultLibCheck [BOOL]] [--listFilesOnly]";
 
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
@@ -251,41 +251,57 @@ fn bind_time_bench(source: &str, repeats: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn check_bench(source: &str, repeats: u64) -> ExitCode {
+fn check_dump(source: &str, conformance: bool) -> ExitCode {
     let bytes = source.as_bytes();
-    let opts = CheckOptions::check_cli();
-    if repeats == 0 {
-        let ast = match parser::parse(source) {
-            Ok(ast) => ast,
-            Err(err) => {
-                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
-                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
-                return ExitCode::FAILURE;
-            }
-        };
-        let bound = binder::bind(source, &ast);
-        let checked = match checker::check(source, &ast, &bound, opts) {
-            Ok(checked) => checked,
-            Err(err) => {
-                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
-                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
-                return ExitCode::FAILURE;
-            }
-        };
-        if checked.has_errors() {
-            let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
-            checked.format_diagnostics(bytes, true, &mut err_out);
-            eprint!("{}", err_out);
-            return ExitCode::from(2u8);
-        }
-        let mut out = String::with_capacity(bound.symbols.len() * 24);
-        if let Err(msg) = checked.dump(bytes, &ast, &bound, &mut out) {
-            eprintln!("checker error: {}", msg);
+    let ast = match parser::parse(source) {
+        Ok(ast) => ast,
+        Err(err) => {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            eprintln!("{}:{} unsupported: {}", line, column, err.reason);
             return ExitCode::FAILURE;
         }
-        print!("{}", out);
-        return ExitCode::SUCCESS;
+    };
+    let bound = binder::bind(source, &ast);
+    let result = if conformance {
+        checker::check_conformance(source, &ast, &bound)
+    } else {
+        checker::check(source, &ast, &bound, CheckOptions::check_cli())
+    };
+    let checked = match result {
+        Ok(checked) => checked,
+        Err(err) => {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+            return ExitCode::FAILURE;
+        }
+    };
+    if checked.has_errors() {
+        let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+        checked.format_diagnostics(bytes, true, &mut err_out);
+        eprint!("{}", err_out);
+        return ExitCode::from(2u8);
     }
+    let mut out = String::with_capacity(bound.symbols.len() * 24);
+    if conformance {
+        if let Err(err) = checked.dump_conformance(bytes, &ast, &bound, &mut out) {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+            return ExitCode::FAILURE;
+        }
+    } else if let Err(msg) = checked.dump(bytes, &ast, &bound, &mut out) {
+        eprintln!("checker error: {}", msg);
+        return ExitCode::FAILURE;
+    }
+    print!("{}", out);
+    ExitCode::SUCCESS
+}
+
+fn check_bench(source: &str, repeats: u64) -> ExitCode {
+    if repeats == 0 {
+        return check_dump(source, false);
+    }
+    let bytes = source.as_bytes();
+    let opts = CheckOptions::check_cli();
     let mut total = 0u64;
     let mut checksum = 0u64;
     let mut stack: Vec<u32> = Vec::with_capacity(64);
@@ -614,6 +630,16 @@ fn main() -> ExitCode {
             }
         };
         return check_time_bench(&source, repeats);
+    }
+    if args.len() == 3 && args[1].as_str() == "--check-conformance" {
+        let source = match std::fs::read_to_string(args[2].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return check_dump(&source, true);
     }
     if args.len() == 4 && args[1].as_str() == "--check" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {

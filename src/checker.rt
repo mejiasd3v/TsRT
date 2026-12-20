@@ -25,6 +25,9 @@ pub use unused::{
 };
 mod signatures;
 mod spreads;
+mod observer;
+
+pub use observer::check_conformance;
 
 pub(crate) use spreads::DIAG_SPREAD_NEEDS_TUPLE_OR_REST;
 use spreads::CallArgument;
@@ -462,6 +465,8 @@ struct CheckedCallable {
 }
 
 pub struct CheckedProgram {
+    conformance_parameter_types: Vec<u32>,
+    conformance_type_exclusions: Vec<bool>,
     pub sym_types: Vec<u32>,
     pub sym_fn_id: Vec<u32>,
     pub struct_types: Vec<StructType>,
@@ -1711,6 +1716,7 @@ struct Checker<'a> {
     ast: &'a Ast,
     bound: &'a BoundProgram,
     opts: CheckOptions,
+    conformance_parameter_types: Vec<u32>,
     node_scope: Vec<u32>,
     sym_types: Vec<u32>,
     type_sym_types: Vec<u32>,
@@ -1837,6 +1843,7 @@ impl<'a> Checker<'a> {
             ast,
             bound,
             opts,
+            conformance_parameter_types: Vec::new(),
             node_scope,
             sym_types: vec![TY_UNRESOLVED; sym_count],
             type_sym_types: vec![TY_UNRESOLVED; sym_count],
@@ -6397,6 +6404,7 @@ impl<'a> Checker<'a> {
         let name = self.ast.node(param).first_child;
         let key = self.resolve_type_node(self.ast.node(name).next_sibling)?;
         let value = self.resolve_type_node(self.ast.node(param).next_sibling)?;
+        self.observe_parameter_type(param, key);
         let kind = match key {
             TY_STRING => STRING_INDEX,
             TY_NUMBER => NUMBER_INDEX,
@@ -6593,6 +6601,7 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos: self.ast.node(parameter.name).data, reason: "explicit this parameter" });
             }
             receiver = self.resolve_type_node(parameter.type_node)?;
+            self.observe_parameter_type(cur, receiver);
             cur = self.ast.node(cur).next_sibling;
         }
         let first_param = cur;
@@ -6620,8 +6629,10 @@ impl<'a> Checker<'a> {
                     return Err(CheckError { pos: self.ast.node(name).data, reason: "tuple rest signature with fixed or local generic parameters" });
                 }
                 captured_rest = Some((tuple, self.ast.first_token_start(parameter.type_node)));
+                self.observe_parameter_type(cur, tuple);
             } else {
-                let (_, ty) = self.declared_parameter_types(&parameter)?;
+                let (value, ty) = self.declared_parameter_types(&parameter)?;
+                self.observe_parameter_type(cur, value);
                 self.callable_scratch.push(ty);
             }
             cur = self.ast.node(cur).next_sibling;
@@ -14111,6 +14122,8 @@ impl<'a> Checker<'a> {
         self.ingest_bind_diagnostics()?;
         if self.ast.root == NONE {
             return Ok(CheckedProgram {
+                conformance_parameter_types: self.conformance_parameter_types,
+                conformance_type_exclusions: Vec::new(),
                 sym_types: self.sym_types,
                 sym_fn_id: self.sym_fn_id,
                 struct_types: self.struct_types,
@@ -14163,7 +14176,10 @@ impl<'a> Checker<'a> {
             unused::check(source, self.ast, self.bound, self.opts, &self.conditionals.declarations,
                 &self.conditionals.references, &mut self.diagnostics);
         }
+        let conformance_type_exclusions = self.conformance_type_exclusions();
         Ok(CheckedProgram {
+            conformance_parameter_types: self.conformance_parameter_types,
+            conformance_type_exclusions,
             sym_types: self.sym_types,
             sym_fn_id: self.sym_fn_id,
             struct_types: self.struct_types,

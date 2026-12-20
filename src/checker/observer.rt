@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::parser::NODE_ARRAY_BINDING_PATTERN;
+
+pub fn check_conformance(
+    source: &str,
+    ast: &Ast,
+    bound: &BoundProgram,
+) -> Result<CheckedProgram, CheckError> {
+    if let Some(unsupported) = ast.unsupported_type_semantics {
+        return Err(CheckError { pos: unsupported.pos, reason: unsupported.reason });
+    }
+    let mut checker = Checker::new(source, ast, bound, CheckOptions::check_cli());
+    checker.conformance_parameter_types.resize(ast.nodes.len(), TY_UNRESOLVED);
+    checker.run(source)
+}
+
+impl<'a> Checker<'a> {
+    #[inline]
+    pub(super) fn observe_parameter_type(&mut self, parameter: u32, ty: u32) {
+        if self.conformance_parameter_types.is_empty() {
+            return;
+        }
+        let slot = &mut self.conformance_parameter_types[parameter as usize];
+        if *slot == TY_UNRESOLVED {
+            *slot = ty;
+        } else if *slot != ty {
+            *slot = TY_ERROR;
+        }
+    }
+
+    pub(super) fn conformance_type_exclusions(&self) -> Vec<bool> {
+        if self.conformance_parameter_types.is_empty() {
+            return Vec::new();
+        }
+        (0..self.struct_types.len())
+            .map(|index| !self.can_observe_conformance_type(TY_STRUCT_BASE + index as u32, 0))
+            .collect()
+    }
+
+    fn can_observe_conformance_type(&self, ty: u32, depth: u32) -> bool {
+        if ty < TY_STRUCT_BASE {
+            return ty != TY_ERROR && ty != TY_UNRESOLVED && ty != TY_SYMBOL;
+        }
+        if depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
+        let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        match slot.kind {
+            STRUCT_CLASS_VALUE | STRUCT_OVERLOAD | STRUCT_INTERSECTION => false,
+            STRUCT_OBJECT => {
+                self.object_signatures(ty) == NO_SIGNATURES
+                    && self.indexes(ty).iter().all(|index| index.node == NONE)
+                    && !self.bound.symbols.get(slot.type_sym_id as usize)
+                        .is_some_and(|symbol| symbol.flags & SYMBOL_CLASS != 0)
+            }
+            STRUCT_UNION => {
+                let start = slot.prop_start as usize;
+                let end = start + slot.prop_count as usize;
+                self.type_list[start..end].iter()
+                    .all(|&arm| self.can_observe_conformance_type(arm, depth + 1))
+            }
+            _ => true,
+        }
+    }
+}
+
+impl CheckedProgram {
+    pub fn dump_conformance(
+        &self, bytes: &[u8], ast: &Ast, bound: &BoundProgram, out: &mut String,
+    ) -> Result<(), CheckError> {
+        let mut stack = Vec::with_capacity(64);
+        stack.push((ast.root, 0u16));
+        while let Some((mut id, parent_kind)) = stack.pop() {
+            while id != NONE {
+                let node = ast.node(id);
+                self.observe_conformance_declaration(bytes, ast, bound, id, parent_kind, out)?;
+                if node.first_child != NONE {
+                    if node.next_sibling != NONE {
+                        stack.push((node.next_sibling, parent_kind));
+                    }
+                    stack.push((node.first_child, node.kind));
+                    break;
+                }
+                id = node.next_sibling;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_conformance_declaration(
+        &self, bytes: &[u8], ast: &Ast, bound: &BoundProgram, id: u32, parent_kind: u16,
+        out: &mut String,
+    ) -> Result<(), CheckError> {
+        let kind = ast.node(id).kind;
+        if !matches!(kind, NODE_FUNCTION_DECLARATION | NODE_VARIABLE_DECLARATION | NODE_PARAMETER)
+            || kind == NODE_PARAMETER && parent_kind == NODE_METHOD_SIGNATURE
+        {
+            return Ok(());
+        }
+        let name_id = declaration_head(ast, id);
+        let name = ast.node(name_id);
+        if name_id == NONE || matches!(name.kind, NODE_OBJECT_BINDING_PATTERN | NODE_ARRAY_BINDING_PATTERN) {
+            return Ok(());
+        }
+        let symbol = bound.decl_symbols[id as usize];
+        let ty = if symbol == NONE && kind == NODE_PARAMETER {
+            self.conformance_parameter_types.get(id as usize).copied().unwrap_or(TY_UNRESOLVED)
+        } else {
+            let sym = bound.symbols.get(symbol as usize).ok_or(CheckError {
+                pos: name.data, reason: "missing declaration symbol in conformance observation",
+            })?;
+            let text = &bytes[sym.name_start as usize..sym.name_end as usize];
+            if bound.lookup(bytes, sym.scope_id, text) != Some(symbol) {
+                return Err(CheckError { pos: name.data, reason: "declaration lookup in conformance observation" });
+            }
+            if kind == NODE_FUNCTION_DECLARATION {
+                let fn_id = self.sym_fn_id[symbol as usize];
+                let function = self.functions.get(fn_id as usize).ok_or(CheckError {
+                    pos: name.data, reason: "missing function signature in conformance observation",
+                })?;
+                function.ret_ty
+            } else {
+                self.sym_types[symbol as usize]
+            }
+        };
+        let tag = self.tag_of_type(ty);
+        if tag < TAG_NUMBER || tag > TAG_CALLABLE
+            || ty >= TY_STRUCT_BASE && self.conformance_type_exclusions[(ty - TY_STRUCT_BASE) as usize]
+        {
+            return Err(CheckError { pos: name.data, reason: "unsupported declaration type in conformance observation" });
+        }
+        push_check_row(out, kind as u64, name.pos as u64, name.end as u64, tag as u64);
+        Ok(())
+    }
+}
