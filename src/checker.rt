@@ -73,7 +73,16 @@ const TY_RESOLVING: u32 = 14;
 const TY_ERROR: u32 = 15;
 const TY_TRUE: u32 = 16;
 const TY_FALSE: u32 = 17;
-const TY_STRUCT_BASE: u32 = 18;
+// String literal IDs shared by parsed string types and the result of typeof.
+const TY_LABEL_STRING: u32 = 18;
+const TY_LABEL_NUMBER: u32 = 19;
+const TY_LABEL_BOOLEAN: u32 = 20;
+const TY_LABEL_UNDEFINED: u32 = 21;
+const TY_LABEL_OBJECT: u32 = 22;
+const TY_LABEL_FUNCTION: u32 = 23;
+const TY_LABEL_SYMBOL: u32 = 24;
+const TY_LABEL_BIGINT: u32 = 25;
+const TY_STRUCT_BASE: u32 = 26;
 
 const STRUCT_OBJECT: u8 = 0;
 const STRUCT_ARRAY: u8 = 1;
@@ -457,7 +466,15 @@ fn is_assignable_prim(target: u32, source: u32) -> bool {
     if target == TY_BOOLEAN && (source == TY_TRUE || source == TY_FALSE) {
         return true;
     }
+    if target == TY_STRING && is_typeof_label(source) {
+        return true;
+    }
     false
+}
+
+#[inline]
+fn is_typeof_label(ty: u32) -> bool {
+    ty >= TY_LABEL_STRING && ty <= TY_LABEL_BIGINT
 }
 
 #[inline]
@@ -611,6 +628,9 @@ impl CheckedProgram {
         }
         if ty == TY_TRUE || ty == TY_FALSE {
             return TAG_BOOLEAN;
+        }
+        if is_typeof_label(ty) {
+            return TAG_STRING;
         }
         if ty >= TY_STRUCT_BASE {
             let idx = (ty - TY_STRUCT_BASE) as usize;
@@ -1031,6 +1051,7 @@ struct Checker<'a> {
     instance_args: Vec<u32>,
     instance_slots: Vec<u32>,
     instances: Vec<GenericInstance>,
+    typeof_type: u32,
     matched_buf: Vec<u8>,
     arg_nodes_buf: Vec<u32>,
     resolving_types: Vec<u32>,
@@ -1103,6 +1124,7 @@ impl<'a> Checker<'a> {
             instance_args: Vec::new(),
             instance_slots: Vec::new(),
             instances: Vec::new(),
+            typeof_type: TY_UNRESOLVED,
             matched_buf: Vec::new(),
             arg_nodes_buf: Vec::new(),
             resolving_types: Vec::new(),
@@ -1208,10 +1230,10 @@ impl<'a> Checker<'a> {
         if arm == target || (typeof_test && self.literal_base(arm) == target) {
             return true;
         }
-        if target == TY_NULL && loose {
+        if target == TY_NULL && loose && !typeof_test {
             return arm == TY_UNDEFINED || arm == TY_VOID;
         }
-        if target == TY_UNDEFINED && (arm == TY_VOID || (loose && arm == TY_NULL)) {
+        if target == TY_UNDEFINED && (arm == TY_VOID || (loose && !typeof_test && arm == TY_NULL)) {
             return true;
         }
         // The only non-primitive result we model for a typeof guard is "object".
@@ -1225,7 +1247,7 @@ impl<'a> Checker<'a> {
         }
         if ty == TY_UNKNOWN {
             let yes = if typeof_test && target == TY_NULL { TY_UNKNOWN }
-                else if loose && (target == TY_NULL || target == TY_UNDEFINED) {
+                else if loose && !typeof_test && (target == TY_NULL || target == TY_UNDEFINED) {
                     self.union_of(TY_NULL, TY_UNDEFINED)
                 } else { target };
             return (yes, ty);
@@ -1420,6 +1442,9 @@ impl<'a> Checker<'a> {
         if ty == TY_TRUE || ty == TY_FALSE {
             return TY_BOOLEAN;
         }
+        if is_typeof_label(ty) {
+            return TY_STRING;
+        }
         if ty >= TY_STRUCT_BASE {
             let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             if slot.kind == STRUCT_LITERAL {
@@ -1427,6 +1452,34 @@ impl<'a> Checker<'a> {
             }
         }
         ty
+    }
+
+    fn operator_family(&self, ty: u32) -> u32 {
+        if let Some((start, end)) = self.union_range(ty) {
+            let first = self.literal_base(self.union_arms[start]);
+            let mut i = start + 1;
+            while i < end {
+                if self.literal_base(self.union_arms[i]) != first {
+                    return ty;
+                }
+                i += 1;
+            }
+            return first;
+        }
+        self.literal_base(ty)
+    }
+
+    fn typeof_result(&mut self) -> u32 {
+        if self.typeof_type == TY_UNRESOLVED {
+            let start = self.union_scratch.len();
+            let mut label = TY_LABEL_STRING;
+            while label <= TY_LABEL_BIGINT {
+                self.union_scratch.push(label);
+                label += 1;
+            }
+            self.typeof_type = self.finish_union(start);
+        }
+        self.typeof_type
     }
 
     fn intern_literal(&mut self, node: u32) -> Result<u32, CheckError> {
@@ -1449,7 +1502,22 @@ impl<'a> Checker<'a> {
         let (key_lo, key_hi, hash) = if ty == TY_STRING {
             let start = n.data + 1;
             let end = n.end - 1;
-            (start, end, hash_bytes(&self.bytes[start as usize..end as usize]) as u32)
+            let value = &self.bytes[start as usize..end as usize];
+            let label = match value {
+                b"string" => TY_LABEL_STRING,
+                b"number" => TY_LABEL_NUMBER,
+                b"boolean" => TY_LABEL_BOOLEAN,
+                b"undefined" => TY_LABEL_UNDEFINED,
+                b"object" => TY_LABEL_OBJECT,
+                b"function" => TY_LABEL_FUNCTION,
+                b"symbol" => TY_LABEL_SYMBOL,
+                b"bigint" => TY_LABEL_BIGINT,
+                _ => TY_UNRESOLVED,
+            };
+            if label != TY_UNRESOLVED {
+                return Ok(label);
+            }
+            (start, end, hash_bytes(value) as u32)
         } else {
             let bytes = self.node_bytes(node);
             let mut value = 0u64;
@@ -4482,15 +4550,19 @@ impl<'a> Checker<'a> {
         Ok(target_obj)
     }
 
-    fn check_array_literal(&mut self, arr_id: u32) -> Result<u32, CheckError> {
+    fn check_array_literal(&mut self, arr_id: u32, elem_context: u32) -> Result<u32, CheckError> {
         let mut elem = self.ast.node(arr_id).first_child;
         if elem == NONE {
             return Ok(TY_EMPTY_ARRAY);
         }
-        let mut elem_ty = self.check_expr(elem)?;
-        elem = self.ast.node(elem).next_sibling;
+        let mut elem_ty = TY_NEVER;
         while elem != NONE {
-            let next_ty = self.check_expr(elem)?;
+            let next_ty = if elem_context == TY_UNRESOLVED {
+                self.check_expr(elem)?
+            } else {
+                let pos = self.ast.first_token_start(elem);
+                self.check_expr_assignable_to(elem, elem_context, pos, DIAG_NOT_ASSIGNABLE)?
+            };
             elem_ty = self.join_inferred(elem_ty, next_ty);
             elem = self.ast.node(elem).next_sibling;
         }
@@ -4530,6 +4602,7 @@ impl<'a> Checker<'a> {
         if ik == NODE_OBJECT_LITERAL_EXPRESSION || ik == NODE_ARRAY_LITERAL_EXPRESSION {
             if let Some((start, end)) = self.union_range(target) {
                 let mut selected = NONE;
+                let mut count = 0u32;
                 let mut i = start;
                 while i < end {
                     let arm = self.union_arms[i];
@@ -4539,22 +4612,39 @@ impl<'a> Checker<'a> {
                         self.is_struct_array(arm)
                     };
                     if matches {
-                        if selected != NONE {
-                            selected = NONE;
-                            break;
-                        }
+                        count += 1;
                         selected = arm;
                     }
                     i += 1;
                 }
-                if selected != NONE {
+                if count == 1 {
                     if ik == NODE_OBJECT_LITERAL_EXPRESSION {
                         return self.check_object_literal_against(inner_id, selected, diag_pos);
                     }
                     return self.check_array_literal_against(inner_id, selected);
                 }
-                if ik == NODE_OBJECT_LITERAL_EXPRESSION {
+                if count > 1 && ik == NODE_OBJECT_LITERAL_EXPRESSION {
                     return self.check_object_union_literal(inner_id, target, diag_pos, fallback_code);
+                }
+                if count > 1 {
+                    // Contextually check each element, then require a single array arm
+                    // to accept the resulting element union.
+                    let scratch = self.union_scratch.len();
+                    let mut i = start;
+                    while i < end {
+                        let arm = self.union_arms[i];
+                        if self.is_struct_array(arm) {
+                            self.push_union_arm(self.array_elem_type(arm));
+                        }
+                        i += 1;
+                    }
+                    let elem_context = self.finish_union(scratch);
+                    let before = self.diagnostics.len();
+                    let actual = self.check_array_literal(inner_id, elem_context)?;
+                    if self.diagnostics.len() == before {
+                        self.check_assignable(diag_pos, target, actual, fallback_code);
+                    }
+                    return Ok(actual);
                 }
             }
         }
@@ -4797,8 +4887,8 @@ impl<'a> Checker<'a> {
                 }
                 return Ok(TY_BOOLEAN);
             }
-            let left = self.literal_base(left);
-            let right = self.literal_base(right);
+            let left = self.operator_family(left);
+            let right = self.operator_family(right);
             if cat == 3 {
                 // `+`: fast path for the common numeric / string cases.
                 if left == TY_NUMBER && right == TY_NUMBER {
@@ -4934,12 +5024,12 @@ impl<'a> Checker<'a> {
                 let name = self.node_bytes(operand);
                 if let Some(sym) = self.bound.resolve(self.bytes, self.current_scope, name) {
                     if (self.bound.symbols[sym as usize].flags & SYMBOL_FUNCTION) != 0 {
-                        return Ok(TY_STRING);
+                        return Ok(self.typeof_result());
                     }
                 }
             }
             self.check_expr(n.first_child)?;
-            return Ok(TY_STRING);
+            return Ok(self.typeof_result());
         }
         if k == NODE_PARENTHESIZED_EXPRESSION {
             return self.check_expr(n.first_child);
@@ -4948,7 +5038,7 @@ impl<'a> Checker<'a> {
             return self.check_object_literal(id, TY_UNRESOLVED);
         }
         if k == NODE_ARRAY_LITERAL_EXPRESSION {
-            return self.check_array_literal(id);
+            return self.check_array_literal(id, TY_UNRESOLVED);
         }
         if k == NODE_PROPERTY_ACCESS_EXPRESSION {
             return self.check_property_access(id);
