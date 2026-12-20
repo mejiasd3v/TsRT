@@ -18,14 +18,19 @@ use crate::checker::{self, split_var_decl};
 use crate::parser::{
     self, Ast, NODE_ARRAY_BINDING_PATTERN, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARROW_FUNCTION,
     NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION,
-    NODE_BLOCK, NODE_BREAK_STATEMENT, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION, NODE_CONTINUE_STATEMENT,
+    NODE_BLOCK, NODE_BREAK_STATEMENT, NODE_CASE_CLAUSE, NODE_CLASS_DECLARATION, NODE_CLASS_EXPRESSION,
+    NODE_COMPUTED_PROPERTY_NAME, NODE_CONDITIONAL_EXPRESSION, NODE_CONSTRUCTOR, NODE_CONTINUE_STATEMENT,
+    NODE_DELETE_EXPRESSION,
     NODE_CALL_EXPRESSION, NODE_DO_STATEMENT, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
-    NODE_FLAG_TRAILING_COMMA, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
-    NODE_FUNCTION_DECLARATION, NODE_FUNCTION_EXPRESSION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
-    NODE_MODULE_DECLARATION, NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
+    NODE_FLAG_TRAILING_COMMA, NODE_FLAG_CLASS_FIELD_INITIALIZER, NODE_FLAG_NEW_ARGUMENTS,
+    NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT, NODE_FUNCTION_DECLARATION,
+    NODE_FUNCTION_EXPRESSION, NODE_GET_ACCESSOR, NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT,
+    NODE_INTERFACE_DECLARATION, NODE_MODULE_DECLARATION, NODE_NEW_EXPRESSION, NODE_NEW_TYPE_ARGUMENT_SHIFT,
+    NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
-    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TEMPLATE_EXPRESSION,
+    NODE_PROPERTY_DECLARATION, NODE_RETURN_STATEMENT, NODE_SEMICOLON_CLASS_ELEMENT, NODE_SET_ACCESSOR,
+    NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TEMPLATE_EXPRESSION,
     NODE_TYPE_ALIAS_DECLARATION,
     NODE_TYPE_ASSERTION_EXPRESSION, NODE_TYPE_PARAMETER, NODE_TYPEOF_EXPRESSION,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
@@ -38,6 +43,7 @@ use crate::scanner::{
 const INDENT_SIZE: u32 = 4;
 const PREC_UNARY: u8 = 17;
 const PREC_UPDATE: u8 = 18;
+const PREC_NEW_WITHOUT_ARGUMENTS: u8 = 19;
 const PREC_MEMBER: u8 = 21;
 const PREC_PRIMARY: u8 = 22;
 
@@ -437,7 +443,8 @@ fn is_erased_declaration(ast: &Ast, node: &parser::Node) -> bool {
     }
     node.kind == NODE_INTERFACE_DECLARATION || node.kind == NODE_TYPE_ALIAS_DECLARATION
         || (node.kind == NODE_FUNCTION_DECLARATION || node.kind == NODE_VARIABLE_STATEMENT
-            || node.kind == NODE_ENUM_DECLARATION) && is_ambient_declaration(ast, node)
+            || node.kind == NODE_ENUM_DECLARATION || node.kind == NODE_CLASS_DECLARATION)
+            && is_ambient_declaration(ast, node)
 }
 
 fn is_ambient_declaration(ast: &Ast, node: &parser::Node) -> bool {
@@ -1184,16 +1191,43 @@ impl<'a> Emitter<'a> {
         let callee_id = call_node.first_child;
         let grouped = self.needs_parentheses(callee_id, PREC_MEMBER);
         self.emit_grouped_expr(callee_id, grouped)?;
+        self.emit_invocation_arguments(call_node, call_node.data, true)
+    }
+
+    fn emit_new_expression(&mut self, n: parser::Node) -> Result<(), EmitError> {
+        let callee = n.first_child;
+        let callee_start = self.ast.first_token_start(callee);
+        self.w.write_str("new");
+        self.emit_inline_comments(n.data + 3, callee_start, true, false);
+        if !self.w.line_start {
+            self.w.write_space();
+        }
+        let value = self.emitted_value(callee);
+        let grouped = self.needs_parentheses(callee, PREC_MEMBER)
+            || value != callee && self.ast.node(value).kind == NODE_CALL_EXPRESSION;
+        self.emit_grouped_expr(callee, grouped)?;
+        let type_count = u32::from(n.flags >> NODE_NEW_TYPE_ARGUMENT_SHIFT);
+        self.emit_invocation_arguments(n, type_count, n.flags & NODE_FLAG_NEW_ARGUMENTS != 0)
+    }
+
+    fn emit_invocation_arguments(&mut self, n: parser::Node, type_count: u32, has_arguments: bool) -> Result<(), EmitError> {
+        let callee_id = n.first_child;
         let callee_end = self.ast.node(callee_id).end;
         let mut cur = self.ast.node(callee_id).next_sibling;
         let mut type_end = callee_end;
-        for _ in 0..call_node.data {
+        for _ in 0..type_count {
             let argument = self.ast.node(cur);
             type_end = argument.end;
             cur = argument.next_sibling;
         }
-        let rparen_pos = if call_node.end > 0 {
-            call_node.end - 1
+        if !has_arguments {
+            if type_count != 0 {
+                self.emit_erased_type_list_gap(callee_end, self.ast.node(callee_id).next_sibling, n.end)?;
+            }
+            return Ok(());
+        }
+        let rparen_pos = if n.end > 0 {
+            n.end - 1
         } else {
             callee_end
         };
@@ -1211,7 +1245,7 @@ impl<'a> Emitter<'a> {
                 });
             }
         };
-        if call_node.data != 0 {
+        if type_count != 0 {
             let first_type = self.ast.node(callee_id).next_sibling;
             self.emit_erased_type_list_gap(callee_end, first_type, lparen_pos)?;
         } else {
@@ -1315,9 +1349,10 @@ impl<'a> Emitter<'a> {
             }
             NODE_CONDITIONAL_EXPRESSION => parser::PREC_CONDITIONAL,
             NODE_ARROW_FUNCTION => parser::PREC_ASSIGNMENT,
+            NODE_NEW_EXPRESSION if n.flags & NODE_FLAG_NEW_ARGUMENTS == 0 => PREC_NEW_WITHOUT_ARGUMENTS,
             NODE_POSTFIX_UNARY_EXPRESSION => PREC_UPDATE,
             NODE_PREFIX_UNARY_EXPRESSION if parser::is_update_operator(n.flags) => PREC_UPDATE,
-            NODE_PREFIX_UNARY_EXPRESSION | NODE_TYPEOF_EXPRESSION => PREC_UNARY,
+            NODE_PREFIX_UNARY_EXPRESSION | NODE_TYPEOF_EXPRESSION | NODE_DELETE_EXPRESSION => PREC_UNARY,
             _ => PREC_PRIMARY,
         }
     }
@@ -1527,6 +1562,12 @@ impl<'a> Emitter<'a> {
         if k == NODE_ARROW_FUNCTION {
             return self.emit_arrow_function(n);
         }
+        if k == NODE_CLASS_EXPRESSION {
+            return self.emit_class(n);
+        }
+        if k == NODE_NEW_EXPRESSION {
+            return self.emit_new_expression(n);
+        }
         if k == NODE_TEMPLATE_EXPRESSION {
             return self.emit_template_expression(n.first_child);
         }
@@ -1606,9 +1647,10 @@ impl<'a> Emitter<'a> {
             let precedence = if parser::is_update_operator(op_kind) { PREC_UPDATE } else { PREC_UNARY };
             return self.emit_grouped_expr(operand, self.needs_parentheses(operand, precedence));
         }
-        if k == NODE_TYPEOF_EXPRESSION {
+        if k == NODE_TYPEOF_EXPRESSION || k == NODE_DELETE_EXPRESSION {
             let operand = n.first_child;
-            self.w.write_str("typeof");
+            let keyword = if k == NODE_TYPEOF_EXPRESSION { "typeof" } else { "delete" };
+            self.w.write_str(keyword);
             let start = self.ast.first_token_start(operand);
             self.emit_trailing_comments(n.data + 6, start);
             self.w.write_space();
@@ -1630,6 +1672,7 @@ impl<'a> Emitter<'a> {
             || k == Kind::FalseKeyword as u16
             || k == Kind::NullKeyword as u16
             || k == Kind::ThisKeyword as u16
+            || k == Kind::SuperKeyword as u16
             || k == Kind::StringLiteral as u16
             || k == Kind::NoSubstitutionTemplateLiteral as u16
             || k == Kind::Identifier as u16
@@ -1865,6 +1908,210 @@ impl<'a> Emitter<'a> {
         self.w.write_line();
         self.w.write_ascii('}');
         self.skip_comments_to(body_node.end);
+        Ok(())
+    }
+
+    fn emit_class(&mut self, class: parser::Node) -> Result<(), EmitError> {
+        let mut cur = self.ast.declaration_child(&class);
+        if self.ast.has_declaration_modifier(&class, Kind::ExportKeyword) {
+            self.w.write_str("export ");
+        }
+        self.w.write_str("class");
+        let mut header_end = class.data + 5;
+        if cur != NONE && self.ast.node(cur).kind == Kind::Identifier as u16 {
+            self.w.write_space();
+            self.w.write_str(self.node_text(cur));
+            let name = self.ast.node(cur);
+            header_end = name.end;
+            cur = name.next_sibling;
+        }
+        while cur != NONE && self.ast.node(cur).kind == NODE_TYPE_PARAMETER {
+            let parameter = self.ast.node(cur);
+            header_end = parameter.end;
+            self.skip_comments_to(header_end);
+            cur = parameter.next_sibling;
+        }
+        while cur != NONE && self.ast.node(cur).kind == NODE_HERITAGE_CLAUSE {
+            let clause = self.ast.node(cur);
+            let base = clause.first_child;
+            if clause.flags == Kind::ExtendsKeyword as u16 {
+                self.w.write_str(" extends ");
+                self.emit_expr(self.ast.node(base).first_child)?;
+            }
+            header_end = clause.end;
+            self.skip_comments_to(header_end);
+            cur = clause.next_sibling;
+        }
+        let close = class.end - 1;
+        let open = find_byte_outside_comments(self.bytes, header_end as usize, close as usize, b'{')
+            .ok_or(EmitError { pos: header_end, reason: "expected { in class" })? as u32;
+        self.emit_inline_comments(header_end, open, true, false);
+        self.w.write_str(" {");
+        self.w.write_line();
+        self.w.increase_indent();
+        let mut previous_end = open + 1;
+        while cur != NONE {
+            let member = self.ast.node(cur);
+            let next = member.next_sibling;
+            let next_start = if next == NONE { close } else { self.ast.first_token_start(next) };
+            self.emit_leading_comments(previous_end, self.ast.first_token_start(cur), false);
+            if self.emit_class_member(*member)? {
+                self.emit_trailing_comments(member.end, next_start);
+                self.w.write_line();
+            } else {
+                self.skip_comments_to(member.end);
+                self.skip_same_line_comments(member.end, next_start);
+            }
+            previous_end = member.end;
+            cur = next;
+        }
+        self.emit_leading_comments(previous_end, close, false);
+        self.w.decrease_indent();
+        self.w.write_ascii('}');
+        self.skip_comments_to(class.end);
+        Ok(())
+    }
+
+    fn emit_class_member(&mut self, member: parser::Node) -> Result<bool, EmitError> {
+        if member.kind == NODE_SEMICOLON_CLASS_ELEMENT {
+            self.w.write_ascii(';');
+            return Ok(true);
+        }
+        let mut name = member.first_child;
+        let mut is_static = false;
+        while name != NONE && parser::is_class_member_modifier(self.ast.node(name).kind) {
+            let modifier = self.ast.node(name);
+            if modifier.kind == Kind::AbstractKeyword as u16 || modifier.kind == Kind::DeclareKeyword as u16 {
+                return Ok(false);
+            }
+            is_static |= modifier.kind == Kind::StaticKeyword as u16;
+            name = modifier.next_sibling;
+        }
+        if member.kind == NODE_PROPERTY_DECLARATION {
+            if is_static {
+                self.w.write_str("static ");
+            }
+            self.emit_class_field(member, name)?;
+            return Ok(true);
+        }
+
+        let constructor = member.kind == NODE_CONSTRUCTOR;
+        let name_end = if constructor { member.data } else { self.ast.node(name).end };
+        let first = if constructor { name } else { self.ast.node(name).next_sibling };
+        let mut param = first;
+        let mut type_end = name_end;
+        if param != NONE && self.ast.node(param).kind == Kind::QuestionToken as u16 {
+            param = self.ast.node(param).next_sibling;
+        }
+        let first_type = param;
+        while param != NONE && self.ast.node(param).kind == NODE_TYPE_PARAMETER {
+            let ty = self.ast.node(param);
+            type_end = ty.end;
+            param = ty.next_sibling;
+        }
+        let mut result = param;
+        while result != NONE && self.ast.node(result).kind == NODE_PARAMETER {
+            result = self.ast.node(result).next_sibling;
+        }
+        if result == NONE {
+            return Ok(false);
+        }
+        let body = if self.ast.node(result).kind == NODE_BLOCK {
+            let block = result;
+            result = NONE;
+            block
+        } else {
+            self.ast.node(result).next_sibling
+        };
+        if body == NONE {
+            return Ok(false);
+        }
+        if is_static {
+            self.w.write_str("static ");
+        }
+        if constructor {
+            self.w.write_str("constructor");
+        } else {
+            if member.kind == NODE_GET_ACCESSOR {
+                self.w.write_str("get ");
+            } else if member.kind == NODE_SET_ACCESSOR {
+                self.w.write_str("set ");
+            }
+            self.emit_class_member_name(name)?;
+        }
+        let body_start = self.ast.first_token_start(body);
+        let limit = if result == NONE { body_start } else { self.ast.first_token_start(result) };
+        let lparen = find_byte_outside_comments(self.bytes, type_end as usize, limit as usize, b'(')
+            .ok_or(EmitError { pos: type_end, reason: "expected ( in class member" })? as u32;
+        if first_type != param {
+            self.emit_erased_type_list_gap(name_end, first_type, lparen)?;
+        } else {
+            self.emit_inline_comments(name_end, lparen, true, false);
+        }
+        self.emit_parameters(param, lparen, limit)?;
+        self.skip_comments_to(body_start);
+        self.w.write_space();
+        self.emit_block_body(body, false)?;
+        Ok(true)
+    }
+
+    fn emit_class_member_name(&mut self, id: u32) -> Result<(), EmitError> {
+        let n = self.ast.node(id);
+        if n.kind != NODE_COMPUTED_PROPERTY_NAME {
+            self.w.write_str(self.node_text(id));
+            return Ok(());
+        }
+        let key = n.first_child;
+        self.w.write_ascii('[');
+        self.emit_inline_comments(n.data + 1, self.ast.first_token_start(key), false, false);
+        self.emit_expr(key)?;
+        self.emit_inline_comments(self.ast.node(key).end, n.end - 1, true, false);
+        self.w.write_ascii(']');
+        Ok(())
+    }
+
+    fn emit_class_field(&mut self, member: parser::Node, name: u32) -> Result<(), EmitError> {
+        self.emit_class_member_name(name)?;
+        let n = self.ast.node(name);
+        let mut end = n.end;
+        let mut next = n.next_sibling;
+        if next != NONE {
+            let punctuation = self.ast.node(next);
+            if punctuation.kind == Kind::QuestionToken as u16 || punctuation.kind == Kind::ExclamationToken as u16 {
+                self.emit_inline_comments(end, punctuation.data, true, false);
+                end = punctuation.end;
+                next = punctuation.next_sibling;
+            }
+        }
+        if next != NONE {
+            let part = self.ast.node(next);
+            let initialized = member.flags & NODE_FLAG_CLASS_FIELD_INITIALIZER != 0;
+            if !initialized || part.next_sibling != NONE {
+                let colon = find_byte_outside_comments(self.bytes, end as usize, self.ast.first_token_start(next) as usize, b':')
+                    .ok_or(EmitError { pos: end, reason: "expected class field annotation" })? as u32;
+                self.emit_inline_comments(end, colon, true, false);
+                end = part.end;
+                self.skip_comments_to(end);
+                next = part.next_sibling;
+            }
+            if initialized {
+                let start = self.ast.first_token_start(next);
+                let equals = find_byte_outside_comments(self.bytes, end as usize, start as usize, b'=')
+                    .ok_or(EmitError { pos: end, reason: "expected class field initializer" })? as u32;
+                self.emit_inline_comments(end, equals, true, false);
+                self.w.write_str(" =");
+                self.emit_inline_comments(equals + 1, start, true, false);
+                if !self.w.line_start {
+                    self.w.write_space();
+                }
+                self.emit_expr(next)?;
+                end = self.ast.node(next).end;
+            }
+        }
+        if self.bytes[(member.end - 1) as usize] == b';' {
+            self.emit_inline_comments(end, member.end - 1, true, false);
+        }
+        self.w.write_ascii(';');
         Ok(())
     }
 
@@ -2530,7 +2777,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         let sn = *self.ast.node(stmt_id);
         let kind = sn.kind;
-        if self.ast.has_declaration_modifier(&sn, Kind::ExportKeyword) {
+        if kind != NODE_CLASS_DECLARATION && self.ast.has_declaration_modifier(&sn, Kind::ExportKeyword) {
             return Err(EmitError { pos: sn.data, reason: "external module emission" });
         }
         if kind == NODE_ENUM_DECLARATION && self.ast.has_declaration_modifier(&sn, Kind::ConstKeyword)
@@ -2555,7 +2802,9 @@ impl<'a> Emitter<'a> {
         let stmt_start = self.ast.first_token_start(stmt_id);
         self.emit_leading_comments(prev_end, stmt_start, single_line_container);
 
-        if kind == NODE_FUNCTION_DECLARATION {
+        if kind == NODE_CLASS_DECLARATION {
+            self.emit_class(sn)?;
+        } else if kind == NODE_FUNCTION_DECLARATION {
             self.emit_function(stmt_id)?;
         } else if kind == NODE_VARIABLE_STATEMENT {
             self.emit_variable_statement(stmt_id)?;
@@ -2574,6 +2823,7 @@ impl<'a> Emitter<'a> {
             let grouped = may_erase_prefix && (
                 self.starts_with_expression_kind(sn.first_child, NODE_OBJECT_LITERAL_EXPRESSION)
                     || self.starts_with_expression_kind(sn.first_child, NODE_FUNCTION_EXPRESSION)
+                    || self.starts_with_expression_kind(sn.first_child, NODE_CLASS_EXPRESSION)
             );
             if grouped {
                 self.w.write_ascii('(');
@@ -2635,6 +2885,17 @@ impl<'a> Emitter<'a> {
         self.emit_shebang();
         let root_node = *self.ast.node(self.ast.root);
         let mut stmt = root_node.first_child;
+        let mut external = false;
+        let mut value_export = false;
+        let mut scan = stmt;
+        while scan != NONE {
+            let n = self.ast.node(scan);
+            if n.kind == NODE_CLASS_DECLARATION && self.ast.has_declaration_modifier(n, Kind::ExportKeyword) {
+                external = true;
+                value_export |= !is_ambient_declaration(self.ast, n);
+            }
+            scan = n.next_sibling;
+        }
         let first_is_use_strict = stmt != NONE
             && self.ast.node(stmt).kind != Kind::EndOfFile as u16
             && is_use_strict_directive(self.source, self.ast, stmt);
@@ -2651,7 +2912,7 @@ impl<'a> Emitter<'a> {
             };
             self.emit_statement(stmt, self.last_comment_pos, next_tok_pos, false)?;
             stmt = next;
-        } else {
+        } else if !external {
             self.w.write_str("\"use strict\";");
             self.w.write_line();
             if stmt != NONE && is_erased_declaration(self.ast, self.ast.node(stmt)) {
@@ -2696,6 +2957,10 @@ impl<'a> Emitter<'a> {
         // Emit any trailing/EOF comments after the last statement (or comment-only files).
         let eof_pos = self.bytes.len() as u32;
         self.emit_leading_comments(self.last_comment_pos, eof_pos, false);
+        if external && !value_export {
+            self.w.write_line();
+            self.w.write_str("export {};");
+        }
         // Ensure trailing LF if file only ended with a comment without newline.
         if !self.w.line_start {
             self.w.write_line();
