@@ -1630,21 +1630,30 @@ impl<'a> Parser<'a> {
         if !self.parse_expected(Kind::ExtendsKeyword, "expected extends") {
             return NONE;
         }
-        let base_pos = self.node_pos();
-        let base_name = self.parse_binding_identifier();
-        if self.error.is_some() {
-            return NONE;
+        let mut first = NONE;
+        let mut last = NONE;
+        loop {
+            let base_pos = self.node_pos();
+            let base_name = self.parse_binding_identifier();
+            if self.error.is_some() {
+                return NONE;
+            }
+            // TSRS lowers identifier and qualified bases to TypeReference.
+            let base = self.parse_type_reference_rest(base_pos, base_name, true);
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.link_child(&mut first, &mut last, base);
+            let comma = self.token_start();
+            if !self.parse_optional(Kind::CommaToken) {
+                break;
+            }
+            if self.token == Kind::OpenBraceToken {
+                return self.set_error(comma, "trailing comma in interface extends list");
+            }
+            self.require_type_semantics(comma, "multiple interface bases");
         }
-        // TSRS lowers identifier bases to TypeReference.
-        let base_ref = self.parse_type_reference_rest(base_pos, base_name, true);
-        if self.error.is_some() {
-            return NONE;
-        }
-        if self.token == Kind::CommaToken {
-            return self.set_error(self.token_start(), "multiple interface bases");
-        }
-        let base_end = self.node_pos();
-        self.alloc_node(NODE_HERITAGE_CLAUSE, 0, clause_pos, base_end, base_ref, extends_start)
+        self.alloc_node(NODE_HERITAGE_CLAUSE, 0, clause_pos, self.node_pos(), first, extends_start)
     }
 
     fn parse_type_alias_declaration(&mut self, modifiers: DeclarationModifiers) -> u32 {
