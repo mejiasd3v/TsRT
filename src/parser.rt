@@ -948,7 +948,9 @@ impl<'a> Parser<'a> {
         }
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "type operator");
+        if operator != Kind::KeyOfKeyword {
+            self.require_type_semantics(start, "type operator");
+        }
         self.next_token();
         let child = self.parse_type_operator_or_higher(allow_conditional);
         if self.error.is_some() {
@@ -1008,7 +1010,6 @@ impl<'a> Parser<'a> {
             let (kind, data) = if self.token == Kind::CloseBracketToken {
                 (NODE_ARRAY_TYPE, 0)
             } else {
-                self.require_type_semantics(bracket, "indexed access type");
                 let index = self.parse_type();
                 if self.error.is_some() {
                     return NONE;
@@ -1081,10 +1082,12 @@ impl<'a> Parser<'a> {
             }
             Kind::MinusToken => {
                 let minus = self.token_start();
-                self.require_type_semantics(minus, "negative literal type");
                 self.next_token();
                 if self.token != Kind::NumericLiteral && self.token != Kind::BigIntLiteral {
                     return self.set_error(self.token_start(), "expected numeric literal");
+                }
+                if self.token == Kind::BigIntLiteral {
+                    self.require_type_semantics(minus, "negative literal type");
                 }
                 let magnitude = self.parse_literal();
                 if self.error.is_some() {

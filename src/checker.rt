@@ -26,13 +26,13 @@ use crate::parser::{
     NODE_BREAK_STATEMENT, NODE_CALL_EXPRESSION, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION, NODE_DEFAULT_CLAUSE,
     NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
-    NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
+    NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INDEXED_ACCESS_TYPE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
     NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
     NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
-    NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
+    NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::{
@@ -103,6 +103,8 @@ const STRUCT_BOXED: u8 = 7;
 const STRUCT_OVERLOAD: u8 = 8;
 const STRUCT_INTERSECTION: u8 = 9;
 const STRUCT_ENUM_MEMBER: u8 = 10;
+const STRUCT_KEYOF: u8 = 11;
+const STRUCT_INDEXED_ACCESS: u8 = 12;
 const METHOD_CALLABLE: u32 = 1 << 31;
 const REST_PARAMETER: u32 = 1 << 30;
 const OPTIONAL_PARAMETER_SHIFT: u32 = 16;
@@ -192,6 +194,8 @@ pub const DIAG_TUPLE_INDEX_OUT_OF_BOUNDS: u32 = 2493;
 pub const DIAG_TUPLE_INDEX_NEGATIVE: u32 = 2514;
 pub const DIAG_THIS_TYPE_OUTSIDE_MEMBER: u32 = 2526;
 pub const DIAG_CANNOT_USE_AS_INDEX: u32 = 2538;
+const DIAG_TYPE_CANNOT_INDEX: u32 = 2536;
+const DIAG_NO_MATCHING_INDEX_SIGNATURE: u32 = 2537;
 pub const DIAG_OBJECT_POSSIBLY_NULL: u32 = 2531;
 pub const DIAG_OBJECT_POSSIBLY_UNDEFINED: u32 = 2532;
 pub const DIAG_OBJECT_POSSIBLY_NULL_OR_UNDEFINED: u32 = 2533;
@@ -649,6 +653,8 @@ fn is_type_node_kind(kind: u16) -> bool {
         || kind == NODE_TUPLE_TYPE
         || kind == NODE_UNION_TYPE
         || kind == NODE_INTERSECTION_TYPE
+        || kind == NODE_INDEXED_ACCESS_TYPE
+        || kind == NODE_TYPE_OPERATOR
         || kind == NODE_PARENTHESIZED_TYPE
         || kind == NODE_FUNCTION_TYPE
         || kind == NODE_LITERAL_TYPE
@@ -1440,7 +1446,7 @@ fn numeric_property_value(bytes: &[u8]) -> Option<u64> {
     if value <= MAX_SAFE_INTEGER { Some(value) } else { None }
 }
 
-fn decimal_property_name(mut value: u64, buf: &mut [u8; 16]) -> &[u8] {
+fn decimal_property_name(mut value: u64, buf: &mut [u8]) -> &[u8] {
     let mut i = buf.len() - 1;
     buf[i] = b'0' + (value % 10) as u8;
     value /= 10;
@@ -1450,6 +1456,17 @@ fn decimal_property_name(mut value: u64, buf: &mut [u8; 16]) -> &[u8] {
         value /= 10;
     }
     &buf[i..]
+}
+
+fn signed_property_name(value: i64, storage: &mut [u8; 17]) -> &[u8] {
+    let digits = decimal_property_name(value.unsigned_abs(), &mut storage[1..]).len();
+    let start = storage.len() - digits;
+    if value < 0 {
+        storage[start - 1] = b'-';
+        &storage[start - 1..]
+    } else {
+        &storage[start..]
+    }
 }
 
 fn numeric_property_position(name: &[u8]) -> Option<usize> {
@@ -1534,6 +1551,7 @@ struct Checker<'a> {
     bindings: Vec<TypeBinding>,
     instance_args: Vec<u32>,
     has_generic_clauses: bool,
+    has_indexed_types: bool,
     checking_type_default: u32,
     instance_slots: Vec<u32>,
     instances: Vec<GenericInstance>,
@@ -1636,6 +1654,7 @@ impl<'a> Checker<'a> {
             bindings: Vec::new(),
             instance_args: Vec::new(),
             has_generic_clauses: false,
+            has_indexed_types: false,
             checking_type_default: TY_UNRESOLVED,
             instance_slots: Vec::new(),
             instances: Vec::new(),
@@ -2135,58 +2154,144 @@ impl<'a> Checker<'a> {
 
     fn intern_literal(&mut self, node: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(node);
-        let ty = if n.kind == Kind::StringLiteral as u16 {
+        if n.kind == Kind::NumericLiteral as u16 || n.kind == NODE_PREFIX_UNARY_EXPRESSION {
+            let value = self.numeric_literal_number(node).ok_or(CheckError {
+                pos: n.data,
+                reason: "unsupported numeric literal type",
+            })?;
+            return Ok(self.intern_number_literal(value));
+        }
+        if n.kind == Kind::StringLiteral as u16 {
             self.validate_string(node)?;
             if (n.flags as u32 & FLAG_CONTAINS_ESCAPE) != 0 {
                 return Err(CheckError { pos: n.data, reason: "escaped string literal type" });
             }
-            TY_STRING
-        } else if n.kind == Kind::NumericLiteral as u16 {
-            TY_NUMBER
+            Ok(self.intern_string_range(n.data + 1, n.end - 1))
         } else if n.kind == Kind::TrueKeyword as u16 {
-            return Ok(TY_TRUE);
+            Ok(TY_TRUE)
         } else if n.kind == Kind::FalseKeyword as u16 {
-            return Ok(TY_FALSE);
+            Ok(TY_FALSE)
         } else {
-            return Err(CheckError { pos: n.data, reason: "literal type" });
+            Err(CheckError { pos: n.data, reason: "literal type" })
+        }
+    }
+
+    fn intern_string_range(&mut self, start: u32, end: u32) -> u32 {
+        let value = &self.bytes[start as usize..end as usize];
+        let label = match value {
+            b"string" => TY_LABEL_STRING,
+            b"number" => TY_LABEL_NUMBER,
+            b"boolean" => TY_LABEL_BOOLEAN,
+            b"undefined" => TY_LABEL_UNDEFINED,
+            b"object" => TY_LABEL_OBJECT,
+            b"function" => TY_LABEL_FUNCTION,
+            b"symbol" => TY_LABEL_SYMBOL,
+            b"bigint" => TY_LABEL_BIGINT,
+            _ => TY_UNRESOLVED,
         };
-        let (key_lo, key_hi, hash) = if ty == TY_STRING {
-            let start = n.data + 1;
-            let end = n.end - 1;
-            let value = &self.bytes[start as usize..end as usize];
-            let label = match value {
-                b"string" => TY_LABEL_STRING,
-                b"number" => TY_LABEL_NUMBER,
-                b"boolean" => TY_LABEL_BOOLEAN,
-                b"undefined" => TY_LABEL_UNDEFINED,
-                b"object" => TY_LABEL_OBJECT,
-                b"function" => TY_LABEL_FUNCTION,
-                b"symbol" => TY_LABEL_SYMBOL,
-                b"bigint" => TY_LABEL_BIGINT,
-                _ => TY_UNRESOLVED,
-            };
-            if label != TY_UNRESOLVED {
-                return Ok(label);
-            }
-            (start, end, hash_bytes(value) as u32)
+        if label != TY_UNRESOLVED {
+            label
         } else {
-            let bytes = self.node_bytes(node);
-            let mut value = 0u64;
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let digit = bytes[i];
-                if digit < b'0' || digit > b'9' || value > 900719925474099 {
-                    return Err(CheckError { pos: n.data, reason: "numeric literal type outside supported integer range" });
-                }
-                value = value * 10 + (digit - b'0') as u64;
-                i += 1;
+            self.intern_literal_key(TY_STRING, start, end, hash_bytes(value) as u32)
+        }
+    }
+
+    fn string_literal_bytes(&self, ty: u32) -> Option<&'a [u8]> {
+        if is_typeof_label(ty) {
+            return Some(match ty {
+                TY_LABEL_STRING => b"string",
+                TY_LABEL_NUMBER => b"number",
+                TY_LABEL_BOOLEAN => b"boolean",
+                TY_LABEL_UNDEFINED => b"undefined",
+                TY_LABEL_OBJECT => b"object",
+                TY_LABEL_FUNCTION => b"function",
+                TY_LABEL_SYMBOL => b"symbol",
+                _ => b"bigint",
+            });
+        }
+        if ty >= TY_STRUCT_BASE {
+            let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_LITERAL && slot.table_mask == TY_STRING {
+                return Some(&self.bytes[slot.prop_start as usize..slot.prop_count as usize]);
             }
-            if value > 9007199254740991 {
-                return Err(CheckError { pos: n.data, reason: "numeric literal type outside supported integer range" });
-            }
-            (value as u32, (value >> 32) as u32, (value ^ (value >> 32)) as u32)
+        }
+        None
+    }
+
+    fn deferred_index_type(&mut self, kind: u8, object: u32, key: u32, pos: u32) -> u32 {
+        let scratch = self.tuple_scratch.len();
+        self.tuple_scratch.push(object);
+        if kind == STRUCT_INDEXED_ACCESS {
+            self.tuple_scratch.push(key);
+        }
+        let hash = (object ^ u32::from(kind)).wrapping_mul(0x9E3779B1) ^ key;
+        let result = self.intern_type_list(kind, scratch, self.tuple_scratch.len(), hash, 0, pos);
+        self.tuple_scratch.truncate(scratch);
+        self.has_indexed_types = true;
+        result
+    }
+
+    fn index_type_parts(&self, ty: u32, kind: u8) -> Option<(u32, u32, u32)> {
+        if ty < TY_STRUCT_BASE {
+            return None;
+        }
+        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        if slot.kind != kind {
+            return None;
+        }
+        let object = self.type_list[slot.prop_start as usize];
+        let key = if kind == STRUCT_INDEXED_ACCESS { self.type_list[slot.prop_start as usize + 1] } else { TY_UNRESOLVED };
+        Some((object, key, slot.type_sym_id))
+    }
+
+    fn numeric_literal_number(&self, id: u32) -> Option<f64> {
+        let node = self.ast.node(id);
+        let (operand, negate) = if node.kind == NODE_PREFIX_UNARY_EXPRESSION
+            && (node.flags == Kind::PlusToken as u16 || node.flags == Kind::MinusToken as u16)
+        {
+            (node.first_child, node.flags == Kind::MinusToken as u16)
+        } else {
+            (id, false)
         };
-        Ok(self.intern_literal_key(ty, key_lo, key_hi, hash))
+        let token = self.ast.node(operand);
+        if token.kind != Kind::NumericLiteral as u16
+            || token.flags as u32 & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO) != 0
+        {
+            return None;
+        }
+        let text = self.node_bytes(operand);
+        let value = if text.len() >= 3 && text[0] == b'0'
+            && matches!(text[1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+        {
+            numeric_property_value(text)? as f64
+        } else if text.contains(&b'_') {
+            let cleaned: Vec<u8> = text.iter().copied().filter(|&ch| ch != b'_').collect();
+            std::str::from_utf8(&cleaned).ok()?.parse::<f64>().ok()?
+        } else {
+            std::str::from_utf8(text).ok()?.parse::<f64>().ok()?
+        };
+        if !value.is_finite() {
+            return None;
+        }
+        Some(if negate { -value } else { value })
+    }
+
+    fn intern_number_literal(&mut self, value: f64) -> u32 {
+        // TypeScript treats -0 and 0 as the same literal type.
+        let bits = if value == 0.0 { 0 } else { value.to_bits() };
+        let low = bits as u32;
+        let high = (bits >> 32) as u32;
+        self.intern_literal_key(TY_NUMBER, low, high, low ^ high)
+    }
+
+    fn number_literal_value(&self, ty: u32) -> Option<f64> {
+        if ty >= TY_STRUCT_BASE {
+            let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_LITERAL && slot.table_mask == TY_NUMBER {
+                return Some(f64::from_bits(((slot.prop_count as u64) << 32) | slot.prop_start as u64));
+            }
+        }
+        None
     }
 
     fn intern_literal_key(&mut self, ty: u32, key_lo: u32, key_hi: u32, hash: u32) -> u32 {
@@ -2257,6 +2362,7 @@ impl<'a> Checker<'a> {
         }
         if kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
             || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
+            || (kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(id).is_some())
         {
             return self.intern_literal(id);
         }
@@ -2549,7 +2655,7 @@ impl<'a> Checker<'a> {
     fn finish_tuple(&mut self, start: usize) -> u32 {
         let end = self.tuple_scratch.len();
         let length = (end - start) as u32;
-        let length_ty = self.intern_literal_key(TY_NUMBER, length, 0, length);
+        let length_ty = self.intern_number_literal(length as f64);
         let mut hash = 0x0732c631u32;
         let mut i = start;
         while i < end {
@@ -3427,6 +3533,17 @@ impl<'a> Checker<'a> {
         if sa.kind == STRUCT_TYPE_PARAMETER {
             return self.same_type_parameter(a, b);
         }
+        if sa.kind == STRUCT_KEYOF || sa.kind == STRUCT_INDEXED_ACCESS {
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return false;
+            }
+            self.struct_depth += 1;
+            let result = (0..sa.prop_count as usize).all(|i| self.types_structurally_equal(
+                self.type_list[sa.prop_start as usize + i], self.type_list[sb.prop_start as usize + i],
+            ));
+            self.struct_depth -= 1;
+            return result;
+        }
         if sa.kind == STRUCT_LITERAL || sa.kind == STRUCT_BOXED || sa.kind == STRUCT_ENUM_MEMBER {
             return false;
         }
@@ -3620,6 +3737,11 @@ impl<'a> Checker<'a> {
             }
             if let Some(from) = from {
                 return self.is_assignable(target, from.prop_start);
+            }
+        }
+        if self.has_indexed_types {
+            if let Some(result) = self.index_type_assignable(target, source) {
+                return result;
             }
         }
         if self.has_intersections {
@@ -3826,6 +3948,70 @@ impl<'a> Checker<'a> {
                 && self.struct_types[(source_object - TY_STRUCT_BASE) as usize].prop_count == 0));
         }
         false
+    }
+
+    fn index_type_assignable(&mut self, target: u32, source: u32) -> Option<bool> {
+        let target_keyof = self.index_type_parts(target, STRUCT_KEYOF);
+        let source_keyof = self.index_type_parts(source, STRUCT_KEYOF);
+        let target_access = self.index_type_parts(target, STRUCT_INDEXED_ACCESS);
+        let source_access = self.index_type_parts(source, STRUCT_INDEXED_ACCESS);
+        if target_keyof.is_none() && source_keyof.is_none() && target_access.is_none() && source_access.is_none() {
+            return None;
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Some(false);
+        }
+        if self.types_structurally_equal(target, source) {
+            return Some(true);
+        }
+        self.struct_depth += 1;
+        let result = if let (Some((to, _, _)), Some((from, _, _))) = (target_keyof, source_keyof) {
+            self.is_assignable(from, to)
+        } else if let Some((object, _, pos)) = target_keyof {
+            let key_bound = self.type_parameter_constraint(source);
+            if key_bound != TY_UNRESOLVED {
+                self.is_assignable(target, key_bound)
+            } else if source_access.is_none() && !self.is_type_parameter(source)
+                && self.effective_constraint(object) != object
+            {
+                let constraint = self.effective_constraint(object);
+                self.keyof_type(constraint, pos, 0).ok().is_some_and(|keys| self.is_assignable(keys, source))
+            } else {
+                false
+            }
+        } else if source_keyof.is_some() {
+            let keys = self.property_key_type();
+            self.is_assignable(target, keys)
+        } else if let Some((object, key, _)) = source_access {
+            let key = self.effective_constraint(key);
+            let object = self.effective_constraint(object);
+            if self.is_type_parameter(object) || self.is_type_parameter(key) || target_access.is_some() {
+                false
+            } else {
+                self.indexed_upper_bound(object, key).is_some_and(|ty| self.is_assignable(target, ty))
+            }
+        } else {
+            false
+        };
+        self.struct_depth -= 1;
+        Some(result)
+    }
+
+    fn indexed_upper_bound(&mut self, object: u32, key: u32) -> Option<u32> {
+        if let Some((start, end)) = self.union_range(key) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let part = self.type_list[i];
+                if let Some(ty) = self.lookup_indexed_type(object, part, 0).ok().flatten() {
+                    self.push_union_arm(ty);
+                } else {
+                    self.union_scratch.truncate(scratch);
+                    return None;
+                }
+            }
+            return Some(self.finish_union(scratch));
+        }
+        self.lookup_indexed_type(object, key, 0).ok().flatten()
     }
 
     fn satisfies_index_signatures(&mut self, want: [IndexSignature; 2], source: u32) -> bool {
@@ -4369,7 +4555,8 @@ impl<'a> Checker<'a> {
                     pending.extend(self.props[first..first + slot.prop_count as usize].iter().map(|property| property.ty));
                     pending.extend(self.indexes(ty).iter().filter(|index| index.node != NONE).map(|index| index.ty));
                 }
-                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_OVERLOAD => {
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_OVERLOAD
+                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => {
                     let first = slot.prop_start as usize;
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
                     if slot.kind == STRUCT_CALLABLE {
@@ -4481,6 +4668,12 @@ impl<'a> Checker<'a> {
                     let bound = self.substitute_type(bound, start, pos, 0)?;
                     if !self.is_assignable(bound, binding.argument) {
                         self.error_at(self.ast.first_token_start(written), DIAG_TYPE_ARGUMENT_CONSTRAINT);
+                        if self.has_indexed_types {
+                            let parameter = self.struct_types[(binding.parameter - TY_STRUCT_BASE) as usize];
+                            if self.index_type_parts(parameter.prop_start, STRUCT_KEYOF).is_some() {
+                                self.bindings[i].argument = TY_ERROR;
+                            }
+                        }
                     }
                 }
                 if i < defaults_start {
@@ -4593,6 +4786,16 @@ impl<'a> Checker<'a> {
                 i += 1;
             }
             return Ok(ty);
+        }
+        if slot.kind == STRUCT_KEYOF || slot.kind == STRUCT_INDEXED_ACCESS {
+            let (object, key, _) = self.index_type_parts(ty, slot.kind).unwrap();
+            let actual_object = self.substitute_type(object, start, pos, depth + 1)?;
+            if slot.kind == STRUCT_KEYOF {
+                return if actual_object == object { Ok(ty) } else { self.keyof_type(actual_object, pos, depth + 1) };
+            }
+            let actual_key = self.substitute_type(key, start, pos, depth + 1)?;
+            return if actual_object == object && actual_key == key { Ok(ty) }
+                else { self.indexed_type_set(actual_object, actual_key, pos, pos, depth + 1) };
         }
         if slot.kind == STRUCT_ARRAY {
             let elem = self.substitute_type(slot.prop_start, start, pos, depth + 1)?;
@@ -4833,6 +5036,241 @@ impl<'a> Checker<'a> {
         Ok(None)
     }
 
+    fn indexed_type_set(&mut self, object: u32, key: u32, pos: u32, key_pos: u32, depth: u32) -> Result<u32, CheckError> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "indexed type nesting depth exceeded" });
+        }
+        if object == TY_ERROR || key == TY_ERROR {
+            return Ok(TY_ERROR);
+        }
+        if key == TY_NEVER {
+            return Ok(TY_NEVER);
+        }
+        if self.is_type_parameter(object) || self.is_type_parameter(key)
+            || self.index_type_parts(key, STRUCT_KEYOF).is_some()
+            || self.index_type_parts(key, STRUCT_INDEXED_ACCESS).is_some()
+            || self.index_type_parts(object, STRUCT_INDEXED_ACCESS).is_some()
+        {
+            return self.deferred_indexed_access(object, key, pos, depth);
+        }
+        let keys = self.property_key_type();
+        if !self.is_assignable(keys, key) {
+            self.error_at(key_pos, DIAG_CANNOT_USE_AS_INDEX);
+            return Ok(TY_ERROR);
+        }
+        if object == TY_ANY {
+            return Ok(TY_ANY);
+        }
+        if let Some((start, end)) = self.union_range(key) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let result = self.indexed_type_set(object, self.type_list[i], pos, key_pos, depth + 1)?;
+                self.push_union_arm(result);
+            }
+            return Ok(self.finish_union(scratch));
+        }
+        let diagnostic = match self.lookup_indexed_type(object, key, depth) {
+            Ok(Some(ty)) => return Ok(ty),
+            Err(Some(code)) => code,
+            Err(None) => return Err(CheckError { pos, reason: "indexed lookup on unfinished or deeply nested type" }),
+            Ok(None) if key == TY_STRING || key == TY_NUMBER => DIAG_NO_MATCHING_INDEX_SIGNATURE,
+            Ok(None) if key == TY_ANY || key == TY_SYMBOL => DIAG_CANNOT_USE_AS_INDEX,
+            Ok(None) => DIAG_PROPERTY_MISSING_ON_TYPE,
+        };
+        self.error_at(key_pos, diagnostic);
+        Ok(TY_ERROR)
+    }
+
+    fn lookup_indexed_type(&mut self, object: u32, key: u32, depth: u32) -> Result<Option<u32>, Option<u32>> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(None);
+        }
+        if let Some((start, end)) = self.union_range(object) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let arm = self.type_list[i];
+                match self.lookup_indexed_type(arm, key, depth + 1) {
+                    Ok(Some(ty)) => self.push_union_arm(ty),
+                    Ok(None) | Err(Some(_)) => {
+                        self.union_scratch.truncate(scratch);
+                        return Ok(None);
+                    }
+                    Err(None) => return Err(None),
+                }
+            }
+            return Ok(Some(self.finish_union(scratch)));
+        }
+        if object == TY_ANY || object == TY_ERROR {
+            return Ok(Some(object));
+        }
+        if object == TY_NEVER && (key == TY_NUMBER || key == TY_STRING) {
+            return Ok(Some(TY_NEVER));
+        }
+        if self.is_struct_object(object) && self.struct_types[(object - TY_STRUCT_BASE) as usize].table_offset == NONE {
+            return Err(None);
+        }
+        let key = self.enum_member_type(key).map_or(key, |member| member.prop_start);
+        let mut storage = [0; 17];
+        let fraction;
+        let name = if let Some(text) = self.string_literal_bytes(key) {
+            Some(text)
+        } else if let Some(value) = self.number_literal_value(key) {
+            if let Some(integer) = self.enum_number(key) {
+                Some(signed_property_name(integer, &mut storage))
+            } else {
+                fraction = value.to_string();
+                Some(fraction.as_bytes())
+            }
+        } else {
+            None
+        };
+        if let Some(name) = name {
+            if let Some((ty, _)) = self.lookup_prop_on_type(object, name, hash_bytes(name)) {
+                return Ok(Some(if self.has_receiver_methods { self.member_with_receiver(ty, object) } else { ty }));
+            }
+        }
+        let numeric = key == TY_NUMBER || self.number_literal_value(key).is_some()
+            || name.is_some_and(is_numeric_property_name);
+        if let Some((start, end)) = self.tuple_range(object) {
+            if numeric {
+                let position = if key == TY_NUMBER {
+                    TupleIndex::Numeric
+                } else if let Some(value) = self.number_literal_value(key) {
+                    tuple_numeric_index(value)
+                } else {
+                    tuple_index_number(name.unwrap(), false)
+                };
+                return match position {
+                    TupleIndex::Position(i) if (i as usize) < end - start => Ok(Some(self.type_list[start + i as usize])),
+                    TupleIndex::Numeric => Ok(self.read_array_element(object)),
+                    TupleIndex::Negative => Err(Some(DIAG_TUPLE_INDEX_NEGATIVE)),
+                    TupleIndex::Missing | TupleIndex::Position(_) => Err(Some(DIAG_TUPLE_INDEX_OUT_OF_BOUNDS)),
+                    TupleIndex::NonNumeric => Ok(None),
+                };
+            }
+        }
+        if numeric {
+            if let Some(elem) = self.read_array_element(object) {
+                return Ok(Some(elem));
+            }
+            if self.literal_base(object) == TY_STRING {
+                return Ok(Some(TY_STRING));
+            }
+        }
+        let indexes = self.indexes(object);
+        if key == TY_ANY {
+            return Ok((indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE
+                || self.read_array_element(object).is_some()).then_some(TY_ANY));
+        }
+        if let Some(name) = name {
+            let index = self.index_for_name(indexes, name);
+            return Ok((index.node != NONE).then_some(index.ty));
+        }
+        if key == TY_NUMBER || key == TY_STRING {
+            let kind = if key == TY_NUMBER && indexes[NUMBER_INDEX].node != NONE { NUMBER_INDEX } else { STRING_INDEX };
+            return Ok((indexes[kind].node != NONE).then_some(indexes[kind].ty));
+        }
+        Ok(None)
+    }
+
+    fn deferred_indexed_access(&mut self, object: u32, key: u32, pos: u32, depth: u32) -> Result<u32, CheckError> {
+        let property_keys = self.keyof_type(object, pos, depth + 1)?;
+        if self.is_assignable(property_keys, key) {
+            if object == TY_ANY {
+                return Ok(TY_ANY);
+            }
+            return Ok(self.deferred_index_type(STRUCT_INDEXED_ACCESS, object, key, pos));
+        }
+        self.error_at(pos, DIAG_TYPE_CANNOT_INDEX);
+        Ok(TY_ERROR)
+    }
+
+    fn keyof_type(&mut self, ty: u32, pos: u32, depth: u32) -> Result<u32, CheckError> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "keyof nesting depth exceeded" });
+        }
+        if ty == TY_ANY || ty == TY_NEVER {
+            return Ok(self.property_key_type());
+        }
+        if ty == TY_ERROR {
+            return Ok(ty);
+        }
+        if ty == TY_UNKNOWN || ty == TY_NULL || ty == TY_UNDEFINED || ty == TY_VOID {
+            return Ok(TY_NEVER);
+        }
+        if self.is_type_parameter(ty) || self.index_type_parts(ty, STRUCT_INDEXED_ACCESS).is_some() {
+            return Ok(self.deferred_index_type(STRUCT_KEYOF, ty, TY_UNRESOLVED, pos));
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            let mut keys = self.keyof_type(self.type_list[start], pos, depth + 1)?;
+            for i in start + 1..end {
+                let other = self.keyof_type(self.type_list[i], pos, depth + 1)?;
+                if self.index_type_parts(keys, STRUCT_KEYOF).is_some() || self.index_type_parts(other, STRUCT_KEYOF).is_some() {
+                    return Err(CheckError { pos, reason: "keyof union with a deferred constituent" });
+                }
+                keys = self.intersect_property_types(keys, other, pos)?;
+            }
+            return Ok(keys);
+        }
+        if let Some(slot) = self.intersection(ty) {
+            let scratch = self.union_scratch.len();
+            let first = slot.prop_start as usize;
+            for i in first..first + slot.prop_count as usize {
+                let keys = self.keyof_type(self.type_list[i], pos, depth + 1)?;
+                if self.index_type_parts(keys, STRUCT_KEYOF).is_some() {
+                    return Err(CheckError { pos, reason: "keyof intersection with a deferred constituent" });
+                }
+                self.push_union_arm(keys);
+            }
+            return Ok(self.finish_union(scratch));
+        }
+        if !self.is_struct_object(ty) {
+            let family = match self.literal_base(ty) {
+                TY_STRING => Some(BOX_STRING),
+                TY_NUMBER => Some(BOX_NUMBER),
+                TY_BOOLEAN => Some(BOX_BOOLEAN),
+                _ => None,
+            }.or_else(|| self.boxed_family(ty));
+            if let Some(family) = family {
+                let symbol = self.box_symbols[family];
+                if symbol != NONE {
+                    let object = self.resolve_type_symbol(symbol)?;
+                    return self.keyof_type(object, pos, depth + 1);
+                }
+            }
+            return Err(CheckError { pos, reason: "keyof outside a declared structural object type" });
+        }
+        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        if slot.table_offset == NONE {
+            return Err(CheckError { pos, reason: "keyof incomplete recursive object type" });
+        }
+        let scratch = self.union_scratch.len();
+        let indexes = self.indexes(ty);
+        if indexes[STRING_INDEX].node != NONE {
+            self.push_union_arm(TY_STRING);
+        }
+        if indexes[NUMBER_INDEX].node != NONE || indexes[STRING_INDEX].node != NONE {
+            self.push_union_arm(TY_NUMBER);
+        }
+        let first = slot.prop_start as usize;
+        for i in first..first + slot.prop_count as usize {
+            let property = self.props[i];
+            let name = self.ast.node(property.node_id()).first_child;
+            let name = if self.ast.node(name).kind == Kind::ReadonlyKeyword as u16 {
+                self.ast.node(name).next_sibling
+            } else {
+                name
+            };
+            let key = if self.ast.node(name).kind == Kind::NumericLiteral as u16 {
+                self.intern_literal(name)?
+            } else {
+                self.intern_string_range(property.name_start, property.name_end)
+            };
+            self.push_union_arm(key);
+        }
+        Ok(self.finish_union(scratch))
+    }
+
     fn resolve_type_node(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
@@ -4875,6 +5313,26 @@ impl<'a> Checker<'a> {
                 return Ok(TY_NULL);
             }
             return self.intern_literal(n.first_child);
+        }
+        if k == NODE_INDEXED_ACCESS_TYPE || k == NODE_TYPE_OPERATOR {
+            let pos = self.ast.first_token_start(id);
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return Err(CheckError { pos, reason: "indexed type nesting depth exceeded" });
+            }
+            if k == NODE_TYPE_OPERATOR && n.flags != Kind::KeyOfKeyword as u16 {
+                return Err(CheckError { pos, reason: "type operator" });
+            }
+            self.struct_depth += 1;
+            let object = self.resolve_type_node(n.first_child)?;
+            let result = if k == NODE_INDEXED_ACCESS_TYPE {
+                let index = self.ast.node(n.first_child).next_sibling;
+                let key = self.resolve_type_node(index)?;
+                self.indexed_type_set(object, key, pos, self.ast.first_token_start(index), 0)
+            } else {
+                self.keyof_type(object, pos, 0)
+            };
+            self.struct_depth -= 1;
+            return result;
         }
         if k == NODE_UNION_TYPE || k == NODE_PARENTHESIZED_TYPE {
             if self.struct_depth >= MAX_STRUCT_DEPTH {
@@ -6104,18 +6562,13 @@ impl<'a> Checker<'a> {
     }
 
     fn intern_enum_number(&mut self, value: i64) -> u32 {
-        let bits = value as u64;
-        self.intern_literal_key(TY_NUMBER, bits as u32, (bits >> 32) as u32, (bits ^ (bits >> 32)) as u32)
+        self.intern_number_literal(value as f64)
     }
 
     fn enum_number(&self, ty: u32) -> Option<i64> {
-        if ty >= TY_STRUCT_BASE {
-            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
-            if slot.kind == STRUCT_LITERAL && slot.table_mask == TY_NUMBER {
-                return Some((((slot.prop_count as u64) << 32) | slot.prop_start as u64) as i64);
-            }
-        }
-        None
+        let value = self.number_literal_value(ty)?;
+        let integer = value as i64;
+        (integer.unsigned_abs() <= MAX_SAFE_INTEGER && integer as f64 == value).then_some(integer)
     }
 
     fn eval_enum_constant(&mut self, id: u32, depth: u32) -> Result<u32, CheckError> {
@@ -7597,6 +8050,7 @@ impl<'a> Checker<'a> {
         }
         let bound = self.effective_constraint(parameter);
         bound == value || self.has_literal_arm(bound, value) || self.includes_type(bound, value)
+            || self.has_indexed_types && self.index_type_parts(bound, STRUCT_KEYOF).is_some()
     }
 
     fn check_generic_application(
@@ -7643,7 +8097,8 @@ impl<'a> Checker<'a> {
                     self.check_expr(arg)?
                 };
                 let inferred = if (k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
-                        || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16)
+                    || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16
+                    || (k == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(inner).is_some()))
                     && self.preserve_inferred_literal(pattern, ret, value)
                 {
                     match self.intern_literal(inner) {
@@ -8890,20 +9345,10 @@ impl<'a> Checker<'a> {
                 let key = &quoted[1..quoted.len() - 1];
                 return self.read_element_name(base, key, write_pos);
             }
-            let number_node = if kind == NODE_PREFIX_UNARY_EXPRESSION
-                && (node.flags == Kind::MinusToken as u16 || node.flags == Kind::PlusToken as u16)
-            {
-                unwrap_parens(self.ast, node.first_child)
-            } else {
-                origin
-            };
-            if self.ast.node(number_node).kind == Kind::NumericLiteral as u16 {
-                if let Some(value) = numeric_property_value(self.node_bytes(number_node))
-                    .filter(|&value| kind != NODE_PREFIX_UNARY_EXPRESSION
-                        || node.flags == Kind::PlusToken as u16 || value == 0)
-                {
-                    let mut storage = [0; 16];
-                    let key = decimal_property_name(value, &mut storage);
+            if kind == Kind::NumericLiteral as u16 || kind == NODE_PREFIX_UNARY_EXPRESSION {
+                if let Some(value) = self.try_enum_integer(origin) {
+                    let mut storage = [0; 17];
+                    let key = signed_property_name(value, &mut storage);
                     return self.read_element_name(base, key, write_pos);
                 }
             }
@@ -8915,6 +9360,9 @@ impl<'a> Checker<'a> {
         if index == TY_STRING || index == TY_ANY {
             return self.read_index_access(base, STRING_INDEX, write_base);
         }
+        if let Some(key) = self.string_literal_bytes(index) {
+            return self.read_element_name(base, key, write_pos);
+        }
         if index < TY_STRUCT_BASE {
             return None;
         }
@@ -8922,15 +9370,13 @@ impl<'a> Checker<'a> {
         if literal.kind != STRUCT_LITERAL {
             return None;
         }
-        if literal.table_mask == TY_STRING {
-            let key = &self.bytes[literal.prop_start as usize..literal.prop_count as usize];
-            return self.read_element_name(base, key, write_pos);
-        }
         if literal.table_mask == TY_NUMBER {
-            let value = ((literal.prop_count as u64) << 32) | literal.prop_start as u64;
-            let mut storage = [0; 16];
-            let key = decimal_property_name(value, &mut storage);
-            return self.read_element_name(base, key, write_pos);
+            if let Some(value) = self.enum_number(index) {
+                let mut storage = [0; 17];
+                let key = signed_property_name(value, &mut storage);
+                return self.read_element_name(base, key, write_pos);
+            }
+            return self.read_index_access(base, NUMBER_INDEX, write_base);
         }
         None
     }
@@ -8969,6 +9415,12 @@ impl<'a> Checker<'a> {
         }
         let base_ty = self.check_expr(base_id)?;
         let idx_ty = self.check_expr(idx_id)?;
+        if self.has_indexed_types && self.index_type_parts(self.effective_constraint(idx_ty), STRUCT_KEYOF).is_some() {
+            if writing {
+                return Err(CheckError { pos: idx_pos, reason: "write through a generic indexed key" });
+            }
+            return self.indexed_type_set(base_ty, idx_ty, base_pos, idx_pos, 0);
+        }
         if base_ty == TY_ANY || base_ty == TY_ERROR {
             return Ok(base_ty);
         }
@@ -9081,8 +9533,7 @@ impl<'a> Checker<'a> {
         } else if index_ty == TY_NEVER || index_ty == TY_ERROR {
             return index_ty;
         } else if index_ty >= TY_STRUCT_BASE && self.literal_base(index_ty) == TY_NUMBER {
-            let slot = self.struct_types[(index_ty - TY_STRUCT_BASE) as usize];
-            if slot.prop_count != 0 { TupleIndex::Missing } else { TupleIndex::Position(slot.prop_start) }
+            self.number_literal_value(index_ty).map_or(TupleIndex::Missing, tuple_numeric_index)
         } else if index_ty >= TY_STRUCT_BASE && self.literal_base(index_ty) == TY_STRING {
             let slot = self.struct_types[(index_ty - TY_STRUCT_BASE) as usize];
             let text = &self.bytes[slot.prop_start as usize..slot.prop_count as usize];
