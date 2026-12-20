@@ -20,14 +20,15 @@ use crate::parser::{
     NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION,
     NODE_BLOCK, NODE_BREAK_STATEMENT, NODE_CASE_CLAUSE, NODE_CLASS_DECLARATION, NODE_CLASS_EXPRESSION,
     NODE_COMPUTED_PROPERTY_NAME, NODE_CONDITIONAL_EXPRESSION, NODE_CONSTRUCTOR, NODE_CONTINUE_STATEMENT,
-    NODE_CATCH_CLAUSE, NODE_DELETE_EXPRESSION, NODE_FLAG_FUNCTION_OVERLOAD, NODE_SPREAD_ASSIGNMENT,
+    NODE_CATCH_CLAUSE, NODE_DEBUGGER_STATEMENT, NODE_DELETE_EXPRESSION, NODE_FLAG_FUNCTION_OVERLOAD, NODE_SPREAD_ASSIGNMENT,
     NODE_SPREAD_ELEMENT, NODE_THROW_STATEMENT, NODE_TRY_STATEMENT, NODE_VOID_EXPRESSION,
     NODE_CALL_EXPRESSION, NODE_DO_STATEMENT, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
     NODE_FLAG_TRAILING_COMMA, NODE_FLAG_CLASS_FIELD_INITIALIZER, NODE_FLAG_NEW_ARGUMENTS,
     NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT, NODE_FUNCTION_DECLARATION,
     NODE_FUNCTION_EXPRESSION, NODE_GET_ACCESSOR, NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT,
-    NODE_INTERFACE_DECLARATION, NODE_METHOD_DECLARATION, NODE_MODULE_DECLARATION, NODE_NEW_EXPRESSION, NODE_NEW_TYPE_ARGUMENT_SHIFT,
+    NODE_INTERFACE_DECLARATION, NODE_LABELED_STATEMENT, NODE_METHOD_DECLARATION, NODE_MODULE_DECLARATION, NODE_NEW_EXPRESSION,
+    NODE_NEW_TYPE_ARGUMENT_SHIFT, NODE_NON_NULL_EXPRESSION,
     NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
     NODE_PROPERTY_DECLARATION, NODE_RETURN_STATEMENT, NODE_SEMICOLON_CLASS_ELEMENT, NODE_SET_ACCESSOR,
@@ -1562,7 +1563,7 @@ impl<'a> Emitter<'a> {
                     gap = n.data + 1;
                     n.first_child
                 }
-                NODE_AS_EXPRESSION | NODE_BINARY_EXPRESSION | NODE_CONDITIONAL_EXPRESSION
+                NODE_AS_EXPRESSION | NODE_NON_NULL_EXPRESSION | NODE_BINARY_EXPRESSION | NODE_CONDITIONAL_EXPRESSION
                 | NODE_CALL_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION
                 | NODE_PROPERTY_ACCESS_EXPRESSION => n.first_child,
                 _ => return Ok(false),
@@ -1643,6 +1644,12 @@ impl<'a> Emitter<'a> {
             self.emit_expr(operand)?;
             self.emit_inline_comments(self.ast.node(operand).end, n.data, true, false);
             self.skip_comments_to(n.end);
+            return Ok(());
+        }
+        if k == NODE_NON_NULL_EXPRESSION {
+            let operand = n.first_child;
+            self.emit_expr(operand)?;
+            self.emit_inline_comments(self.ast.node(operand).end, n.data, true, false);
             return Ok(());
         }
         if k == NODE_TYPE_ASSERTION_EXPRESSION {
@@ -3007,11 +3014,38 @@ impl<'a> Emitter<'a> {
                 self.emit_inline_comments(after_word, sn.end - 1, true, false);
             }
             self.w.write_ascii(';');
-        } else if kind == NODE_BREAK_STATEMENT || kind == NODE_CONTINUE_STATEMENT {
-            let jump = if kind == NODE_BREAK_STATEMENT { "break" } else { "continue" };
-            self.w.write_str(jump);
+        } else if kind == NODE_LABELED_STATEMENT {
+            let label = sn.first_child;
+            let name = self.ast.node(label);
+            let body = name.next_sibling;
+            let body_start = self.ast.first_token_start(body);
+            let colon = find_byte_outside_comments(self.bytes, name.end as usize, body_start as usize, b':')
+                .ok_or(EmitError { pos: name.end, reason: "expected : after label" })? as u32;
+            self.w.write_str(self.node_text(label));
+            self.emit_inline_comments(name.end, colon, true, false);
+            self.w.write_ascii(':');
+            self.emit_inline_comments(colon + 1, body_start, true, false);
+            if !self.w.line_start {
+                self.w.write_space();
+            }
+            self.emit_statement(body, body_start, sn.end, true)?;
+        } else if matches!(kind, NODE_BREAK_STATEMENT | NODE_CONTINUE_STATEMENT | NODE_DEBUGGER_STATEMENT) {
+            let keyword = match kind {
+                NODE_BREAK_STATEMENT => "break",
+                NODE_CONTINUE_STATEMENT => "continue",
+                _ => "debugger",
+            };
+            self.w.write_str(keyword);
+            let mut end = sn.data + keyword.len() as u32;
+            if sn.first_child != NONE {
+                let label = self.ast.node(sn.first_child);
+                self.emit_inline_comments(end, label.data, true, false);
+                self.w.write_space();
+                self.w.write_str(self.node_text(sn.first_child));
+                end = label.end;
+            }
             if sn.end > 0 && self.bytes[(sn.end - 1) as usize] == b';' {
-                self.emit_inline_comments(sn.data + jump.len() as u32, sn.end - 1, true, false);
+                self.emit_inline_comments(end, sn.end - 1, true, false);
             }
             self.w.write_ascii(';');
         } else if kind == NODE_EMPTY_STATEMENT {
