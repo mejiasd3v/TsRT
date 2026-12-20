@@ -127,6 +127,7 @@ const STRUCT_ENUM_MEMBER: u8 = 10;
 const STRUCT_KEYOF: u8 = 11;
 const STRUCT_INDEXED_ACCESS: u8 = 12;
 const STRUCT_CLASS_VALUE: u8 = 13;
+const STRUCT_CALLABLE_RECEIVER: u8 = 14;
 const METHOD_CALLABLE: u32 = 1 << 31;
 const REST_PARAMETER: u32 = 1 << 30;
 const OPTIONAL_PARAMETER_SHIFT: u32 = 16;
@@ -192,6 +193,7 @@ const DIAG_CONST_ENUM_VALUE: u32 = 2475;
 const DIAG_CONST_ENUM_INDEX: u32 = 2476;
 pub const DIAG_INCOMPATIBLE_ASSERTION: u32 = 2352;
 pub const DIAG_NO_MATCHING_OVERLOAD: u32 = 2769;
+const DIAG_INVALID_CALL_RECEIVER: u32 = 2684;
 pub const DIAG_UNTYPED_CALL_TYPE_ARGS: u32 = 2347;
 pub const DIAG_NOT_CALLABLE: u32 = 2349;
 pub const DIAG_EXCESS_PROPERTY: u32 = 2353;
@@ -391,7 +393,8 @@ pub struct StructType {
     // For `STRUCT_OBJECT`: start index in `props`.
     // For `STRUCT_ARRAY`: element `TypeId`.
     // For `STRUCT_UNION`, `STRUCT_INTERSECTION` and `STRUCT_TUPLE`: range in `type_list`.
-    // For `STRUCT_CALLABLE`: type parameters followed by argument types in `type_list`.
+    // Callable types store type parameters followed by argument types in `type_list`.
+    // `STRUCT_CALLABLE_RECEIVER` adds a final explicit receiver after those arguments.
     // For `STRUCT_TYPE_PARAMETER`: constraint and default TypeIds in prop_start and prop_count.
     pub prop_start: u32,
     pub prop_count: u32,
@@ -900,7 +903,7 @@ impl CheckedProgram {
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
                     STRUCT_TYPE_PARAMETER => TAG_TYPE_PARAMETER,
                     STRUCT_TUPLE => TAG_TUPLE,
-                    STRUCT_CALLABLE | STRUCT_OVERLOAD => TAG_CALLABLE,
+                    STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_OVERLOAD => TAG_CALLABLE,
                     STRUCT_BOXED => TAG_OBJECT,
                     STRUCT_INTERSECTION => TAG_OBJECT,
                     _ => TAG_UNRESOLVED,
@@ -1386,6 +1389,12 @@ struct CallParams {
     type_start: u32,
     type_count: u32,
     arena: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CallReceiver {
+    ty: u32,
+    pos: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -2912,7 +2921,11 @@ impl<'a> Checker<'a> {
     #[inline]
     fn callable_type(&self, ty: u32) -> Option<StructType> {
         if ty >= TY_STRUCT_BASE {
-            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            let mut slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_CALLABLE_RECEIVER {
+                slot.prop_count -= 1;
+                return Some(slot);
+            }
             if slot.kind == STRUCT_CALLABLE {
                 return Some(slot);
             }
@@ -2981,6 +2994,16 @@ impl<'a> Checker<'a> {
     }
 
     fn finish_callable(&mut self, start: usize, flags: u32, ret: u32) -> u32 {
+        self.finish_callable_with_receiver(start, flags, ret, TY_UNRESOLVED)
+    }
+
+    fn finish_callable_with_receiver(&mut self, start: usize, flags: u32, ret: u32, receiver: u32) -> u32 {
+        let kind = if receiver == TY_UNRESOLVED {
+            STRUCT_CALLABLE
+        } else {
+            self.callable_scratch.push(receiver);
+            STRUCT_CALLABLE_RECEIVER
+        };
         let end = self.callable_scratch.len();
         let mut hash = (flags ^ ret ^ 0x6a2c2f79).wrapping_mul(0x01000193);
         let mut i = start;
@@ -2988,9 +3011,18 @@ impl<'a> Checker<'a> {
             hash = (hash ^ self.callable_scratch[i]).wrapping_mul(0x01000193);
             i += 1;
         }
-        let ty = self.intern_type_list(STRUCT_CALLABLE, start, end, hash, flags, ret);
+        let ty = self.intern_type_list(kind, start, end, hash, flags, ret);
         self.callable_scratch.truncate(start);
         ty
+    }
+
+    // The slot returned by callable_type excludes this final entry from its arity.
+    fn signature_receiver(&self, signature: StructType) -> u32 {
+        if signature.kind == STRUCT_CALLABLE_RECEIVER {
+            self.type_list[(signature.prop_start + signature.prop_count) as usize]
+        } else {
+            TY_UNRESOLVED
+        }
     }
 
     fn member_returns_receiver(&self, ty: u32) -> bool {
@@ -3006,7 +3038,8 @@ impl<'a> Checker<'a> {
                 let start = signature.prop_start as usize;
                 let end = start + signature.prop_count as usize;
                 self.callable_scratch.extend_from_slice(&self.type_list[start..end]);
-                let specialized = self.finish_callable(scratch, signature.table_mask, receiver);
+                let constraint = self.signature_receiver(signature);
+                let specialized = self.finish_callable_with_receiver(scratch, signature.table_mask, receiver, constraint);
                 return if callable != ty { self.union_of(specialized, TY_UNDEFINED) } else { specialized };
             }
         }
@@ -3186,8 +3219,9 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(param);
         }
         let result = self.substitute_type(signature.type_sym_id, bindings, pos, 0)?;
+        let receiver = self.substitute_type(self.signature_receiver(signature), bindings, pos, 0)?;
         self.bindings.truncate(bindings);
-        Ok(self.finish_callable(scratch, signature.table_mask & !CALLABLE_TYPE_COUNT_MASK, result))
+        Ok(self.finish_callable_with_receiver(scratch, signature.table_mask & !CALLABLE_TYPE_COUNT_MASK, result, receiver))
     }
 
     fn object_types_comparable(&mut self, target: u32, source: u32, pos: u32) -> Result<bool, CheckError> {
@@ -3380,7 +3414,7 @@ impl<'a> Checker<'a> {
             &self.union_scratch[start..end]
         } else if kind == STRUCT_INTERSECTION {
             &self.intersection_scratch[start..end]
-        } else if kind == STRUCT_CALLABLE || kind == STRUCT_OVERLOAD {
+        } else if matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_OVERLOAD) {
             &self.callable_scratch[start..end]
         } else {
             &self.tuple_scratch[start..end]
@@ -3824,7 +3858,7 @@ impl<'a> Checker<'a> {
                 }
             }
             if st.kind == STRUCT_ARRAY || st.kind == STRUCT_TUPLE
-                || st.kind == STRUCT_CALLABLE || st.kind == STRUCT_OVERLOAD
+                || matches!(st.kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_OVERLOAD)
             {
                 if st.kind == STRUCT_ARRAY && name == b"length" {
                     return Some((TY_NUMBER, false));
@@ -3983,8 +4017,8 @@ impl<'a> Checker<'a> {
         if sa.kind == STRUCT_LITERAL || sa.kind == STRUCT_BOXED || sa.kind == STRUCT_ENUM_MEMBER {
             return false;
         }
-        if sa.kind == STRUCT_CALLABLE {
-            return self.compare_callables(a, b, sa, sb, true);
+        if let (Some(a_sig), Some(b_sig)) = (self.callable_type(a), self.callable_type(b)) {
+            return self.compare_callables(a, b, a_sig, b_sig, true);
         }
         if sa.kind == STRUCT_OVERLOAD {
             if sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
@@ -4633,7 +4667,15 @@ impl<'a> Checker<'a> {
         }
         self.coinductive_pairs.push((target, source));
         self.struct_depth += 1;
-        let mut ok = if self.has_generic_clauses && count != 0 {
+        let wanted_receiver = self.signature_receiver(want);
+        let offered_receiver = self.signature_receiver(got);
+        let receivers_match = if equal {
+            self.types_structurally_equal(wanted_receiver, offered_receiver)
+        } else {
+            wanted_receiver == TY_UNRESOLVED || offered_receiver == TY_UNRESOLVED || offered_receiver == TY_VOID
+                || self.is_assignable(offered_receiver, wanted_receiver)
+        };
+        let mut ok = receivers_match && if self.has_generic_clauses && count != 0 {
             self.compare_type_parameter_clauses(scratch, equal)
         } else {
             true
@@ -5030,11 +5072,11 @@ impl<'a> Checker<'a> {
                     pending.extend(self.props[first..first + slot.prop_count as usize].iter().map(|property| property.ty));
                     pending.extend(self.indexes(ty).iter().filter(|index| index.node != NONE).map(|index| index.ty));
                 }
-                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_OVERLOAD
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_OVERLOAD
                 | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => {
                     let first = slot.prop_start as usize;
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
-                    if slot.kind == STRUCT_CALLABLE {
+                    if matches!(slot.kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER) {
                         pending.push(slot.type_sym_id);
                     }
                 }
@@ -5276,7 +5318,7 @@ impl<'a> Checker<'a> {
             let elem = self.substitute_type(slot.prop_start, start, pos, depth + 1)?;
             return Ok(if elem == slot.prop_start { ty } else { self.get_or_create_array_type(elem) });
         }
-        if slot.kind == STRUCT_CALLABLE {
+        if let Some(slot) = self.callable_type(ty) {
             let scratch = self.callable_scratch.len();
             let type_params = slot.table_mask & CALLABLE_TYPE_COUNT_MASK;
             let locals_start = self.bindings.len();
@@ -5315,8 +5357,9 @@ impl<'a> Checker<'a> {
                 i += 1;
             }
             let ret = self.substitute_type(slot.type_sym_id, start, pos, depth + 1)?;
+            let receiver = self.substitute_type(self.signature_receiver(slot), start, pos, depth + 1)?;
             self.bindings.truncate(locals_start);
-            return Ok(self.finish_callable(scratch, slot.table_mask, ret));
+            return Ok(self.finish_callable_with_receiver(scratch, slot.table_mask, ret, receiver));
         }
         if slot.kind == STRUCT_OVERLOAD {
             let scratch = self.callable_scratch.len();
@@ -6225,6 +6268,17 @@ impl<'a> Checker<'a> {
                 self.validate_type_parameter_clauses(self.callable_scratch[i])?;
             }
         }
+        let mut receiver = TY_UNRESOLVED;
+        if cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER
+            && self.ast.node(cur).flags & parser::NODE_FLAG_PARAMETER_THIS != 0
+        {
+            let parameter = self.ast.parameter_parts(cur);
+            if parameter.type_node == NONE || type_params != 0 {
+                return Err(CheckError { pos: self.ast.node(parameter.name).data, reason: "explicit this parameter" });
+            }
+            receiver = self.resolve_type_node(parameter.type_node)?;
+            cur = self.ast.node(cur).next_sibling;
+        }
         let first_param = cur;
         let mut arity = DeclaredArity::default();
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
@@ -6266,7 +6320,7 @@ impl<'a> Checker<'a> {
         if method {
             flags |= METHOD_CALLABLE;
         }
-        let ty = self.finish_callable(scratch, flags, ret);
+        let ty = self.finish_callable_with_receiver(scratch, flags, ret, receiver);
         self.method_params.truncate(names_start);
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
@@ -8511,6 +8565,7 @@ impl<'a> Checker<'a> {
         let save_direct_self = self.direct_self_call;
         self.direct_self_call = NONE;
         let callee_node = *self.ast.node(inner_callee_id);
+        let mut receiver_ty = TY_VOID;
         if is_callable_expression(callee_node.kind) {
             if let Some(result) = self.check_immediately_invoked_expression(inner_callee_id, first_arg, type_arg_count, outer_callee_pos)? {
                 self.direct_self_call = save_direct_self;
@@ -8538,7 +8593,7 @@ impl<'a> Checker<'a> {
                 };
                 (pos, TY_IS_ERROR, NONE)
             } else {
-                let obj_ty = self.check_property_access(inner_callee_id)?;
+                let obj_ty = self.check_property_access_mode(inner_callee_id, false, false, Some(&mut receiver_ty))?;
                 let pos = if is_paren_callee {
                     outer_callee_pos
                 } else {
@@ -8596,7 +8651,11 @@ impl<'a> Checker<'a> {
         } else if is_callable_expression(callee_node.kind) || matches!(callee_node.kind, NODE_ELEMENT_ACCESS_EXPRESSION | NODE_CALL_EXPRESSION
             | NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION | NODE_CONDITIONAL_EXPRESSION | NODE_NEW_EXPRESSION)
         {
-            let ty = self.check_expr(inner_callee_id)?;
+            let ty = if callee_node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+                self.check_element_access_mode(inner_callee_id, false, false, Some(&mut receiver_ty))?
+            } else {
+                self.check_expr(inner_callee_id)?
+            };
             if ty != TY_ANY && ty != TY_ERROR && !self.has_callable_arm(ty) {
                 self.non_callable_diagnostic(outer_callee_pos, ty);
             }
@@ -8696,7 +8755,8 @@ impl<'a> Checker<'a> {
             }
         } else if self.has_callable_arm(callee_ty) {
             self.check_callable_application(
-                callee_ty, first_arg, first_type_arg, type_arg_count, context, callee_pos, outer_callee_pos,
+                callee_ty, first_arg, first_type_arg, type_arg_count, context, callee_pos,
+                CallReceiver { ty: receiver_ty, pos: outer_callee_pos },
             )?
         } else if callee_ty == TY_IS_ERROR {
             if type_arg_count != 0 {
@@ -9013,10 +9073,10 @@ impl<'a> Checker<'a> {
                     }
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
-                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER
                 | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => {
                     pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
-                    if slot.kind == STRUCT_CALLABLE {
+                    if matches!(slot.kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER) {
                         pending.push(slot.type_sym_id);
                     }
                 }
@@ -9188,7 +9248,7 @@ impl<'a> Checker<'a> {
         type_arg_count: u32,
         context: u32,
         pos: u32,
-        callee_start: u32,
+        receiver: CallReceiver,
     ) -> Result<u32, CheckError> {
         let nodes = self.arg_nodes_buf.len();
         let mut arg = first_arg;
@@ -9198,9 +9258,9 @@ impl<'a> Checker<'a> {
         }
         let ty = self.call_target(ty);
         let result = if let Some(sig) = self.callable_type(ty) {
-            self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, false)?
+            self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, receiver, false)?
         } else if let Some(overload) = self.overload_slot(ty) {
-            self.check_overload_application(overload, nodes, first_type_arg, type_arg_count, context, pos)?
+            self.check_overload_application(overload, nodes, first_type_arg, type_arg_count, context, pos, receiver)?
         } else if let Some((start, end)) = self.union_range(ty) {
             let has_null = self.includes_type(ty, TY_NULL);
             let has_undefined = self.includes_type(ty, TY_UNDEFINED);
@@ -9208,7 +9268,7 @@ impl<'a> Checker<'a> {
                 let code = if has_null && has_undefined { DIAG_CALL_POSSIBLY_NULLISH }
                     else if has_null { DIAG_CALL_POSSIBLY_NULL }
                     else { DIAG_CALL_POSSIBLY_UNDEFINED };
-                self.error_at(callee_start, code);
+                self.error_at(receiver.pos, code);
             }
             let mut i = start;
             let mut required = 0usize;
@@ -9240,7 +9300,7 @@ impl<'a> Checker<'a> {
                 while i < end {
                     if let Some(overload) = self.overload_slot(self.call_target(self.type_list[i])) {
                         let ret = self.check_overload_application(
-                            overload, nodes, first_type_arg, type_arg_count, context, pos,
+                            overload, nodes, first_type_arg, type_arg_count, context, pos, receiver,
                         )?;
                         self.arg_nodes_buf.truncate(nodes);
                         return Ok(ret);
@@ -9257,7 +9317,7 @@ impl<'a> Checker<'a> {
                 let mut i = start;
                 while i < end {
                     if let Some(sig) = self.callable_type(self.call_target(self.type_list[i])) {
-                        let ret = self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, true)?;
+                        let ret = self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, receiver, true)?;
                         self.push_union_arm(ret);
                     }
                     i += 1;
@@ -9322,6 +9382,7 @@ impl<'a> Checker<'a> {
         type_arg_count: u32,
         context: u32,
         pos: u32,
+        receiver: CallReceiver,
     ) -> Result<u32, CheckError> {
         let from = overload.prop_start as usize;
         let end = from + overload.prop_count as usize;
@@ -9357,7 +9418,7 @@ impl<'a> Checker<'a> {
         }
         if matching_arity == 1 {
             if let Some(sig) = self.callable_type(self.type_list[only_candidate]) {
-                return self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, false);
+                return self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, receiver, false);
             }
         }
         // Check arguments in their original context once so trying one signature
@@ -9404,7 +9465,7 @@ impl<'a> Checker<'a> {
                     }
                     if literal == prioritize_literals {
                         let ret = self.check_member_signature(
-                            sig, nodes, first_type_arg, type_arg_count, context, pos, false,
+                            sig, nodes, first_type_arg, type_arg_count, context, pos, receiver, false,
                         )?;
                         if self.diagnostics.len() == before {
                             return Ok(ret);
@@ -9432,6 +9493,7 @@ impl<'a> Checker<'a> {
         type_arg_count: u32,
         context: u32,
         pos: u32,
+        receiver: CallReceiver,
         permit_extra: bool,
     ) -> Result<u32, CheckError> {
         let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
@@ -9449,6 +9511,28 @@ impl<'a> Checker<'a> {
             });
             self.check_call_arity_error(nodes, supplied, arity.required, arity.limit(), pos, parameters)?;
             return Ok(TY_ERROR);
+        }
+        let required = self.signature_receiver(sig);
+        if required != TY_UNRESOLVED && required != TY_VOID {
+            if receiver.ty == TY_UNRESOLVED {
+                return Err(CheckError { pos: receiver.pos, reason: "explicit this on a namespace receiver" });
+            }
+            if !self.is_assignable(required, receiver.ty) {
+                self.error_at(receiver.pos, DIAG_INVALID_CALL_RECEIVER);
+                // The failing receiver takes precedence over argument assignability.
+                // Still check argument expressions and retain the signature's result.
+                for i in 0..supplied {
+                    let arg = self.arg_nodes_buf[nodes + i];
+                    let inner = unwrap_parens(self.ast, arg);
+                    let want = self.type_list[value_start + arity.parameter_index(i)];
+                    if is_callable_expression(self.ast.node(inner).kind) {
+                        self.check_callable_expression(inner, want)?;
+                    } else {
+                        self.check_expr(arg)?;
+                    }
+                }
+                return Ok(sig.type_sym_id);
+            }
         }
         if type_count != 0 {
             let params = CallParams {
@@ -10340,7 +10424,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_property_access_mode(
-        &mut self, access_id: u32, writing: bool, modifying: bool,
+        &mut self, access_id: u32, writing: bool, modifying: bool, mut receiver: Option<&mut u32>,
     ) -> Result<u32, CheckError> {
         let n = *self.ast.node(access_id);
         let obj_id = n.first_child;
@@ -10359,10 +10443,16 @@ impl<'a> Checker<'a> {
         }
         if self.bound.has_namespaces() {
             if let Some(namespace) = self.namespace_receiver(obj_id, 0) {
+                if let Some(ty) = receiver.as_deref_mut() {
+                    *ty = TY_UNRESOLVED;
+                }
                 return self.check_namespace_member(namespace, prop_bytes, prop_node.data, writing, None);
             }
         }
         let obj_ty = self.check_expr(obj_id)?;
+        if let Some(receiver) = receiver {
+            *receiver = obj_ty;
+        }
         if self.has_classes && self.class_constructor(obj_ty).is_some() {
             return Err(CheckError { pos: obj_pos, reason: "property access on a class constructor" });
         }
@@ -10398,7 +10488,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_property_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
-        self.check_property_access_mode(access_id, false, false)
+        self.check_property_access_mode(access_id, false, false, None)
     }
 
     fn has_readonly_property(&self, ty: u32, name: &[u8], hash: u64) -> bool {
@@ -10625,7 +10715,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_element_access_mode(
-        &mut self, access_id: u32, writing: bool, modifying: bool,
+        &mut self, access_id: u32, writing: bool, modifying: bool, mut receiver: Option<&mut u32>,
     ) -> Result<u32, CheckError> {
         let n = *self.ast.node(access_id);
         let base_id = n.first_child;
@@ -10653,12 +10743,18 @@ impl<'a> Checker<'a> {
         }
         if self.bound.has_namespaces() {
             if let Some(namespace) = self.namespace_receiver(base_id, 0) {
+                if let Some(ty) = receiver.as_deref_mut() {
+                    *ty = TY_UNRESOLVED;
+                }
                 let key = self.namespace_member_name(idx_id, true)
                     .ok_or(CheckError { pos: idx_pos, reason: "computed namespace member" })?;
                 return self.check_namespace_member(namespace, key, idx_pos, writing, Some(base_pos));
             }
         }
         let base_ty = self.check_expr(base_id)?;
+        if let Some(receiver) = receiver {
+            *receiver = base_ty;
+        }
         let idx_ty = self.check_expr(idx_id)?;
         if self.has_classes && self.class_constructor(base_ty).is_some() {
             return Err(CheckError { pos: base_pos, reason: "property access on a class constructor" });
@@ -10758,7 +10854,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_element_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
-        self.check_element_access_mode(access_id, false, false)
+        self.check_element_access_mode(access_id, false, false, None)
     }
 
     fn check_tuple_index(&mut self, base: u32, index_ty: u32, index_node: u32, base_pos: u32) -> u32 {
@@ -10992,11 +11088,11 @@ impl<'a> Checker<'a> {
                 self.resolve_identifier(name, node.data, false)?.0
             }
         } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            let ty = self.check_property_access_mode(lhs, true, modifying)?;
+            let ty = self.check_property_access_mode(lhs, true, modifying, None)?;
             flow = self.flow_key(lhs);
             ty
         } else if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
-            let ty = self.check_element_access_mode(lhs, true, modifying)?;
+            let ty = self.check_element_access_mode(lhs, true, modifying, None)?;
             flow = self.flow_key(lhs);
             ty
         } else {
@@ -12903,7 +12999,7 @@ impl<'a> Checker<'a> {
             || self.boxed_family(ty).is_some()
             || matches!(ty, TY_ANY | TY_ERROR | TY_EMPTY_ARRAY | TY_FUNCTION)
             || ty >= TY_STRUCT_BASE && matches!(
-                self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind, STRUCT_CALLABLE | STRUCT_OVERLOAD,
+                self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_OVERLOAD,
             )
     }
 

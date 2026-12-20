@@ -626,6 +626,7 @@ enum ParameterContext {
     MethodSignature,
     FunctionType,
     ObjectSignature,
+    ConstructSignature,
     IndexSignature,
 }
 
@@ -1316,7 +1317,7 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        let context = if kind == NODE_CONSTRUCTOR_TYPE { ParameterContext::ObjectSignature } else { ParameterContext::FunctionType };
+        let context = if kind == NODE_CONSTRUCTOR_TYPE { ParameterContext::ConstructSignature } else { ParameterContext::FunctionType };
         self.parse_parameters(&mut first, &mut last, context);
         let arrow_error = if kind == NODE_CONSTRUCTOR_TYPE {
             "expected => in constructor type"
@@ -1727,7 +1728,12 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        self.parse_parameters(&mut first, &mut last, ParameterContext::ObjectSignature);
+        let context = if kind == NODE_CONSTRUCT_SIGNATURE {
+            ParameterContext::ConstructSignature
+        } else {
+            ParameterContext::ObjectSignature
+        };
+        self.parse_parameters(&mut first, &mut last, context);
         if self.error.is_some() {
             return NONE;
         }
@@ -1795,7 +1801,7 @@ impl<'a> Parser<'a> {
 
     fn parse_index_signature(&mut self, pos: u32, start: u32, mut first: u32, mut last: u32) -> u32 {
         self.next_token(); // [
-        let parameter = self.parse_parameter(ParameterContext::IndexSignature);
+        let parameter = self.parse_parameter(ParameterContext::IndexSignature, false);
         if self.error.is_some() {
             return NONE;
         }
@@ -2589,9 +2595,13 @@ impl<'a> Parser<'a> {
         {
             return;
         }
+        let mut allow_this = matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType
+            | ParameterContext::ObjectSignature)
+            && (*last == NONE || self.nodes[*last as usize].kind != NODE_TYPE_PARAMETER);
         loop {
             let rest = self.token == Kind::DotDotDotToken;
-            let param = self.parse_parameter(context);
+            let param = self.parse_parameter(context, allow_this);
+            allow_this = false;
             if self.error.is_some() {
                 return;
             }
@@ -2611,7 +2621,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_parameter(&mut self, context: ParameterContext) -> u32 {
+    fn parse_parameter(&mut self, context: ParameterContext, allow_this: bool) -> u32 {
         let pos = self.node_pos();
         if self.token == Kind::ThisKeyword && context != ParameterContext::IndexSignature {
             let start = self.token_start();
@@ -2620,7 +2630,9 @@ impl<'a> Parser<'a> {
             if self.error.is_some() {
                 return NONE;
             }
-            self.require_type_semantics(start, "explicit this parameter");
+            if !allow_this || annotation == NONE {
+                self.require_type_semantics(start, "explicit this parameter");
+            }
             self.nodes[name as usize].next_sibling = annotation;
             return self.alloc_node(NODE_PARAMETER, NODE_FLAG_PARAMETER_THIS, pos, self.node_pos(), name, 0);
         }
@@ -2636,7 +2648,8 @@ impl<'a> Parser<'a> {
         }
 
         let name = if rest && self.token == Kind::OpenBracketToken
-            && matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType | ParameterContext::ObjectSignature)
+            && matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType | ParameterContext::ObjectSignature
+                | ParameterContext::ConstructSignature)
         {
             self.require_type_semantics(self.token_start(), "array rest parameter binding");
             self.parse_binding_pattern(NODE_ARRAY_BINDING_PATTERN)
@@ -2649,7 +2662,8 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         let binding = self.nodes[name as usize];
-        if context == ParameterContext::ObjectSignature && binding.kind != Kind::Identifier as u16 {
+        if matches!(context, ParameterContext::ObjectSignature | ParameterContext::ConstructSignature)
+            && binding.kind != Kind::Identifier as u16 {
             self.require_type_semantics(binding.pos, "binding pattern in a call or construct signature");
         }
         self.link_child(&mut first, &mut last, name);

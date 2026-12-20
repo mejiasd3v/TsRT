@@ -160,6 +160,14 @@ impl<'a> Checker<'a> {
             return Ok(false);
         }
         let bivariant = wanted.table_mask & METHOD_CALLABLE != 0 || !self.opts.strict_function_types;
+        let expected = self.signature_receiver(wanted);
+        let actual = self.signature_receiver(offered);
+        if expected != TY_UNRESOLVED && actual != TY_UNRESOLVED && actual != TY_VOID
+            && !self.signature_type_comparable(actual, expected, pos)?
+            && !(bivariant && self.signature_type_comparable(expected, actual, pos)?)
+        {
+            return Ok(false);
+        }
         for i in 0..target_arity.shared_parameters(source_arity) {
             let a = self.type_list[wanted.prop_start as usize + target_arity.parameter_index(i)];
             let b = self.type_list[offered.prop_start as usize + source_arity.parameter_index(i)];
@@ -227,7 +235,9 @@ impl<'a> Checker<'a> {
         }
         let target = self.construct_target(ty);
         if target != NONE {
-            return self.check_callable_application(target, first_arg, first_type_arg, type_count, context, node.data, pos);
+            return self.check_callable_application(target, first_arg, first_type_arg, type_count, context, node.data,
+                CallReceiver { ty: TY_VOID, pos },
+            );
         }
         if self.union_range(ty).is_some() || self.intersection(ty).is_some() {
             return Err(CheckError { pos, reason: "union or intersection construction target" });
