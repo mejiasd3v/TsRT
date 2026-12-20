@@ -45,6 +45,7 @@ pub const NODE_VARIABLE_DECLARATION_LIST: u16 = 262;
 pub const NODE_FUNCTION_DECLARATION: u16 = 263;
 pub const NODE_INTERFACE_DECLARATION: u16 = 265;
 pub const NODE_TYPE_ALIAS_DECLARATION: u16 = 266;
+pub const NODE_HERITAGE_CLAUSE: u16 = 299;
 pub const NODE_PROPERTY_ASSIGNMENT: u16 = 303;
 pub const NODE_SHORTHAND_PROPERTY_ASSIGNMENT: u16 = 304;
 pub const NODE_SOURCE_FILE: u16 = 307;
@@ -739,7 +740,11 @@ impl<'a> Parser<'a> {
             return self.set_error(self.token_start(), "generic interface");
         }
         if self.token == Kind::ExtendsKeyword {
-            return self.set_error(self.token_start(), "interface extends");
+            let clause = self.parse_interface_extends_clause();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.link_child(&mut first, &mut last, clause);
         }
         if !self.parse_expected(Kind::OpenBraceToken, "expected {") {
             return NONE;
@@ -753,6 +758,32 @@ impl<'a> Parser<'a> {
         }
         let end = self.node_pos();
         self.alloc_node(NODE_INTERFACE_DECLARATION, 0, pos, end, first, kw_start)
+    }
+
+    fn parse_interface_extends_clause(&mut self) -> u32 {
+        let clause_pos = self.node_pos();
+        let extends_start = self.token_start();
+        if !self.parse_expected(Kind::ExtendsKeyword, "expected extends") {
+            return NONE;
+        }
+        let base_pos = self.node_pos();
+        let base_name = self.parse_binding_identifier();
+        if self.error.is_some() {
+            return NONE;
+        }
+        let base_end = self.node_pos();
+        if self.token == Kind::LessThanToken {
+            return self.set_error(self.token_start(), "generic interface base");
+        }
+        if self.token == Kind::DotToken {
+            return self.set_error(self.token_start(), "qualified interface base");
+        }
+        if self.token == Kind::CommaToken {
+            return self.set_error(self.token_start(), "multiple interface bases");
+        }
+        // TSRS `parse_type_heritage_clause_element` lowers identifier bases to TypeReference (184).
+        let base_ref = self.alloc_node(NODE_TYPE_REFERENCE, 0, base_pos, base_end, base_name, 0);
+        self.alloc_node(NODE_HERITAGE_CLAUSE, 0, clause_pos, base_end, base_ref, extends_start)
     }
 
     fn parse_type_alias_declaration(&mut self) -> u32 {
