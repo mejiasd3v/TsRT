@@ -11,6 +11,10 @@
 #      (seeded from .tools/tsrs/Cargo.lock), then performs the offline release build.
 #   2. Otherwise (default, strictly offline):
 #        ./bench/build-tsrs-checker.sh
+#
+# Optional environment overrides (for isolated reproducibility builds):
+#   TSRS_CHECK_REF_DIR  scratch Cargo workspace (default: build/checker-ref)
+#   TSRS_CHECK_OUT_BIN  output binary path (default: build/tsrs-check)
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -37,9 +41,9 @@ done
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TSRS_DIR="$REPO_ROOT/.tools/tsrs"
 TSRS_PIN="9551cbe0ec390411cd563b46068ea008ab336dfb"
-REF_DIR="$REPO_ROOT/build/checker-ref"
+REF_DIR="${TSRS_CHECK_REF_DIR:-$REPO_ROOT/build/checker-ref}"
 TARGET_DIR="$REF_DIR/target"
-OUT_BIN="$REPO_ROOT/build/tsrs-check"
+OUT_BIN="${TSRS_CHECK_OUT_BIN:-$REPO_ROOT/build/tsrs-check}"
 
 if [[ ! -d "$TSRS_DIR/.git" ]]; then
     echo "error: missing upstream clone at $TSRS_DIR" >&2
@@ -58,7 +62,7 @@ if [[ -n "$(git -C "$TSRS_DIR" status --porcelain --untracked-files=no)" ]]; the
     exit 1
 fi
 
-mkdir -p "$REF_DIR/src" "$TARGET_DIR"
+mkdir -p "$REF_DIR/src" "$TARGET_DIR" "$(dirname "$OUT_BIN")"
 
 cat > "$REF_DIR/Cargo.toml" <<EOF
 [package]
@@ -90,11 +94,9 @@ EOF
 
 cp "$REPO_ROOT/bench/tsrs_check.rs" "$REF_DIR/src/main.rs"
 
-# Seed Cargo.lock from pinned upstream .tools/tsrs/Cargo.lock on a fresh checkout so
-# transitive dependencies stay pinned to upstream versions rather than floating.
-if [[ ! -f "$REF_DIR/Cargo.lock" ]]; then
-    cp "$TSRS_DIR/Cargo.lock" "$REF_DIR/Cargo.lock"
-fi
+# Always seed Cargo.lock from pinned upstream .tools/tsrs/Cargo.lock so neither fresh
+# nor existing workspaces retain drifted transitive crate versions.
+cp "$TSRS_DIR/Cargo.lock" "$REF_DIR/Cargo.lock"
 
 if [[ "$DO_FETCH" -eq 1 ]]; then
     cargo fetch --manifest-path "$REF_DIR/Cargo.toml"
