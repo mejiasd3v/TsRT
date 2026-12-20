@@ -1471,14 +1471,21 @@ impl<'a> Binder<'a> {
         self.block_scope_container = old_block;
     }
 
+    fn register_scope_nodes(&self, first_scope: usize, by_node: &mut [u32]) {
+        for (offset, scope) in self.scopes[first_scope..].iter().enumerate() {
+            // Namespace export tables have no corresponding AST node.
+            if scope.node_id != NONE {
+                by_node[scope.node_id as usize] = (first_scope + offset) as u32;
+            }
+        }
+    }
+
     // The ordinary statement pass has already established the enclosing scopes.
     // Walk expressions only when needed and register each newly bound body's scopes
     // before visiting that body's nested callable expressions.
     fn bind_callable_expressions(&mut self, first: u32, root_scope: u32) {
         let mut by_node = vec![NONE; self.ast.nodes.len()];
-        for (index, scope) in self.scopes.iter().enumerate() {
-            by_node[scope.node_id as usize] = index as u32;
-        }
+        self.register_scope_nodes(0, &mut by_node);
         let mut pending = vec![(first, root_scope)];
         while let Some((mut id, enclosing)) = pending.pop() {
             while id != NONE {
@@ -1486,9 +1493,7 @@ impl<'a> Binder<'a> {
                 if is_callable_expression(node.kind) {
                     let start = self.scopes.len();
                     self.bind_callable_expression(id, enclosing);
-                    for index in start..self.scopes.len() {
-                        by_node[self.scopes[index].node_id as usize] = index as u32;
-                    }
+                    self.register_scope_nodes(start, &mut by_node);
                 }
                 if node.first_child != NONE {
                     if node.next_sibling != NONE {
