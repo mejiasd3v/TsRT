@@ -4,6 +4,7 @@ mod binder;
 mod checker;
 mod emitter;
 mod parser;
+mod project;
 mod scanner;
 
 use checker::CheckOptions;
@@ -11,7 +12,7 @@ use scanner::{Kind, Scanner, UTF8_BOM};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time|--emit|--emit-time] FILE.ts [REPEATS]";
+const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time|--emit|--emit-time] FILE.ts [REPEATS]\n       rts -p|--project PATH --noEmit --incremental false --pretty false [--listFilesOnly]";
 
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
@@ -561,6 +562,9 @@ fn emit_time_bench(source: &str, repeats: u64) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 4 && args.iter().skip(1).any(|arg| arg.as_str() == "-p" || arg.as_str() == "--project") {
+        return project::run(args.as_slice());
+    }
     if args.len() == 4 && args[1].as_str() == "--emit-time" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
             eprintln!("{}", USAGE);

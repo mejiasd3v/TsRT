@@ -1,0 +1,417 @@
+use std::fs;
+use std::path::Path;
+
+use crate::scanner;
+
+enum Json {
+    Object(Vec<(String, Json)>),
+    Array(Vec<Json>),
+    Text(String),
+    Bool(bool),
+    Null,
+}
+
+struct JsonReader<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonReader<'a> {
+    fn peek(&self) -> u8 {
+        if self.pos < self.text.len() {
+            self.text.as_bytes()[self.pos]
+        } else {
+            0
+        }
+    }
+
+    fn trivia(&mut self) -> Result<(), &'static str> {
+        loop {
+            let tail = &self.text[self.pos..];
+            match self.peek() {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                b'/' if tail.starts_with("//") => {
+                    self.pos += 2;
+                    while self.pos < self.text.len() && self.peek() != b'\n' && self.peek() != b'\r' {
+                        self.pos += 1;
+                    }
+                }
+                b'/' if tail.starts_with("/*") => {
+                    if let Some(end) = tail[2..].find("*/") {
+                        self.pos += end + 4;
+                    } else {
+                        return Err("unclosed JSON comment");
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn take(&mut self, byte: u8) -> Result<bool, &'static str> {
+        self.trivia()?;
+        if self.peek() == byte {
+            self.pos += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn hex_unit(&mut self) -> Result<u32, &'static str> {
+        let mut unit = 0u32;
+        let mut count = 0;
+        while count < 4 {
+            let digit = match self.peek() {
+                b @ b'0'..=b'9' => b - b'0',
+                b @ b'a'..=b'f' => b - b'a' + 10,
+                b @ b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err("invalid JSON Unicode escape"),
+            };
+            unit = unit * 16 + digit as u32;
+            self.pos += 1;
+            count += 1;
+        }
+        Ok(unit)
+    }
+
+    fn unicode_escape(&mut self) -> Result<char, &'static str> {
+        let mut scalar = self.hex_unit()?;
+        if scalar >= 0xd800 && scalar <= 0xdbff {
+            if !self.text[self.pos..].starts_with("\\u") {
+                return Err("unpaired JSON surrogate");
+            }
+            self.pos += 2;
+            let low = self.hex_unit()?;
+            if low < 0xdc00 || low > 0xdfff {
+                return Err("unpaired JSON surrogate");
+            }
+            scalar = 0x10000 + (scalar - 0xd800) * 1024 + (low - 0xdc00);
+        }
+        char::from_u32(scalar).ok_or("invalid JSON Unicode scalar")
+    }
+
+    fn string(&mut self) -> Result<String, &'static str> {
+        if !self.take(b'"')? {
+            return Err("expected JSON string");
+        }
+        let mut value = String::new();
+        let mut start = self.pos;
+        loop {
+            match self.peek() {
+                b'"' => {
+                    value.push_str(&self.text[start..self.pos]);
+                    self.pos += 1;
+                    return Ok(value);
+                }
+                b'\\' => {
+                    value.push_str(&self.text[start..self.pos]);
+                    self.pos += 1;
+                    let escape = self.peek();
+                    if self.pos == self.text.len() {
+                        return Err("unclosed JSON string escape");
+                    }
+                    self.pos += 1;
+                    value.push(match escape {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => self.unicode_escape()?,
+                        _ => return Err("invalid JSON string escape"),
+                    });
+                    start = self.pos;
+                }
+                0..=31 => return Err("unclosed JSON string or unescaped control character"),
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn value(&mut self, depth: u32) -> Result<Json, &'static str> {
+        if depth == 32 {
+            return Err("JSON nesting exceeds 32 levels");
+        }
+        self.trivia()?;
+        match self.peek() {
+            b'{' => {
+                self.pos += 1;
+                let mut entries: Vec<(String, Json)> = Vec::new();
+                while !self.take(b'}')? {
+                    let key = self.string()?;
+                    if !self.take(b':')? {
+                        return Err("expected ':' after JSON key");
+                    }
+                    let value = self.value(depth + 1)?;
+                    if entries.iter().any(|entry| entry.0 == key) {
+                        return Err("duplicate JSON key");
+                    }
+                    entries.push((key, value));
+                    if self.take(b'}')? {
+                        break;
+                    }
+                    if !self.take(b',')? {
+                        return Err("expected ',' between JSON entries");
+                    }
+                }
+                Ok(Json::Object(entries))
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut entries = Vec::new();
+                while !self.take(b']')? {
+                    entries.push(self.value(depth + 1)?);
+                    if self.take(b']')? {
+                        break;
+                    }
+                    if !self.take(b',')? {
+                        return Err("expected ',' between JSON entries");
+                    }
+                }
+                Ok(Json::Array(entries))
+            }
+            b'"' => Ok(Json::Text(self.string()?)),
+            b't' if self.text[self.pos..].starts_with("true") => {
+                self.pos += 4;
+                Ok(Json::Bool(true))
+            }
+            b'f' if self.text[self.pos..].starts_with("false") => {
+                self.pos += 5;
+                Ok(Json::Bool(false))
+            }
+            b'n' if self.text[self.pos..].starts_with("null") => {
+                self.pos += 4;
+                Ok(Json::Null)
+            }
+            _ => Err("expected a JSON object, array, string, boolean or null"),
+        }
+    }
+}
+
+fn object(value: Json, label: &str) -> Result<Vec<(String, Json)>, String> {
+    match value {
+        Json::Object(items) => Ok(items),
+        _ => Err(format!("{} must be an object", label)),
+    }
+}
+
+fn text<'a>(value: &'a Json, label: &str) -> Result<&'a str, String> {
+    match value {
+        Json::Text(text) => Ok(text.as_str()),
+        _ => Err(format!("{} must be a string", label)),
+    }
+}
+
+fn strings(value: &Json, label: &str) -> Result<Vec<String>, String> {
+    let Json::Array(values) = value else {
+        return Err(format!("{} must be an array", label));
+    };
+    let mut list = Vec::new();
+    for value in values {
+        list.push(String::from(text(value, label)?));
+    }
+    Ok(list)
+}
+
+fn flag(value: &Json, label: &str) -> Result<bool, String> {
+    match value {
+        Json::Bool(flag) => Ok(*flag),
+        _ => Err(format!("{} must be a boolean", label)),
+    }
+}
+
+pub struct Paths {
+    pub base: String,
+    pub entries: Vec<String>,
+}
+
+pub struct Config {
+    pub path: String,
+    pub files: Option<Paths>,
+    pub include: Option<Paths>,
+    pub exclude: Option<Paths>,
+    pub lib: Option<Vec<String>>,
+    pub no_lib: bool,
+    pub default_lib: String,
+    pub output_dirs: Vec<String>,
+    pub semantic_limits: Vec<String>,
+}
+
+struct RawConfig {
+    options: Vec<(String, Json, String)>,
+    files: Option<Paths>,
+    include: Option<Paths>,
+    exclude: Option<Paths>,
+}
+
+fn read_raw(path: &str, chain: &mut Vec<String>) -> Result<RawConfig, String> {
+    if chain.len() == 32 || chain.iter().any(|entry| entry == path) {
+        return Err(format!("{}: cyclic or too deep tsconfig inheritance", path));
+    }
+    chain.push(String::from(path));
+    let source = fs::read_to_string(path).map_err(|error| format!("{}: {}", path, error))?;
+    let pos = if source.as_bytes().starts_with(scanner::UTF8_BOM) { 3 } else { 0 };
+    let mut reader = JsonReader { text: source.as_str(), pos };
+    let value = reader.value(0).and_then(|value| {
+        reader.trivia()?;
+        if reader.pos != source.len() {
+            return Err("unexpected text after JSON value");
+        }
+        Ok(value)
+    }).map_err(|error| {
+        let (line, column) = scanner::line_and_column(source.as_bytes(), reader.pos);
+        format!("{}({},{}) unsupported: {}", path, line, column, error)
+    })?;
+    let fields = object(value, "tsconfig")?;
+    let base = parent(path)?;
+    let inherited = lookup_field(&fields, "extends");
+    let mut combined = if let Some(value) = inherited {
+        let relative = text(value, "extends")?;
+        if !relative.starts_with("./") && !relative.starts_with("../") {
+            return Err(format!("{}: unsupported package or absolute tsconfig extends '{}'", path, relative));
+        }
+        let mut candidate = join(base, relative)?;
+        if !candidate.ends_with(".json") && !fs::metadata(candidate.as_str()).map(|file| file.is_file()).unwrap_or(false) {
+            candidate.push_str(".json");
+        }
+        read_raw(canonical(candidate.as_str())?.as_str(), chain)?
+    } else {
+        RawConfig { options: Vec::new(), files: None, include: None, exclude: None }
+    };
+    for (name, value) in fields {
+        match name.as_str() {
+            "extends" => {}
+            "compilerOptions" => {
+                for (option, value) in object(value, "compilerOptions")? {
+                    if let Some(index) = combined.options.iter().position(|entry| entry.0 == option) {
+                        combined.options[index] = (option, value, String::from(base));
+                    } else {
+                        combined.options.push((option, value, String::from(base)));
+                    }
+                }
+            }
+            "files" | "include" | "exclude" => {
+                let paths = Some(Paths { base: String::from(base), entries: strings(&value, name.as_str())? });
+                match name.as_str() {
+                    "files" => combined.files = paths,
+                    "include" => combined.include = paths,
+                    _ => combined.exclude = paths,
+                }
+            }
+            _ => return Err(format!("{}: unsupported tsconfig field '{}'", path, name)),
+        }
+    }
+    chain.pop();
+    Ok(combined)
+}
+
+fn lookup_field<'a>(entries: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
+    for entry in entries {
+        if entry.0.as_str() == name {
+            return Some(&entry.1);
+        }
+    }
+    None
+}
+
+pub fn parent(path: &str) -> Result<&str, String> {
+    Path::new(path).parent().and_then(|part| part.to_str()).ok_or_else(|| format!("invalid parent path '{}'", path))
+}
+
+pub fn join(base: &str, part: &str) -> Result<String, String> {
+    let path = Path::new(base).join(part);
+    path.as_path().to_str().map(String::from).ok_or_else(|| format!("non-UTF-8 path '{}'", part))
+}
+
+pub fn canonical(input: &str) -> Result<String, String> {
+    let path = fs::canonicalize(input).map_err(|error| format!("{}: {}", input, error))?;
+    path.as_path().to_str().map(String::from).ok_or_else(|| format!("non-UTF-8 path '{}'", input))
+}
+
+pub fn load(input: &str) -> Result<Config, String> {
+    let input = if fs::metadata(input).map(|file| file.is_dir()).unwrap_or(false) { join(input, "tsconfig.json")? } else { String::from(input) };
+    let path = canonical(input.as_str())?;
+    let raw = read_raw(path.as_str(), &mut Vec::new())?;
+    let mut config = Config {
+        path, files: raw.files, include: raw.include, exclude: raw.exclude,
+        lib: None, no_lib: false, default_lib: String::from("es2026"),
+        output_dirs: Vec::new(), semantic_limits: Vec::new(),
+    };
+    let mut strict = true;
+    let mut types_explicit = false;
+    for (name, value, base) in raw.options {
+        match name.as_str() {
+            "strict" => strict = flag(&value, name.as_str())?,
+            "noLib" => config.no_lib = flag(&value, name.as_str())?,
+            "lib" => config.lib = Some(strings(&value, "lib")?),
+            "types" => {
+                if !strings(&value, "types")?.is_empty() {
+                    return Err(String::from("only types: [] is supported; named type packages require package resolution"));
+                }
+                types_explicit = true;
+            }
+            "target" => {
+                config.default_lib = String::from(match text(&value, "target")? {
+                    "es6" | "ES6" | "es2015" | "ES2015" => "es2015",
+                    "es2026" | "ES2026" => "es2026",
+                    _ => return Err(String::from("unsupported project target")),
+                });
+            }
+            "moduleDetection" => {
+                let mode = text(&value, "moduleDetection")?;
+                if mode != "legacy" && mode != "auto" {
+                    return Err(String::from("only global scripts are supported"));
+                }
+            }
+            "outDir" | "declarationDir" => config.output_dirs.push(join(base.as_str(), text(&value, name.as_str())?)?),
+            // These are overridden or have no effect when the CLI does not emit.
+            "noEmit" | "incremental" | "pretty" | "removeComments" | "declaration" |
+            "sourceMap" | "preserveConstEnums" | "stripInternal" | "noEmitOnError" => {
+                flag(&value, name.as_str())?;
+            }
+            "newLine" => {
+                let newline = text(&value, "newLine")?;
+                if newline != "lf" && newline != "crlf" {
+                    return Err(String::from("unsupported newLine value"));
+                }
+            }
+            "strictNullChecks" | "strictFunctionTypes" | "noImplicitAny" | "noImplicitThis" | "alwaysStrict" => {
+                if !flag(&value, name.as_str())? {
+                    config.semantic_limits.push(name);
+                }
+            }
+            "noUnusedLocals" | "noUnusedParameters" | "skipLibCheck" => {
+                if flag(&value, name.as_str())? {
+                    config.semantic_limits.push(name);
+                }
+            }
+            _ => return Err(format!("unsupported compiler option '{}'", name)),
+        }
+    }
+    if !strict {
+        config.semantic_limits.push(String::from("strict: false"));
+    }
+    if !types_explicit {
+        let mut directory = Path::new(config.path.as_str()).parent();
+        while let Some(dir) = directory {
+            let packages = dir.join("node_modules/@types");
+            let packages = packages.as_path().to_str().ok_or("non-UTF-8 @types path")?;
+            match fs::metadata(packages) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(format!("automatic @types lookup is unsupported in '{}'", packages));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{}: {}", packages, error)),
+            }
+            directory = dir.parent();
+        }
+    }
+    if config.no_lib && config.lib.is_some() {
+        return Err(String::from("noLib and lib cannot be used together"));
+    }
+    Ok(config)
+}

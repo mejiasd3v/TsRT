@@ -1,0 +1,315 @@
+mod config;
+mod files;
+
+use std::process::ExitCode;
+
+use crate::binder;
+use crate::checker::{self, CheckOptions};
+use crate::parser::{self, Ast, Node, NONE};
+use crate::scanner::{self, Kind};
+use config::canonical;
+use files::Source;
+
+struct Command<'a> {
+    path: &'a str,
+    list_only: bool,
+}
+
+fn options(args: &[String]) -> Result<Command<'_>, String> {
+    let mut path = None;
+    let mut no_emit = false;
+    let mut incremental = false;
+    let mut pretty = false;
+    let mut list_only = false;
+    let mut index = 1usize;
+    while index < args.len() {
+        let option = args[index].as_str();
+        match option {
+            "-p" | "--project" if path.is_none() => {
+                index += 1;
+                if index == args.len() || args[index].starts_with("-") {
+                    return Err(String::from("expected a tsconfig file or directory after --project"));
+                }
+                path = Some(args[index].as_str());
+            }
+            "--noEmit" if !no_emit => no_emit = true,
+            "--incremental" | "--pretty" => {
+                index += 1;
+                if index == args.len() || args[index].as_str() != "false" {
+                    return Err(format!("project checking requires {} false", option));
+                }
+                if option == "--incremental" && !incremental {
+                    incremental = true;
+                } else if option == "--pretty" && !pretty {
+                    pretty = true;
+                } else {
+                    return Err(format!("duplicate project option {}", option));
+                }
+            }
+            "--listFilesOnly" if !list_only => list_only = true,
+            _ => return Err(format!("unsupported project argument '{}'", option)),
+        }
+        index += 1;
+    }
+    if !no_emit || !incremental || !pretty {
+        return Err(String::from("project checking requires --noEmit --incremental false --pretty false"));
+    }
+    Ok(Command { path: path.ok_or("missing --project")?, list_only })
+}
+
+fn display_path(path: &str, cwd: &str) -> String {
+    let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let directory: Vec<&str> = cwd.split('/').filter(|part| !part.is_empty()).collect();
+    let mut common = 0usize;
+    while common < path.len() && common < directory.len() && path[common] == directory[common] {
+        common += 1;
+    }
+    let mut relative = String::new();
+    for _ in common..directory.len() {
+        relative.push_str("../");
+    }
+    let mut index = common;
+    while index < path.len() {
+        relative.push_str(path[index]);
+        index += 1;
+        if index < path.len() {
+            relative.push('/');
+        }
+    }
+    relative
+}
+
+fn source_error(file: &Source, cwd: &str, position: u32, reason: &str) -> String {
+    let (line, column) = scanner::line_and_column(file.text.as_bytes(), position as usize);
+    format!("{}({},{}) unsupported: {}", display_path(file.path.as_str(), cwd), line, column, reason)
+}
+
+fn parse_file(file: &Source, cwd: &str, no_lib: bool) -> Result<Ast, String> {
+    if !file.path.ends_with(".ts") {
+        return Err(format!("unsupported project source kind '{}'", file.path));
+    }
+    let ast = parser::parse(file.text.as_str()).map_err(|error| source_error(file, cwd, error.pos, error.reason))?;
+    let mut statement = ast.node(ast.root).first_child;
+    while statement != NONE && ast.node(statement).kind != Kind::EndOfFile as u16 {
+        let start = ast.first_token_start(statement);
+        let mut scanner = scanner::Scanner::new(&file.text[start as usize..]);
+        let first = scanner.scan();
+        if first == Kind::ImportKeyword || first == Kind::ExportKeyword {
+            return Err(source_error(file, cwd, start, "project checking supports global scripts only"));
+        }
+        let kind = ast.node(statement).kind;
+        if file.path.ends_with(".d.ts") && kind != parser::NODE_INTERFACE_DECLARATION &&
+            kind != parser::NODE_TYPE_ALIAS_DECLARATION && first != Kind::DeclareKeyword {
+            return Err(source_error(file, cwd, start, "unsupported top-level declaration-file statement"));
+        }
+        statement = ast.node(statement).next_sibling;
+    }
+    if no_lib {
+        // The current checker synthesizes primitive library members. A project
+        // with no default library cannot use those members implicitly.
+        for node in &ast.nodes {
+            if node.kind == parser::NODE_PROPERTY_ACCESS_EXPRESSION || node.kind == parser::NODE_ELEMENT_ACCESS_EXPRESSION {
+                return Err(source_error(file, cwd, node.pos, "member access in a noLib project"));
+            }
+        }
+    }
+    Ok(ast)
+}
+
+struct FileRange<'a> {
+    file: &'a Source,
+    start: u32,
+    end: u32,
+}
+
+struct Program<'a> {
+    files: Vec<FileRange<'a>>,
+    source: String,
+    ast: Ast,
+    tail: u32,
+}
+
+fn rebase_link(link: u32, offset: u32) -> u32 {
+    if link == NONE { NONE } else { link + offset }
+}
+
+fn data_has_position(node: &Node) -> bool {
+    match node.kind {
+        parser::NODE_CALL_EXPRESSION | parser::NODE_SOURCE_FILE => false,
+        // These kinds derive their token offset from a child when data is zero.
+        parser::NODE_ARRAY_TYPE | parser::NODE_BINARY_EXPRESSION |
+        parser::NODE_ELEMENT_ACCESS_EXPRESSION | parser::NODE_EXPRESSION_STATEMENT |
+        parser::NODE_LITERAL_TYPE | parser::NODE_METHOD_SIGNATURE |
+        parser::NODE_PARAMETER | parser::NODE_PROPERTY_ACCESS_EXPRESSION |
+        parser::NODE_PROPERTY_ASSIGNMENT | parser::NODE_PROPERTY_SIGNATURE |
+        parser::NODE_SHORTHAND_PROPERTY_ASSIGNMENT | parser::NODE_TYPE_PARAMETER |
+        parser::NODE_VARIABLE_DECLARATION => node.data != 0,
+        parser::NODE_TYPE_REFERENCE => node.first_child == NONE || node.data != 0,
+        _ => node.data != 0 || node.pos == 0,
+    }
+}
+
+impl<'a> Program<'a> {
+    fn new() -> Program<'a> {
+        let mut nodes = Vec::new();
+        nodes.push(Node {
+            kind: parser::NODE_SOURCE_FILE, flags: 0, pos: 0, end: 0, data: 0,
+            first_child: NONE, next_sibling: NONE,
+        });
+        Program {
+            files: Vec::new(), source: String::new(), ast: Ast { nodes, root: 0 }, tail: NONE,
+        }
+    }
+
+    fn append(&mut self, file: &'a Source, ast: &Ast) -> Result<(), String> {
+        if self.source.len() + file.text.len() >= u32::MAX as usize ||
+            self.ast.nodes.len() + ast.nodes.len() >= u32::MAX as usize {
+            return Err(String::from("project exceeds 32-bit source or AST range"));
+        }
+        let start = self.source.len() as u32;
+        let end = start + file.text.len() as u32;
+        let offset = self.ast.nodes.len() as u32;
+        self.files.push(FileRange { file, start, end });
+        self.source.push_str(file.text.as_str());
+        // A spare byte gives each file a distinct EOF and keeps line scans from
+        // joining a trailing CR to a leading LF in a different file.
+        self.source.push('\n');
+
+        for node in &ast.nodes {
+            let data = if data_has_position(node) { node.data + start } else { node.data };
+            self.ast.nodes.push(Node {
+                kind: node.kind, flags: node.flags, pos: node.pos + start, end: node.end + start,
+                first_child: rebase_link(node.first_child, offset),
+                next_sibling: rebase_link(node.next_sibling, offset), data,
+            });
+        }
+        let mut id = ast.node(ast.root).first_child;
+        while id != NONE && ast.node(id).kind != Kind::EndOfFile as u16 {
+            let combined = id + offset;
+            if self.tail == NONE {
+                self.ast.nodes[0].first_child = combined;
+            } else {
+                self.ast.nodes[self.tail as usize].next_sibling = combined;
+            }
+            self.tail = combined;
+            id = ast.node(id).next_sibling;
+        }
+        if self.tail != NONE {
+            self.ast.nodes[self.tail as usize].next_sibling = NONE;
+        }
+        self.ast.nodes[0].end = end;
+        Ok(())
+    }
+
+    fn location(&self, pos: u32) -> (&'a Source, u32) {
+        let mut low = 0usize;
+        let mut high = self.files.len();
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if self.files[middle].start <= pos {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let range = &self.files[low];
+        (range.file, pos.min(range.end).saturating_sub(range.start))
+    }
+}
+
+fn has_global_type(bound: &binder::BoundProgram, source: &str, name: &str) -> bool {
+    for symbol in &bound.symbols {
+        if symbol.scope_id == 0 && symbol.type_decl != NONE &&
+            &source[symbol.name_start as usize..symbol.name_end as usize] == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
+    let config = config::load(command.path)?;
+    let inputs = files::load(&config)?;
+    if command.list_only {
+        for file in &inputs.libraries {
+            println!("{}", file.path);
+        }
+        for file in &inputs.sources {
+            println!("{}", file.path);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cwd = canonical(".")?;
+    let cwd = cwd.as_str();
+    // Validate user ASTs first so that an unsupported library cannot hide the
+    // earliest concrete source blocker after successful project discovery.
+    let mut parsed = Vec::with_capacity(inputs.sources.len());
+    for file in &inputs.sources {
+        parsed.push(parse_file(file, cwd, inputs.libraries.is_empty())?);
+    }
+    if let Some(reason) = config.semantic_limits.first() {
+        return Err(format!("unsupported project checker setting '{}'", reason));
+    }
+    let mut program = Program::new();
+    for file in &inputs.libraries {
+        let ast = parse_file(file, cwd, false)?;
+        program.append(file, &ast)?;
+    }
+    for (index, file) in inputs.sources.iter().enumerate() {
+        program.append(file, &parsed[index])?;
+    }
+    let bound = binder::bind(program.source.as_str(), &program.ast);
+    let mut missing = false;
+    for name in ["Array", "Boolean", "CallableFunction", "Function", "IArguments", "NewableFunction", "Number", "Object", "RegExp", "String"] {
+        if !has_global_type(&bound, program.source.as_str(), name) {
+            println!("error TS2318: Cannot find global type '{}'.", name);
+            missing = true;
+        }
+    }
+    if missing {
+        return Ok(ExitCode::from(2u8));
+    }
+    if inputs.libraries.is_empty() && !has_global_type(&bound, program.source.as_str(), "PropertyKey") {
+        for node in &program.ast.nodes {
+            if node.kind == parser::NODE_TYPE_REFERENCE && node.first_child != NONE {
+                let name = program.ast.node(node.first_child);
+                if name.kind == Kind::Identifier as u16 &&
+                    &program.source[name.data as usize..name.end as usize] == "PropertyKey" {
+                    let (file, pos) = program.location(name.data);
+                    return Err(source_error(file, cwd, pos, "PropertyKey without a project declaration"));
+                }
+            }
+        }
+    }
+    let mut options = CheckOptions::compiler();
+    options.allow_error_is_error = false;
+    let checked = checker::check(program.source.as_str(), &program.ast, &bound, options).map_err(|error| {
+        let (file, pos) = program.location(error.pos);
+        source_error(file, cwd, pos, error.reason)
+    })?;
+    let mut diagnostics: Vec<(&str, usize, usize, u32)> = Vec::new();
+    for diagnostic in &checked.diagnostics {
+        let (file, pos) = program.location(diagnostic.pos);
+        let (line, column) = scanner::line_and_column(file.text.as_bytes(), pos as usize);
+        diagnostics.push((file.path.as_str(), line, column, diagnostic.code));
+    }
+    diagnostics.sort();
+    let mut last = None;
+    for diagnostic in &diagnostics {
+        if last != Some(diagnostic) {
+            println!("{}({},{}): error TS{}", display_path(diagnostic.0, cwd), diagnostic.1, diagnostic.2, diagnostic.3);
+            last = Some(diagnostic);
+        }
+    }
+    if diagnostics.is_empty() { Ok(ExitCode::SUCCESS) } else { Ok(ExitCode::from(2u8)) }
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    match options(args).and_then(check_project) {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("{}", error);
+            ExitCode::FAILURE
+        }
+    }
+}

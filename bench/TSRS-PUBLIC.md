@@ -1,6 +1,6 @@
 # TSRS public benchmarks
 
-Inventory checked on 2026-12-20. The fastest route to an eligible TsRT comparison is the CLI type check of the two Microsoft projects below. They require zero project dependency installs. Both exercise real multi-file semantic checks and both currently fail TsRT's project entry point and namespace parsing.
+Inventory checked on 2026-12-20. The first targets for an eligible TsRT comparison are the two Microsoft projects below. They require zero project dependency installs. TsRT's project CLI now discovers their complete sets of inputs. Full checking remains blocked by unsupported language features.
 
 ## Versions and sources
 
@@ -32,6 +32,7 @@ The two Microsoft scenarios also define their own `--outdir` methods. TSRS's pub
 - **Lint plus type check publication.** VS Code `1.145.2`, Outline `v1.12.0`, Vue core `v3.5.45`. Rule sets have 7, 23 or 59 type-aware rules. Four-, eight- and sixteen-core settings report wall, total CPU and peak memory of all processes through cgroup v2. Publication used TSRS `0.24.0-ts7.1.0-beta`. Later releases check the files Oxlint lints in the combined mode. Reproducing the published behavior needs pinned tools, generated inputs, and a lint protocol and matching rule findings. [Results, preflight and commands](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/bench/lint-typecheck/RESULTS.md)
 - **PR lint helper and VS Code profiles.** CI reuses `webpack`, `drizzle-orm`, and `xstate-main` in default and fast helper modes. The fixture asks for lint findings. The script compares normalized diagnostics, runs five alternating pairs, and records wall time, instructions and peak RSS. The October VS Code tables additionally exercise the full Oxlint command, helper lifecycle, worker scaling and phase/per-rule probes on a pinned payload. These require the Oxlint protocol and equivalent rules. [CI script](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/bench/lint.mjs) · [VS Code publications](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/bench/RESULTS.md#type-aware-linting-on-vs-code-local-2026-10-15)
 - **Sync Node API microbenchmark.** Public `npm run node -- test/sync/ast.bench.ts` from `npm/tsrs` measures local factory nodes and remote AST traversal with Tinybench. It checks traversal results and requires the same AST and sync APIs on both sides. [Source and variants](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/npm/tsrs/test/sync/ast.bench.ts)
+- **Wasm public study.** The cold and warm Node `tsc()` calls use four catalog projects, `xstate-main`, `webpack`, `Compiler`, and `Compiler-Unions`. The report measures wall, linear memory, process RSS and native instruction counts. A TsRT comparison needs an equivalent WASI/Node host and full result parity. The published ts-rust run reports different webpack diagnostic counts. [Results and exact invocation](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/notes/wasm-build.md#speed-and-memory)
 - **Related verification and research.** `tsrs_determinism` compares ordered diagnostics and exit codes across checker settings for the catalog projects and regression fixtures as a correctness gate. `notes/perf-*.md` reports individual optimization experiments, including workloads described only as private. The release PGO recipes train with public conformance, fourslash, xstate and webpack. [CI gate](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/.github/workflows/ci.yml) · [Upstream performance notes](https://github.com/oxc-project/tsrs/tree/9551cbe0ec390411cd563b46068ea008ab336dfb/notes) · [PGO script](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/.github/scripts/pgo-train.sh)
 
 ## Project inventory
@@ -174,3 +175,15 @@ The second full run took 36.21 seconds with ten sibling busy ticks total and at 
 | Compiler | fast | 571.55 | 26.43 | 553.45 to 610.86 | 69,702 |
 | Compiler-Unions | default | 821.51 | 18.86 | 806.99 to 862.80 | 73,370 |
 | Compiler-Unions | fast | 805.67 | 19.95 | 790.06 to 840.88 | 74,034 |
+
+## Project discovery checkpoint
+
+The native TsRT project CLI accepts the original project arguments. With `TSRT_LIB_DIR` pointing to the verified TypeScript 7.1.2 declaration inputs, `--listFilesOnly` discovers 40 and 35 sources in the same order as TypeScript, plus all 13 standard library files with matching content hashes. The library display order is deterministic local discovery order. The TSRS and TypeScript library orders also differ in this suite. Empty, duplicated or changed files are not treated as an equivalent input set.
+
+For a separate compilation run, remove only `--listFilesOnly` from the preceding discovery probe. Both original projects currently return exit 1 during source parsing. This checkpoint has no TsRT timing. The project checker currently handles a bounded strict global-script subset and emits file-local positions and diagnostic codes for completed checks. The checker still needs non-strict-null settings, namespace merges, real standard-library declarations and diagnostic message arguments for the published projects.
+
+```sh
+TSRT_LIB_DIR="$PWD/.tools/tsrs/crates/tsrs_vfs/libs" build/rts-o3 \
+  -p /path/to/suite/cases/solutions/Compiler --noEmit --incremental false --pretty false --listFilesOnly
+python3 tests/test_project.py --compiler build/rts-o3
+```

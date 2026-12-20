@@ -1,0 +1,365 @@
+use std::fs;
+use std::path::Path;
+
+use super::config::{canonical, join, parent, Config, Paths};
+use crate::scanner;
+
+pub struct Source {
+    pub path: String,
+    pub text: String,
+}
+
+pub struct Inputs {
+    pub sources: Vec<Source>,
+    pub libraries: Vec<Source>,
+}
+
+struct Directive<'a> {
+    path: Option<&'a str>,
+    library: Option<&'a str>,
+    no_default_lib: bool,
+}
+
+fn directive(line: &str) -> Result<Option<Directive<'_>>, &'static str> {
+    if !line.starts_with("///") {
+        return Ok(None);
+    }
+    let rest = line[3..].trim_start();
+    if rest.starts_with("<amd-") {
+        return Err("AMD directives are unsupported in global projects");
+    }
+    if !rest.starts_with("<reference") {
+        return Ok(None);
+    }
+    let rest = rest[10..].trim_start();
+    if !rest.ends_with("/>") {
+        return Err("invalid triple-slash reference");
+    }
+    let body = rest[..rest.len() - 2].trim();
+    let Some(equal) = body.find('=') else {
+        return Err("triple-slash reference requires an attribute");
+    };
+    let attr = body[..equal].trim();
+    let quoted = body[equal + 1..].trim();
+    let bytes = quoted.as_bytes();
+    if bytes.len() < 2 || (bytes[0] != b'"' && bytes[0] != b'\'') || bytes[bytes.len() - 1] != bytes[0] {
+        return Err("invalid triple-slash reference value");
+    }
+    let name = &quoted[1..quoted.len() - 1];
+    if name.is_empty() || name.as_bytes().contains(&bytes[0]) {
+        return Err("only a single triple-slash reference attribute is supported");
+    }
+    let mut result = Directive { path: None, library: None, no_default_lib: false };
+    match attr {
+        "path" => result.path = Some(name),
+        "lib" => result.library = Some(name),
+        "no-default-lib" if name == "true" => result.no_default_lib = true,
+        _ => return Err("unsupported triple-slash reference attribute"),
+    }
+    Ok(Some(result))
+}
+
+fn source_suffix(path: &str) -> bool {
+    path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts")
+}
+
+fn shadowed_declaration(path: &str, paths: &[String]) -> bool {
+    if path.ends_with(".d.ts") {
+        let stem = &path[..path.len() - 5];
+        let typed = format!("{}.ts", stem);
+        let jsx = format!("{}.tsx", stem);
+        return paths.iter().any(|entry| entry == &typed || entry == &jsx);
+    }
+    if path.ends_with(".tsx") {
+        let typed = format!("{}.ts", &path[..path.len() - 4]);
+        return paths.iter().any(|entry| entry == &typed);
+    }
+    false
+}
+
+fn manifest(roots: &Paths) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for entry in &roots.entries {
+        if entry.is_empty() || !source_suffix(entry.as_str()) {
+            return Err(format!("unsupported TypeScript input '{}'", entry));
+        }
+        paths.push(join(roots.base.as_str(), entry.as_str())?);
+    }
+    Ok(paths)
+}
+
+struct Pattern {
+    directory: String,
+    recursive: bool,
+    suffix: String,
+}
+
+fn pattern(base: &str, rule: &str) -> Result<Pattern, String> {
+    let (folder, recursive, suffix) = if rule.ends_with("/**/*.ts") {
+        (&rule[..rule.len() - 8], true, ".ts")
+    } else if rule.ends_with("/**/*") {
+        (&rule[..rule.len() - 5], true, "")
+    } else if rule == "**/*" {
+        (".", true, "")
+    } else if rule == "**/*.ts" {
+        (".", true, ".ts")
+    } else if rule.ends_with("/*.ts") {
+        (&rule[..rule.len() - 5], false, ".ts")
+    } else if rule.ends_with("/*") {
+        (&rule[..rule.len() - 2], false, "")
+    } else if rule == "*.ts" {
+        (".", false, ".ts")
+    } else if rule == "*" {
+        (".", false, "")
+    } else {
+        (rule, true, "")
+    };
+    if folder.is_empty() || folder.contains('*') || folder.contains('?') {
+        return Err(format!("unsupported include pattern '{}'", rule));
+    }
+    Ok(Pattern { directory: join(base, folder)?, recursive, suffix: String::from(suffix) })
+}
+
+fn excluded(path: &str, exclusions: &[String]) -> bool {
+    for excluded in exclusions {
+        if Path::new(path).starts_with(excluded.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_exclusion(exclusions: &mut Vec<String>, path: &str) -> Result<(), String> {
+    match fs::metadata(path) {
+        Ok(_) => exclusions.push(canonical(path)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {}", path, error)),
+    }
+    Ok(())
+}
+
+fn include_roots(config: &Config, paths: &Paths) -> Result<Vec<String>, String> {
+    let mut exclusions = Vec::new();
+    if let Some(exclude) = &config.exclude {
+        for entry in &exclude.entries {
+            if entry.contains('*') || entry.contains('?') {
+                return Err(format!("unsupported exclude pattern '{}'", entry));
+            }
+            add_exclusion(&mut exclusions, join(exclude.base.as_str(), entry.as_str())?.as_str())?;
+        }
+    } else {
+        for entry in &config.output_dirs {
+            add_exclusion(&mut exclusions, entry.as_str())?;
+        }
+    }
+
+    let mut result = Vec::new();
+    for rule in &paths.entries {
+        let pattern = pattern(paths.base.as_str(), rule.as_str())?;
+        let kind = match fs::metadata(pattern.directory.as_str()) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{}: {}", pattern.directory, error)),
+        };
+        let root = canonical(pattern.directory.as_str())?;
+        let root = root.as_str();
+        if kind.is_file() {
+            if source_suffix(root) && !excluded(root, exclusions.as_slice()) {
+                result.push(String::from(root));
+            }
+            continue;
+        }
+        if !kind.is_dir() {
+            return Err(format!("unsupported include root '{}'", root));
+        }
+        let mut pending = Vec::new();
+        pending.push(String::from(root));
+        while let Some(directory) = pending.pop() {
+            if excluded(directory.as_str(), exclusions.as_slice()) {
+                continue;
+            }
+            let entries = fs::read_dir(directory.as_str()).map_err(|error| format!("{}: {}", directory, error))?;
+            let mut candidates = Vec::new();
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("{}: {}", directory, error))?;
+                let name = entry.file_name();
+                let name = name.as_os_str().to_str().ok_or_else(|| format!("non-UTF-8 entry in {}", directory))?;
+                if name.starts_with(".") || name == "node_modules" || name == "bower_components" || name == "jspm_packages" {
+                    continue;
+                }
+                let candidate = join(directory.as_str(), name)?;
+                if excluded(candidate.as_str(), exclusions.as_slice()) {
+                    continue;
+                }
+                let kind = entry.file_type().map_err(|error| format!("{}: {}", candidate, error))?;
+                if kind.is_symlink() {
+                    return Err(format!("unsupported symlink in include search '{}'", candidate));
+                }
+                if kind.is_dir() && pattern.recursive {
+                    subdirs.push(candidate);
+                } else if kind.is_file() && source_suffix(name) && name.ends_with(pattern.suffix.as_str()) {
+                    candidates.push(candidate);
+                }
+            }
+            // TypeScript visits the sorted files in each directory before its
+            // sorted subdirectories. Keep include rules in config order.
+            candidates.sort();
+            result.extend(candidates);
+            subdirs.sort();
+            while let Some(subdir) = subdirs.pop() {
+                pending.push(subdir);
+            }
+        }
+    }
+    Ok(result.iter().filter(|path| !shadowed_declaration(path.as_str(), result.as_slice())).cloned().collect())
+}
+
+struct Loader {
+    inputs: Inputs,
+    seen: Vec<String>,
+    library_refs: Vec<String>,
+    no_default_lib: bool,
+}
+
+impl Loader {
+    fn visit(&mut self, input: &str, is_library: bool, depth: u32) -> Result<(), String> {
+        if depth == 256 {
+            return Err(format!("reference depth exceeds 256 at '{}'", input));
+        }
+        let path = canonical(input)?;
+        if self.seen.iter().any(|entry| entry == &path) {
+            return Ok(());
+        }
+        if !source_suffix(path.as_str()) || !fs::metadata(path.as_str()).map(|meta| meta.is_file()).unwrap_or(false) {
+            return Err(format!("unsupported TypeScript source '{}'", path));
+        }
+        self.seen.push(path.clone());
+        let source = fs::read_to_string(path.as_str()).map_err(|error| format!("{}: {}", path, error))?;
+        let source = if source.as_bytes().starts_with(scanner::UTF8_BOM) {
+            String::from(&source[3..])
+        } else {
+            source
+        };
+        if source.as_bytes().starts_with(scanner::UTF8_BOM) {
+            return Err(format!("{}(1,1) unsupported: multiple UTF-8 byte order marks", path));
+        }
+        let mut cursor = 0usize;
+        while cursor < source.len() {
+            let tail = source[cursor..].trim_start();
+            cursor = source.len() - tail.len();
+            if tail.starts_with("//") {
+                let mut end = cursor;
+                let bytes = source.as_bytes();
+                while end < source.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+                    end += 1;
+                }
+                let parsed = directive(&source[cursor..end]).map_err(|error| {
+                    let (line, column) = scanner::line_and_column(source.as_bytes(), cursor);
+                    format!("{}({},{}) unsupported: {}", path, line, column, error)
+                })?;
+                if let Some(reference) = parsed {
+                    if let Some(relative) = reference.path {
+                        let target = join(parent(path.as_str())?, relative)?;
+                        self.visit(target.as_str(), is_library, depth + 1).map_err(|error| {
+                            let (line, column) = scanner::line_and_column(source.as_bytes(), cursor);
+                            format!("{}({},{}) reference failed: {}", path, line, column, error)
+                        })?;
+                    }
+                    if let Some(library) = reference.library {
+                        if !self.library_refs.iter().any(|entry| entry.as_str() == library) {
+                            self.library_refs.push(String::from(library));
+                        }
+                    }
+                    if reference.no_default_lib && !is_library {
+                        self.no_default_lib = true;
+                    }
+                }
+                cursor = end;
+            } else if tail.starts_with("/*") {
+                if let Some(end) = tail[2..].find("*/") {
+                    cursor += end + 4;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let file = Source { path, text: source };
+        if is_library {
+            self.inputs.libraries.push(file);
+        } else {
+            self.inputs.sources.push(file);
+        }
+        Ok(())
+    }
+}
+
+fn library_dir() -> Result<String, String> {
+    if let Ok(path) = std::env::var("TSRT_LIB_DIR") {
+        return canonical(path.as_str());
+    }
+    let exe = std::env::current_exe().map_err(|error| format!("cannot locate TsRT libraries: {}", error))?;
+    let path = exe.as_path().to_str().ok_or("non-UTF-8 TsRT executable path")?;
+    canonical(join(parent(path)?, "lib")?.as_str()).map_err(|_| {
+        String::from("standard libraries require a lib directory next to the executable or TSRT_LIB_DIR")
+    })
+}
+
+pub fn load(config: &Config) -> Result<Inputs, String> {
+    let mut roots = if let Some(files) = &config.files { manifest(files)? } else { Vec::new() };
+    if let Some(include) = &config.include {
+        roots.extend(include_roots(config, include)?);
+    } else if config.files.is_none() {
+        let include = Paths { base: String::from(parent(config.path.as_str())?), entries: vec![String::from("**/*")] };
+        roots.extend(include_roots(config, &include)?);
+    }
+    if roots.is_empty() {
+        return Err(String::from("the project has no supported input roots"));
+    }
+    let mut loader = Loader {
+        inputs: Inputs { sources: Vec::new(), libraries: Vec::new() },
+        seen: Vec::new(), library_refs: Vec::new(), no_default_lib: false,
+    };
+    for root in &roots {
+        loader.visit(root.as_str(), false, 0)?;
+    }
+
+    if !config.no_lib {
+        let use_default = !loader.no_default_lib && config.lib.is_none();
+        let explicit = config.lib.as_ref().map(|libs| !libs.is_empty()).unwrap_or(false);
+        if use_default || explicit || !loader.library_refs.is_empty() {
+            let dir = library_dir()?;
+            if use_default {
+                let default = match config.default_lib.as_str() {
+                    "es2015" => "lib.es6.d.ts",
+                    _ => "lib.es2026.full.d.ts",
+                };
+                loader.visit(join(dir.as_str(), default)?.as_str(), true, 0)?;
+            }
+            if let Some(libs) = &config.lib {
+                for lib in libs {
+                    if !loader.library_refs.iter().any(|entry| entry == lib) {
+                        loader.library_refs.push(lib.clone());
+                    }
+                }
+            }
+            let mut index = 0usize;
+            while index < loader.library_refs.len() {
+                let lib = loader.library_refs[index].as_str();
+                if lib.is_empty() || !lib.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-') || lib.contains("..") {
+                    return Err(format!("invalid library name '{}'", lib));
+                }
+                let path = match lib {
+                    "es6" => join(dir.as_str(), "lib.es2015.d.ts")?,
+                    "es7" => join(dir.as_str(), "lib.es2016.d.ts")?,
+                    _ => join(dir.as_str(), format!("lib.{}.d.ts", lib).as_str())?,
+                };
+                loader.visit(path.as_str(), true, 0)?;
+                index += 1;
+            }
+        }
+    }
+    Ok(loader.inputs)
+}
