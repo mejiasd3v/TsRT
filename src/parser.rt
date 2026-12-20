@@ -72,11 +72,13 @@ pub const NODE_FUNCTION_EXPRESSION: u16 = 219;
 pub const NODE_ARROW_FUNCTION: u16 = 220;
 pub const NODE_DELETE_EXPRESSION: u16 = 221;
 pub const NODE_TYPEOF_EXPRESSION: u16 = 222;
+pub const NODE_VOID_EXPRESSION: u16 = 223;
 pub const NODE_PREFIX_UNARY_EXPRESSION: u16 = 225;
 pub const NODE_POSTFIX_UNARY_EXPRESSION: u16 = 226;
 pub const NODE_BINARY_EXPRESSION: u16 = 227;
 pub const NODE_CONDITIONAL_EXPRESSION: u16 = 228;
 pub const NODE_TEMPLATE_EXPRESSION: u16 = 229;
+pub const NODE_SPREAD_ELEMENT: u16 = 231;
 pub const NODE_CLASS_EXPRESSION: u16 = 232;
 pub const NODE_EXPRESSION_WITH_TYPE_ARGUMENTS: u16 = 234;
 pub const NODE_AS_EXPRESSION: u16 = 235;
@@ -96,6 +98,8 @@ pub const NODE_CONTINUE_STATEMENT: u16 = 252;
 pub const NODE_BREAK_STATEMENT: u16 = 253;
 pub const NODE_RETURN_STATEMENT: u16 = 254;
 pub const NODE_SWITCH_STATEMENT: u16 = 256;
+pub const NODE_THROW_STATEMENT: u16 = 258;
+pub const NODE_TRY_STATEMENT: u16 = 259;
 pub const NODE_VARIABLE_DECLARATION: u16 = 261;
 pub const NODE_VARIABLE_DECLARATION_LIST: u16 = 262;
 pub const NODE_FUNCTION_DECLARATION: u16 = 263;
@@ -109,8 +113,10 @@ pub const NODE_CASE_BLOCK: u16 = 270;
 pub const NODE_CASE_CLAUSE: u16 = 297;
 pub const NODE_DEFAULT_CLAUSE: u16 = 298;
 pub const NODE_HERITAGE_CLAUSE: u16 = 299;
+pub const NODE_CATCH_CLAUSE: u16 = 300;
 pub const NODE_PROPERTY_ASSIGNMENT: u16 = 303;
 pub const NODE_SHORTHAND_PROPERTY_ASSIGNMENT: u16 = 304;
+pub const NODE_SPREAD_ASSIGNMENT: u16 = 305;
 pub const NODE_ENUM_MEMBER: u16 = 306;
 pub const NODE_SOURCE_FILE: u16 = 307;
 
@@ -127,6 +133,8 @@ pub const NODE_FLAG_BINDING_ELEMENT_DEFAULT: u16 = 2;
 
 // Namespace, enum, variable statement and function declaration flags.
 pub const NODE_FLAG_AMBIENT_CONTEXT: u16 = 1;
+// An unimplemented, non-ambient FunctionDeclaration signature.
+pub const NODE_FLAG_FUNCTION_OVERLOAD: u16 = 2;
 // Parameter flags. A default value is the last child.
 pub const NODE_FLAG_PARAMETER_DEFAULT: u16 = 1;
 pub const NODE_FLAG_PARAMETER_THIS: u16 = 2;
@@ -1820,6 +1828,8 @@ impl<'a> Parser<'a> {
             }
             Kind::ReturnKeyword => self.parse_return_statement(),
             Kind::SwitchKeyword => self.parse_switch_statement(),
+            Kind::ThrowKeyword => self.parse_throw_statement(),
+            Kind::TryKeyword => self.parse_try_statement(),
             Kind::ForKeyword => self.parse_for_statement(),
             Kind::WhileKeyword => self.parse_while_statement(),
             Kind::DoKeyword => self.parse_do_statement(),
@@ -2450,6 +2460,7 @@ impl<'a> Parser<'a> {
             return NONE;
         }
 
+        let mut flags = if inherited_ambient { NODE_FLAG_AMBIENT_CONTEXT } else { 0 };
         if ambient {
             if self.token == Kind::OpenBraceToken {
                 return self.set_error(self.token_start(), "ambient function body");
@@ -2457,6 +2468,10 @@ impl<'a> Parser<'a> {
             if !self.parse_semicolon() {
                 return NONE;
             }
+        } else if self.token != Kind::OpenBraceToken && self.can_parse_semicolon() {
+            self.require_type_semantics(fn_start, "function overload declaration");
+            self.parse_semicolon();
+            flags |= NODE_FLAG_FUNCTION_OVERLOAD;
         } else {
             let body = self.parse_function_body();
             if self.error.is_some() {
@@ -2466,7 +2481,6 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.node_pos();
-        let flags = if inherited_ambient { NODE_FLAG_AMBIENT_CONTEXT } else { 0 };
         self.alloc_node(NODE_FUNCTION_DECLARATION, flags, pos, end, first, fn_start)
     }
 
@@ -2779,6 +2793,78 @@ impl<'a> Parser<'a> {
             self.link_child(&mut first, &mut last, stmt);
         }
         first
+    }
+
+    fn parse_throw_statement(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        let keyword_end = self.scanner.token_end();
+        self.next_token();
+        if self.has_preceding_line_break() {
+            return self.set_error(keyword_end, "line break after throw");
+        }
+        let expression = self.parse_expression_allow_in();
+        if self.error.is_some() || !self.parse_semicolon() {
+            return NONE;
+        }
+        self.require_type_semantics(start, "throw statement");
+        self.alloc_node(NODE_THROW_STATEMENT, 0, pos, self.node_pos(), expression, start)
+    }
+
+    fn parse_try_statement(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.next_token();
+        let block = self.parse_block();
+        if self.error.is_some() {
+            return NONE;
+        }
+        let mut last = block;
+        if self.token == Kind::CatchKeyword {
+            let handler = self.parse_catch_clause();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.nodes[last as usize].next_sibling = handler;
+            last = handler;
+        }
+        if self.parse_optional(Kind::FinallyKeyword) {
+            let cleanup = self.parse_block();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.nodes[last as usize].next_sibling = cleanup;
+        } else if last == block {
+            return self.set_error(self.token_start(), "expected catch or finally");
+        }
+        self.require_type_semantics(start, "try statement");
+        self.alloc_node(NODE_TRY_STATEMENT, 0, pos, self.node_pos(), block, start)
+    }
+
+    fn parse_catch_clause(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.next_token();
+        let declaration = if self.parse_optional(Kind::OpenParenToken) {
+            let declaration = self.parse_variable_declaration(false);
+            if self.error.is_some() || !self.parse_expected(Kind::CloseParenToken, "expected ) after catch binding") {
+                return NONE;
+            }
+            declaration
+        } else {
+            NONE
+        };
+        let block = self.parse_block();
+        if self.error.is_some() {
+            return NONE;
+        }
+        let first = if declaration == NONE {
+            block
+        } else {
+            self.nodes[declaration as usize].next_sibling = block;
+            declaration
+        };
+        self.alloc_node(NODE_CATCH_CLAUSE, 0, pos, self.node_pos(), first, start)
     }
 
     fn parse_switch_statement(&mut self) -> u32 {
@@ -3348,7 +3434,8 @@ impl<'a> Parser<'a> {
         let left_kind = self.nodes[left as usize].kind;
         let mut last_was_unary = left_kind == NODE_PREFIX_UNARY_EXPRESSION
             && !is_update_operator(self.nodes[left as usize].flags)
-            || left_kind == NODE_TYPEOF_EXPRESSION || left_kind == NODE_TYPE_ASSERTION_EXPRESSION;
+            || matches!(left_kind, NODE_DELETE_EXPRESSION | NODE_TYPEOF_EXPRESSION
+                | NODE_VOID_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION);
         let mut last_precedence = u8::MAX;
         loop {
             let op = self.binary_operator();
@@ -3426,13 +3513,10 @@ impl<'a> Parser<'a> {
                 self.alloc_node(NODE_TYPE_ASSERTION_EXPRESSION, 0, pos, self.node_pos(), ty, start)
             }
             Kind::PlusToken | Kind::MinusToken | Kind::TildeToken | Kind::ExclamationToken
-            | Kind::TypeOfKeyword | Kind::DeleteKeyword => {
+            | Kind::TypeOfKeyword | Kind::DeleteKeyword | Kind::VoidKeyword => {
                 let pos = self.node_pos();
                 let op_start = self.token_start();
                 let op_kind = self.token as u16;
-                if self.token == Kind::DeleteKeyword {
-                    self.require_type_semantics(op_start, "delete expression");
-                }
                 self.next_token();
                 let operand = self.parse_unary_expression_or_higher();
                 if self.error.is_some() {
@@ -3445,13 +3529,20 @@ impl<'a> Parser<'a> {
                     );
                 }
                 let end = self.node_pos();
-                if op_kind == Kind::TypeOfKeyword as u16 {
-                    self.alloc_node(NODE_TYPEOF_EXPRESSION, 0, pos, end, operand, op_start)
-                } else if op_kind == Kind::DeleteKeyword as u16 {
-                    self.alloc_node(NODE_DELETE_EXPRESSION, 0, pos, end, operand, op_start)
-                } else {
-                    self.alloc_node(NODE_PREFIX_UNARY_EXPRESSION, op_kind, pos, end, operand, op_start)
-                }
+                let kind = match op_kind {
+                    x if x == Kind::TypeOfKeyword as u16 => NODE_TYPEOF_EXPRESSION,
+                    x if x == Kind::DeleteKeyword as u16 => {
+                        self.require_type_semantics(op_start, "delete expression");
+                        NODE_DELETE_EXPRESSION
+                    }
+                    x if x == Kind::VoidKeyword as u16 => {
+                        self.require_type_semantics(op_start, "void expression");
+                        NODE_VOID_EXPRESSION
+                    }
+                    _ => NODE_PREFIX_UNARY_EXPRESSION,
+                };
+                let flags = if kind == NODE_PREFIX_UNARY_EXPRESSION { op_kind } else { 0 };
+                self.alloc_node(kind, flags, pos, end, operand, op_start)
             }
             Kind::PlusPlusToken | Kind::MinusMinusToken => {
                 let pos = self.node_pos();
@@ -3563,7 +3654,7 @@ impl<'a> Parser<'a> {
     fn parse_arguments(&mut self, mut last: u32) {
         self.next_token(); // (
         while !self.parse_optional(Kind::CloseParenToken) {
-            let arg = self.parse_assignment_expression_allow_in();
+            let arg = self.parse_array_or_argument_element();
             if self.error.is_some() {
                 return;
             }
@@ -3653,6 +3744,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_spread(&mut self, kind: u16, reason: &'static str) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.next_token();
+        let value = self.parse_assignment_expression_allow_in();
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.require_type_semantics(start, reason);
+        self.alloc_node(kind, 0, pos, self.node_pos(), value, start)
+    }
+
+    fn parse_array_or_argument_element(&mut self) -> u32 {
+        if self.token == Kind::DotDotDotToken {
+            return self.parse_spread(NODE_SPREAD_ELEMENT, "spread element");
+        }
+        self.parse_assignment_expression_allow_in()
+    }
+
     fn parse_array_literal_expression(&mut self) -> u32 {
         let pos = self.node_pos();
         let lbracket_start = self.token_start();
@@ -3668,13 +3778,10 @@ impl<'a> Parser<'a> {
         let mut last = NONE;
         if !self.parse_optional(Kind::CloseBracketToken) {
             loop {
-                if self.token == Kind::DotDotDotToken {
-                    return self.set_error(self.token_start(), "spread element");
-                }
                 if self.token == Kind::CommaToken {
                     return self.set_error(self.token_start(), "array elision");
                 }
-                let elem = self.parse_assignment_expression_allow_in();
+                let elem = self.parse_array_or_argument_element();
                 if self.error.is_some() {
                     return NONE;
                 }
@@ -3748,10 +3855,15 @@ impl<'a> Parser<'a> {
     fn parse_object_literal_element(&mut self) -> u32 {
         let pos = self.node_pos();
         if self.token == Kind::DotDotDotToken {
-            return self.set_error(self.token_start(), "spread property");
+            return self.parse_spread(NODE_SPREAD_ASSIGNMENT, "spread property");
         }
         let is_shorthand_allowed = is_binding_identifier_kind(self.token);
-        let name = self.parse_property_name("expected property name");
+        let name = if self.token == Kind::StringLiteral {
+            self.require_type_semantics(self.token_start(), "quoted object property");
+            self.parse_literal()
+        } else {
+            self.parse_property_name("expected property name")
+        };
         if self.error.is_some() {
             return NONE;
         }
@@ -3819,6 +3931,15 @@ impl<'a> Parser<'a> {
             Kind::NumericLiteral | Kind::StringLiteral => self.parse_literal(),
             Kind::TemplateHead | Kind::NoSubstitutionTemplateLiteral => self.parse_template_expression(),
             Kind::TrueKeyword | Kind::FalseKeyword | Kind::NullKeyword | Kind::ThisKeyword => self.parse_token_node(),
+            Kind::SlashToken | Kind::SlashEqualsToken => {
+                let start = self.token_start();
+                self.token = self.scanner.re_scan_slash_token();
+                if let Some(error) = self.scanner.error() {
+                    return self.set_error(error.pos, error.reason);
+                }
+                self.require_type_semantics(start, "regular expression literal");
+                self.parse_literal()
+            }
             Kind::BigIntLiteral => self.set_error(self.token_start(), "bigint literal"),
             Kind::EndOfFile => self.set_error(self.token_start(), "unexpected end of file"),
             kind => {
