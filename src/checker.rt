@@ -17,7 +17,7 @@
 
 use crate::binder::{
     hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER, DIAG_INVALID_USE_IN_STRICT_MODE,
-    SYMBOL_FUNCTION, SYMBOL_INTERFACE, SYMBOL_TYPE_ALIAS,
+    SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_FUNCTION, SYMBOL_INTERFACE, SYMBOL_TYPE_ALIAS,
 };
 use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
@@ -101,6 +101,7 @@ pub const DIAG_DUPLICATE_FUNCTION: u32 = 2393;
 pub const DIAG_SUBSEQUENT_VAR_TYPE: u32 = 2403;
 pub const DIAG_INCORRECTLY_EXTENDS: u32 = 2430;
 pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
+pub const DIAG_BLOCK_SCOPED_USED_BEFORE_DECL: u32 = 2448;
 pub const DIAG_USED_BEFORE_ASSIGNED: u32 = 2454;
 pub const DIAG_CIRCULAR_TYPE_ALIAS: u32 = 2456;
 pub const DIAG_CANNOT_USE_AS_INDEX: u32 = 2538;
@@ -2623,6 +2624,43 @@ impl<'a> Checker<'a> {
         Ok(resolved)
     }
 
+    fn is_same_function_scope(&self, usage_scope: u32, decl_scope: u32) -> bool {
+        let mut s = usage_scope;
+        while s != NONE {
+            if s == decl_scope {
+                return true;
+            }
+            if self.bound.scopes[s as usize].kind == NODE_FUNCTION_DECLARATION {
+                return false;
+            }
+            s = self.bound.scopes[s as usize].parent;
+        }
+        false
+    }
+
+    fn check_var_used_before_decl(&mut self, sym_id: u32, ty: u32, pos: u32, check_uninit: bool) {
+        let sym = &self.bound.symbols[sym_id as usize];
+        let ext = self.sym_flags_ext[sym_id as usize];
+        let same_fn = self.is_same_function_scope(self.current_scope, sym.scope_id);
+        let used_before_decl = same_fn && pos < sym.name_start;
+        if used_before_decl && (sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE) != 0 {
+            self.error_at(pos, DIAG_BLOCK_SCOPED_USED_BEFORE_DECL);
+        }
+        if !same_fn || (!check_uninit && !used_before_decl) {
+            return;
+        }
+        let needs_assigned = ty != TY_ANY
+            && ty != TY_UNDEFINED
+            && ty != TY_UNKNOWN
+            && ty != TY_VOID
+            && ty != TY_ERROR;
+        if needs_assigned
+            && (((ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) == 0) || used_before_decl)
+        {
+            self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
+        }
+    }
+
     fn resolve_identifier(&mut self, name_bytes: &[u8], pos: u32, for_call: bool) -> Result<(u32, u32), CheckError> {
         if self.current_scope != NONE {
             if let Some(sym_id) = self.bound.resolve(self.bytes, self.current_scope, name_bytes) {
@@ -2632,16 +2670,7 @@ impl<'a> Checker<'a> {
                 }
                 let ty = self.resolve_variable_symbol(sym_id)?;
                 let ext = self.sym_flags_ext[sym_id as usize];
-                if !for_call
-                    && (ext & EXT_UNINIT) != 0
-                    && (ext & EXT_NO_TYPE_ANN) == 0
-                    && ty != TY_ANY
-                    && ty != TY_UNDEFINED
-                    && ty != TY_VOID
-                    && ty != TY_ERROR
-                {
-                    self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
-                }
+                self.check_var_used_before_decl(sym_id, ty, pos, !for_call);
                 if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
                     return Ok((TY_UNDEFINED, sym_id));
                 }
@@ -2967,19 +2996,19 @@ impl<'a> Checker<'a> {
                 }
                 let ty = self.resolve_variable_symbol(sym_id)?;
                 let ext = self.sym_flags_ext[sym_id as usize];
-                if (ext & EXT_UNINIT) != 0
-                    && (ext & EXT_NO_TYPE_ANN) == 0
-                    && ty != TY_ANY
-                    && ty != TY_UNDEFINED
-                    && ty != TY_VOID
-                    && ty != TY_ERROR
-                {
-                    self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
-                }
+                self.check_var_used_before_decl(sym_id, ty, pos, true);
                 if (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
                     return Ok(TY_UNDEFINED);
                 }
                 return Ok(ty);
+            }
+            if self
+                .bound
+                .resolve_type(self.bytes, self.current_scope, name_bytes)
+                .is_some()
+            {
+                self.error_at(pos, DIAG_TYPE_ONLY_VALUE);
+                return Ok(TY_ERROR);
             }
         }
         self.error_at(pos, DIAG_NO_VALUE_FOR_SHORTHAND);
