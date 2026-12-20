@@ -7,18 +7,23 @@ use Microsoft's TypeScript 7.1.2 compiler as an independent reference.
 
 ## Current scope
 
-The compiler lives in [src/main.rt](src/main.rt), [src/binder.rt](src/binder.rt),
-[src/parser.rt](src/parser.rt) and [src/scanner.rt](src/scanner.rt), using
-Rattle's Rust dialect with no TypeScript runtime dependency:
+The compiler lives in [src/main.rt](src/main.rt), [src/checker.rt](src/checker.rt),
+[src/binder.rt](src/binder.rt), [src/parser.rt](src/parser.rt) and
+[src/scanner.rt](src/scanner.rt), using Rattle's Rust dialect with no TypeScript
+runtime dependency:
 
 - `src/scanner.rt` is a bounded ASCII port of upstream `tsrs`'s plain scanner.
 - `src/parser.rt` is a compact flat-arena recursive-descent / precedence-climbing
   port of core `tsrs_parser` built directly atop `src/scanner.rt`.
 - `src/binder.rt` is a flat-arena port of core `tsrs_binder` built directly atop
   `src/parser.rt` with real per-scope open-addressing hash tables.
-- `src/main.rt` consumes the parsed AST and bound `BoundProgram` directly (no
-  separate `lex()` pass or independent parser) to collect function signatures,
-  resolve symbols, type-check, report diagnostics, and emit JavaScript.
+- `src/checker.rt` is a compact flat-array port of core `tsrs_checker` built
+  directly atop `src/parser.rt` and `src/binder.rt`, reusing bound scopes and
+  declaration identities with no re-binding or JS serialization.
+- `src/main.rt` runs `parser::parse`, `binder::bind`, and `checker::check`
+  before a pure JavaScript emitter pass (no duplicate semantic pass or separate
+  `lex()`), and dispatches the `--check`, `--check-time`, `--bind`,
+  `--bind-time`, `--parse`, and scanner CLI modes.
 
 ### Compiler mode (`build/rts FILE.ts`)
 
@@ -34,7 +39,9 @@ Supported compiler checking and emit subset:
   `number`, `boolean` or `string` types.
 - Named functions with a single `return` statement (no newline after `return`),
   primitive parameters (optional annotations; trailing commas allowed),
-  inferred or annotated return types, nested calls (trailing commas allowed)
+  inferred or annotated return types (including forward calls to unannotated
+  single-return functions), direct self-calls returning `never`, circular
+  unannotated return chains (`TS7023`), nested calls (trailing commas allowed),
   and primitive expressions.
 - Simple decimal numbers (no leading zero, no leading/trailing dot, no
   separators, exponents, radix prefixes or `n` suffix), unescaped printable
@@ -44,11 +51,11 @@ Supported compiler checking and emit subset:
 - Line comments (`//`), block comments (`/* ... */`), leading `#!` shebangs,
   semicolons, and ASI as handled by the scanner and parser.
 
-**Binder, parser, and scanner support are broader than compilation.** Compiler
-mode runs `binder::bind` on the parsed AST, resolves function, parameter, and
-top-level variable lookups through the bound per-scope tables, and emits
-selected binder diagnostics directly as semantic errors (exit status 2 after
-JavaScript emission, matching `tsc 7.1.2`):
+**Checker, binder, parser, and scanner support are broader than normal JS
+emission.** Compiler mode runs `binder::bind` and `checker::check` on the parsed
+AST before emitting JavaScript, resolves lookups through the bound per-scope
+tables, and emits selected binder diagnostics directly as semantic errors (exit
+status 2 after JavaScript emission, matching `tsc 7.1.2`):
 
 - Simple top-level duplicate `let`/`const` declarations and `let` followed by
   `var` (`TS2451`, first declaration's type wins for downstream checks).
@@ -57,19 +64,73 @@ JavaScript emission, matching `tsc 7.1.2`):
   still apply; repeated `(line, column, code)` diagnostics are deduplicated).
 
 Other bind diagnostics and merges remain explicitly rejected as `unsupported`
-with exit status 1 and no partial JavaScript: strict-mode `eval`/`arguments`
-names (`TS1100`, where `tsc` also reports lib conflicts), merged `var`
-declarations (`var`+`var`, `TS2403`), duplicate `function` implementations
-(`TS2393`), and `function` conflicting with `var`/`let`/`const` in either order.
-Constructs parsed into the AST or tokenized outside the compiler subset (such as
-nested blocks, extra binary operators like `**`, shifts, bitwise or logical
-operators, prefix `~`, `null`, `TypeReference` annotations, additional keyword
-types, empty statements, multi-declarator lists, uninitialized variable
-declarations, bare `return`, general property access, and tokens outside the
-parser grammar) are likewise rejected as `unsupported` with exit status 1 and no
-partial JavaScript. Forward or recursive calls require an annotated return type.
-TsRT lacks full scope and literal-type analysis, a standard library, syntax
-error recovery, and a general formatter. Only use trusted test files.
+with exit status 1 and no partial JavaScript in normal compiler mode: strict-mode
+`eval`/`arguments` names (`TS1100`, where `tsc` also reports lib conflicts),
+merged `var` declarations (`var`+`var`, `TS2403`), duplicate `function`
+implementations (`TS2393`), and `function` conflicting with `var`/`let`/`const`
+in either order. Constructs parsed into the AST or tokenized outside the
+compiler emit subset (such as nested blocks, multi-statement function bodies,
+extra binary operators like `**`, shifts, bitwise or logical operators, prefix
+`~`, `null`, `TypeReference` annotations, additional keyword types beyond
+`number`/`boolean`/`string`, empty statements, multi-declarator lists,
+uninitialized variable declarations, bare `return`, general property access, and
+tokens outside the parser grammar) are likewise rejected as `unsupported` with
+exit status 1 and no partial JavaScript. Forward calls to unannotated
+single-return functions and bare/parenthesized direct self-recursion are
+supported (no return annotation required); non-trivial unannotated return cycles
+report `TS7023` on every participating frame and resolve to `any`. TsRT has no
+standard library (only a minimal `Error.isError` hook), no general control-flow
+narrowing, no union or full literal types (only direct-literal disjoint
+equality checks for `TS2367`), no syntax error recovery, and no general
+formatter. Only use trusted test files.
+
+### Checker CLI (`build/rts --check FILE.ts REPEATS` / `--check-time`)
+
+The binary exposes checker modes using `src/checker.rt` atop `src/binder.rt`,
+`src/parser.rt`, and `src/scanner.rt` (with no JavaScript serialization):
+
+```sh
+build/rts --check FILE.ts 0              # dump one line per named declaration in AST preorder:
+                                         # "<declaration_kind> <name_pos> <name_end> <type_tag>"
+build/rts --check FILE.ts REPEATS        # read once, fresh parse + bind + check + verify/checksum
+                                         # REPEATS times in-process (no timer calls), print:
+                                         # "<total_rows> <wrapping_u64_checksum>"
+build/rts --check-time FILE.ts REPEATS   # REPEATS >= 1 only; same stdout as --check, times only
+                                         # fresh checker setup + full-source check/diagnostic
+                                         # check per iteration with std::time::Instant
+                                         # (CLOCK_MONOTONIC) and prints "check_ns <total>" on
+                                         # stderr on success only
+```
+
+Rows cover named `FunctionDeclaration` (`263`), `Parameter` (`170`), and
+`VariableDeclaration` (`261`) nodes in AST preorder using raw numeric TSRS
+`Kind`, full-start UTF-8 byte offsets (including leading trivia), and exclusive
+byte ends (same as `--bind`). `type_tag` comes from the checked symbol type of
+variables and parameters and the signature return type of functions, normalized
+to primitive families for observation only: `1=number`, `2=string`, `3=boolean`,
+`4=void`, `5=any`, `6=undefined`, `7=never`, `8=unknown`, `9=null`. Every dumped
+and timed row verifies owner-scope table lookup and tag bounds (`1..=9`);
+unsupported projections fail with exit status 1 rather than guessing. Positive
+`REPEATS` seeds `checksum = 0u64` once and accumulates
+`checksum = checksum.wrapping_mul(31).wrapping_add(value)` across all 4 fields
+in row order across all iterations; each iteration drops its AST,
+`BoundProgram`, and `CheckedProgram`.
+
+In `--check-time`, IO, parsing, binding, row/checksum verification, and
+teardown run outside the clock on every iteration, with no cross-iteration
+cache reuse; elapsed nanoseconds are accumulated with checked `u64` arithmetic.
+On semantic or binder errors (`TS1100`, `TS2300`, `TS2451`, `TS2393`, `TS2403`,
+`TS1155`, `TS2454`, `TS7006`, `TS7023`, etc.), both `--check` and `--check-time`
+exit with status 2, empty stdout, and sorted/deduplicated
+`TS<code> <line> <column>` (1-based) lines on stderr (no `check_ns`). On syntax
+errors, unsupported constructs, or invalid CLI (including `--check-time` with
+`REPEATS = 0`), they exit with status 1, empty stdout, and non-empty stderr (no
+`check_ns`).
+
+Use `./bench/build-tsrs-checker.sh` to build the upstream reference driver
+(`build/tsrs-check`), and see [bench/CHECKER.md](bench/CHECKER.md) for the
+checker differential harness, corpus, and benchmark documentation (results are
+maintained there independently). No performance conclusions are reported here.
 
 ### Binder CLI (`build/rts --bind FILE.ts REPEATS` / `--bind-time`)
 
@@ -164,17 +225,62 @@ corpus, differential runner and measurement methodology.
 
 ## TSRS port and attribution
 
-[src/scanner.rt](src/scanner.rt), [src/parser.rt](src/parser.rt), and
-[src/binder.rt](src/binder.rt) are adapted from
-[oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
+[src/scanner.rt](src/scanner.rt), [src/parser.rt](src/parser.rt),
+[src/binder.rt](src/binder.rt), and [src/checker.rt](src/checker.rt) are adapted
+from [oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
 [`9551cbe0ec390411cd563b46068ea008ab336dfb`](https://github.com/oxc-project/tsrs/tree/9551cbe0ec390411cd563b46068ea008ab336dfb)
 (`crates/tsrs_scanner/src/scanner.rs`,
 `crates/tsrs_parser/src/parser_{1,2,3}.rs`,
-`crates/tsrs_binder/src/binder.rs`, and
+`crates/tsrs_binder/src/binder.rs`,
+`crates/tsrs_checker/src/{checker_02.rs,checker_03.rs,checker_04.rs,checker_06.rs,checker_10.rs}`,
+`crates/tsrs_diagnostics/src/generated.rs`, and
 `crates/tsrs_ast/src/{kind.rs,precedence.rs,generated.rs,symbolflags.rs}`,
 Apache-2.0). Upstream license and notices are kept in
 [third_party/tsrs/LICENSE](third_party/tsrs/LICENSE) and
 [third_party/tsrs/NOTICE](third_party/tsrs/NOTICE).
+
+### Checker scope and limitations
+
+Ported core script checker (`src/checker.rt`):
+
+- Flat-array symbol/type state (`node_scope`, `sym_types`, `sym_fn_id`,
+  `sym_flags_ext`, `functions`, `params`, reusable `args_buf`, `resolving_fns`)
+  built directly over `BoundProgram` with no per-function or per-call heap
+  allocations and no line/column scanning on valid programs.
+- Primitive declarations and inference across the 9 observable primitive
+  families (`number`, `string`, `boolean`, `void`, `any`, `undefined`, `never`,
+  `unknown`, `null`), function signatures with typed/untyped (`TS7006`)
+  parameters, lazy memoized return inference (including forward calls to
+  unannotated functions and forward variable references), call arity (`TS2554`)
+  and first-failing-argument assignability (`TS2345`) with nested argument
+  checking, assignability (`TS2322`), unary (`!`, `-`, `+`, and `~` in
+  `--check`) and binary operator checks (including `TS18046`/`TS18050`/`TS2447`
+  and direct-literal disjoint `TS2367`).
+- Direct (optionally parenthesized) self-calls in unannotated `return`
+  statements infer `never` while still checking call arguments; indirect/mutual
+  unannotated return cycles mark every participating frame on `resolving_fns`
+  with `TS7023` and resolve to `any` (explicit return annotations break cycles).
+- In `--check`/`--check-time` mode, also supports multi-statement function
+  bodies, nested lexical blocks, shadowing, `var` hoisting, `var` merging
+  (`TS2403`), duplicate functions (`TS2393`), uninitialized `const` (`TS1155`)
+  and reads (`TS2454`), `TS1100` strict-mode names, and `null`/`undefined`
+  values. Normal JS emission stays narrower as described above.
+
+Limitations relative to TSRS:
+
+- No standard library (`lib.*.d.ts`), only the minimal ES2026 `Error.isError`
+  global hook; strict-mode `eval`/`arguments` reports `TS1100` without
+  lib-collision `TS2451`/`TS2300`.
+- No general control-flow narrowing, no union/intersection/object/generic/enum/
+  symbol/bigint types, no `null` type annotation (not emitted by
+  `src/parser.rt`), and no full literal types (literals normalize to primitive
+  families for observation; only direct-literal `==`/`!=`/`===`/`!==` checks
+  compare literal values). Union return types and mixed-type logical
+  expressions (`&&`/`||`/`??`) fail explicitly as `unsupported` (exit status 1).
+- Normal compiler mode keeps a narrower JS emit subset (rejecting nested blocks,
+  multi-statement function bodies, multi-declarators, uninitialized variables,
+  merged `var`, duplicate functions, `TS1100`, extra keyword types, `~`, and
+  extended binary operators as `unsupported`).
 
 ### Binder scope and limitations
 
@@ -296,6 +402,12 @@ Once an `-O3`-capable Rattle compiler is available under `.tools/rattle`,
 ./scripts/build.sh
 THREADS=2 ./scripts/build-o3.sh
 ./build/rts-o3 tests/fixtures/functions.ts
+./build/rts-o3 bench/checker-corpus/valid/recursion_and_forward_chain.ts
+./build/rts-o3 bench/checker-corpus/errors/cycles_and_nested_calls.errors.ts
+./build/rts-o3 --check tests/fixtures/functions.ts 0
+./build/rts-o3 --check-time tests/fixtures/functions.ts 1
+./build/rts-o3 --check bench/checker-corpus/valid/recursion_and_forward_chain.ts 0
+./build/rts-o3 --check bench/checker-corpus/errors/cycles_and_nested_calls.errors.ts 0
 ./build/rts-o3 --bind tests/fixtures/functions.ts 0
 ./build/rts-o3 --bind-time tests/fixtures/functions.ts 1
 ./build/rts-o3 --parse tests/fixtures/primitives.ts 0
@@ -311,6 +423,8 @@ python3 tests/differential.py --compiler build/rts-o3
 python3 tests/test_comments.py
 python3 tests/test_keywords.py
 python3 bench/bench_parser.py --diff-only
+python3 bench/bench_binder.py --diff-only --verify-tsc --bind-time
+python3 bench/bench_checker.py --diff-only --verify-tsc --check-time
 ```
 
 `scripts/test-host.sh` stages `src/*.rt` as `.rs` (stripping
