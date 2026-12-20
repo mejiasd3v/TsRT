@@ -19,6 +19,17 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn non_callable_diagnostic(&mut self, pos: u32, ty: u32) {
+        if !self.opts.strict_null_checks {
+            let code = match non_widening_nullish(ty) {
+                TY_NULL => Some(DIAG_CALL_POSSIBLY_NULL),
+                TY_UNDEFINED => Some(DIAG_CALL_POSSIBLY_UNDEFINED),
+                _ => None,
+            };
+            if let Some(code) = code {
+                self.error_at(pos, code);
+                return;
+            }
+        }
         let code = if self.class_constructor(ty).is_some() { DIAG_CLASS_NOT_CALLABLE } else { DIAG_NOT_CALLABLE };
         self.error_at(pos, code);
     }
@@ -187,7 +198,9 @@ impl<'a> Checker<'a> {
                     } else {
                         let (optional, annotation, initializer) = self.class_field_parts(member, name)?;
                         let ty = self.parse_annotation(annotation)?;
-                        if !optional && initializer == NONE && !self.is_assignable(ty, TY_UNDEFINED) {
+                        if self.opts.strict_null_checks && !optional && initializer == NONE
+                            && !self.is_assignable(ty, TY_UNDEFINED)
+                        {
                             required_initializers.push(name);
                         }
                         (if optional { self.union_of(ty, TY_UNDEFINED) } else { ty }, optional)

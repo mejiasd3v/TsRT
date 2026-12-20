@@ -2,6 +2,7 @@
 """Exercise the native project entry point against independent TypeScript."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -100,6 +101,126 @@ declare namespace AmbientShapes {
     assert syntax.returncode == 1 and syntax.stdout == "" and "inputs.d.ts(2,1) unsupported" in syntax.stderr, syntax
 
 
+def check_strictness_overrides(compiler, oracles, directory):
+    libraries = directory / "libraries"
+    put(libraries / "lib.es5.d.ts", GLOBALS)
+    put(directory / "base.json", json.dumps({
+        "compilerOptions": {"strict": True, "target": "es2026", "lib": ["es5"], "types": []},
+        "files": ["source.ts"],
+    }))
+    put(directory / "loose.json", json.dumps({
+        "extends": "./base",
+        "compilerOptions": {"strictNullChecks": False, "strictFunctionTypes": False},
+    }))
+    put(directory / "nulls.json", '{"extends":"./loose","compilerOptions":{"strictNullChecks":true}}')
+    put(directory / "variance.json", '{"extends":"./loose","compilerOptions":{"strictFunctionTypes":true}}')
+    put(directory / "strict-alias.json", json.dumps({
+        "extends": "./base",
+        "compilerOptions": {"strict": False, "noImplicitAny": True, "noImplicitThis": True, "alwaysStrict": True},
+    }))
+
+    def check(profile, status):
+        native = run(compiler, directory, "-p", profile, *FLAGS, libs=libraries)
+        for oracle in oracles:
+            compare(native, run(oracle, directory, "-p", profile, *FLAGS), status)
+        return native.stdout
+
+    source = directory / "source.ts"
+    put(source, """\
+declare const source: {value?: number} | null;
+const value: number = source.value;
+declare const lookup: "value" | null;
+const keyed: number = source[lookup];
+let unassigned: number;
+const read: number = unassigned;
+const earlier: number = later;
+let later: number;
+declare function accepts(value: number): number;
+const fromCall: number = accepts(undefined);
+function maybeReturns(value?: number): number {
+    if (value) { return null; }
+}
+class PendingValue { contents: number; }
+namespace OptionScope {
+    export function use(value: number): number { return value; }
+}
+const callback = () => OptionScope.use(null);
+""")
+    expected_loose = ["source.ts(7,25): error TS2448"]
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == expected_loose
+    assert DIAGNOSTIC.findall(check("strict-alias.json", 2)) == expected_loose
+    assert DIAGNOSTIC.findall(check("variance.json", 2)) == expected_loose
+    assert check("nulls.json", 2) == check("base.json", 2)
+
+    put(source, """\
+const implicit = null;
+let evolving = undefined;
+evolving = 3;
+const invalid: string = evolving;
+function inferred() { return null; }
+const inferredObject = { value: null };
+declare const bare: null;
+bare();
+const badIndex = [1, 2][undefined];
+const badAssign: never = null;
+const stillMissing: { value: number } = {};
+null();
+""")
+    errors = check("loose.json", 2)
+    assert DIAGNOSTIC.findall(errors) == [
+        "source.ts(1,7): error TS7005",
+        "source.ts(4,7): error TS2322",
+        "source.ts(5,10): error TS7010",
+        "source.ts(6,26): error TS7018",
+        "source.ts(8,1): error TS2721",
+        "source.ts(9,25): error TS2538",
+        "source.ts(10,7): error TS2322",
+        "source.ts(11,7): error TS2741",
+        "source.ts(12,1): error TS2721",
+    ]
+
+    put(source, """\
+interface AnimalValue { label: string; }
+interface DogValue extends AnimalValue { breed: string; }
+interface FishValue extends AnimalValue { fins: number; }
+declare const forDog: (value: DogValue) => string;
+declare const forAnimal: (value: AnimalValue) => string;
+const direct: (value: AnimalValue) => string = forDog;
+const stillDisjoint: (value: FishValue) => string = forDog;
+const method: {handle(value: AnimalValue): string} = {handle: forDog};
+const property: {handle: (value: AnimalValue) => string} = {handle: forDog};
+declare function consume(callback: (value: AnimalValue) => string): string;
+const fromCall: string = consume(forDog);
+function factory(): (value: AnimalValue) => string { return forDog; }
+declare const takesAnimalCallback: (callback: (value: AnimalValue) => string) => string;
+const unsafeHigherOrder: (callback: (value: DogValue) => string) => string = takesAnimalCallback;
+const wrongReturn: (value: AnimalValue) => number = forAnimal;
+""")
+    expected_loose = [
+        "source.ts(7,7): error TS2322",
+        "source.ts(14,7): error TS2322",
+        "source.ts(15,7): error TS2322",
+    ]
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == expected_loose
+    assert DIAGNOSTIC.findall(check("strict-alias.json", 2)) == expected_loose
+    assert DIAGNOSTIC.findall(check("nulls.json", 2)) == expected_loose
+    assert check("variance.json", 2) == check("base.json", 2)
+
+    put(directory / "unused.json", '{"extends":"./loose","compilerOptions":{"noUnusedParameters":true}}')
+    unsupported = run(compiler, directory, "-p", "unused.json", *FLAGS, libs=libraries)
+    assert (unsupported.returncode, unsupported.stdout, unsupported.stderr.strip()) == (
+        1, "", "unsupported project checker setting 'noUnusedParameters'",
+    ), unsupported
+    put(directory / "re-enabled.json", json.dumps({
+        "extends": "./unused",
+        "compilerOptions": {
+            "strict": False, "noImplicitAny": True, "noImplicitThis": True, "alwaysStrict": True,
+            "strictNullChecks": True, "strictFunctionTypes": True, "noUnusedParameters": False,
+        },
+    }))
+    assert check("re-enabled.json", 2) == check("base.json", 2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
@@ -194,9 +315,11 @@ def main():
         assert external.returncode == 1 and external.stdout == "" and "a.ts(1,1)" in external.stderr, external
 
         put(project / "tsconfig.json", '{"extends":"../config/base","compilerOptions":{"strictNullChecks":false}}')
-        put(first, '/// <reference path="../deps/number.ts" />\nconst first = total;\n')
-        unsupported = run(compiler, root, "-p", "pkg", *FLAGS)
-        assert unsupported.returncode == 1 and unsupported.stdout == "" and "strictNullChecks" in unsupported.stderr, unsupported
+        put(first, '/// <reference path="../deps/number.ts" />\nconst first: number = null;\n')
+        put(second, 'const second: number = undefined;\n')
+        native = run(compiler, root, "-p", "pkg", *FLAGS)
+        for oracle in oracles:
+            compare(native, run(oracle, root, "-p", "pkg", *FLAGS), 0)
 
         put(project / "tsconfig.json", '{"extends":"../config/base","exclude":["source/ignored","**/*.skip.ts"]}')
         put(first, 'const explicitKey: PropertyKey = "key";\n')
@@ -238,6 +361,7 @@ def main():
         assert skipped.returncode == 0 and skipped.stdout == skipped.stderr == "", skipped
 
         check_declaration_policy(compiler, oracles, root / "declaration-policy")
+        check_strictness_overrides(compiler, oracles, root / "strictness-overrides")
 
         unicode_project = root / "unicode"
         put(unicode_project / "tsconfig.json", '{"compilerOptions":{"noLib":true},"files":["globals.d.ts"],"include":["?.ts"]}')

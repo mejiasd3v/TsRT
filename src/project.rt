@@ -375,6 +375,12 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
         skip_lib_check: command.skip_lib_check.unwrap_or(config.skip_lib_check),
         skip_default_lib_check: command.skip_default_lib_check.unwrap_or(config.skip_default_lib_check),
     };
+    let mut options = CheckOptions::compiler();
+    options.allow_error_is_error = false;
+    options.strict_null_checks = config.strict_null_checks;
+    options.strict_function_types = config.strict_function_types;
+    options.no_unused_locals = config.no_unused_locals;
+    options.no_unused_parameters = config.no_unused_parameters;
     let cwd = canonical(".")?;
     let cwd = cwd.as_str();
     // Validate user ASTs first so that an unsupported library cannot hide the
@@ -385,6 +391,10 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     }
     if let Some(reason) = config.semantic_limits.first() {
         return Err(format!("unsupported project checker setting '{}'", reason));
+    }
+    if options.no_unused_locals || options.no_unused_parameters {
+        let name = if options.no_unused_locals { "noUnusedLocals" } else { "noUnusedParameters" };
+        return Err(format!("unsupported project checker setting '{}'", name));
     }
     let mut program = Program::new();
     for file in &inputs.libraries {
@@ -418,8 +428,6 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
         }
     }
     program.schedule_checks(policy, &bound, cwd)?;
-    let mut options = CheckOptions::compiler();
-    options.allow_error_is_error = false;
     let checked = checker::check(program.source.as_str(), &program.ast, &bound, options).map_err(|error| {
         let (file, pos) = program.location(error.pos);
         source_error(file, cwd, pos, error.reason)
