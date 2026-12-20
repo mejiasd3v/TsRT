@@ -29,7 +29,7 @@ use crate::parser::{
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION,
-    NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
+    NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::{
@@ -53,6 +53,7 @@ pub const TAG_OBJECT: u8 = 10;
 pub const TAG_ARRAY: u8 = 11;
 pub const TAG_UNION: u8 = 12;
 pub const TAG_TYPE_PARAMETER: u8 = 13;
+pub const TAG_TUPLE: u8 = 14;
 
 // Internal `u32` type IDs: 0..=9 match the public primitive TAG_* values directly.
 const TY_UNRESOLVED: u32 = 0;
@@ -89,6 +90,7 @@ const STRUCT_ARRAY: u8 = 1;
 const STRUCT_UNION: u8 = 2;
 const STRUCT_LITERAL: u8 = 3;
 const STRUCT_TYPE_PARAMETER: u8 = 4;
+const STRUCT_TUPLE: u8 = 5;
 const OPTIONAL_PROP: u32 = 1 << 31;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
@@ -130,6 +132,8 @@ pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
 pub const DIAG_BLOCK_SCOPED_USED_BEFORE_DECL: u32 = 2448;
 pub const DIAG_USED_BEFORE_ASSIGNED: u32 = 2454;
 pub const DIAG_CIRCULAR_TYPE_ALIAS: u32 = 2456;
+pub const DIAG_TUPLE_INDEX_OUT_OF_BOUNDS: u32 = 2493;
+pub const DIAG_TUPLE_INDEX_NEGATIVE: u32 = 2514;
 pub const DIAG_CANNOT_USE_AS_INDEX: u32 = 2538;
 pub const DIAG_OBJECT_POSSIBLY_NULL: u32 = 2531;
 pub const DIAG_OBJECT_POSSIBLY_UNDEFINED: u32 = 2532;
@@ -237,7 +241,7 @@ pub struct StructType {
     pub kind: u8,
     // For `STRUCT_OBJECT`: start index in `props`.
     // For `STRUCT_ARRAY`: element `TypeId`.
-    // For `STRUCT_UNION`: arm range in `union_arms`.
+    // For `STRUCT_UNION` and `STRUCT_TUPLE`: range in `type_list`.
     pub prop_start: u32,
     pub prop_count: u32,
     pub table_offset: u32,
@@ -280,7 +284,7 @@ pub struct CheckedProgram {
 
 #[inline(always)]
 pub fn is_observable_tag(tag: u8) -> bool {
-    tag >= TAG_NUMBER && tag <= TAG_TYPE_PARAMETER
+    tag >= TAG_NUMBER && tag <= TAG_TUPLE
 }
 
 #[inline]
@@ -544,6 +548,7 @@ fn is_type_node_kind(kind: u16) -> bool {
     kind == parser::NODE_TYPE_REFERENCE
         || kind == NODE_TYPE_LITERAL
         || kind == NODE_ARRAY_TYPE
+        || kind == NODE_TUPLE_TYPE
         || kind == NODE_UNION_TYPE
         || kind == NODE_PARENTHESIZED_TYPE
         || kind == NODE_LITERAL_TYPE
@@ -703,6 +708,7 @@ impl CheckedProgram {
                     STRUCT_UNION => TAG_UNION,
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
                     STRUCT_TYPE_PARAMETER => TAG_TYPE_PARAMETER,
+                    STRUCT_TUPLE => TAG_TUPLE,
                     _ => TAG_UNRESOLVED,
                 };
             }
@@ -1088,6 +1094,86 @@ struct GenericInstance {
     hash: u32,
 }
 
+#[derive(Clone, Copy)]
+enum TupleIndex {
+    Position(u32),
+    Numeric,
+    Negative,
+    Missing,
+    NonNumeric,
+}
+
+fn tuple_numeric_index(value: f64) -> TupleIndex {
+    if value < 0.0 {
+        return TupleIndex::Negative;
+    }
+    if value >= u32::MAX as f64 || (value as u32) as f64 != value {
+        return TupleIndex::Missing;
+    }
+    TupleIndex::Position(value as u32)
+}
+
+fn tuple_index_number(bytes: &[u8], numeric_token: bool) -> TupleIndex {
+    if bytes.is_empty() {
+        return TupleIndex::NonNumeric;
+    }
+    if numeric_token && bytes.len() > 2 && bytes[0] == b'0' {
+        let radix = match bytes[1] {
+            b'x' | b'X' => 16u64,
+            b'o' | b'O' => 8u64,
+            b'b' | b'B' => 2u64,
+            _ => 0u64,
+        };
+        if radix != 0 {
+            let mut value = 0u64;
+            let mut i = 2usize;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                i += 1;
+                let digit = match ch {
+                    b'0'..=b'9' => ch - b'0',
+                    b'a'..=b'f' => ch - b'a' + 10,
+                    b'A'..=b'F' => ch - b'A' + 10,
+                    b'_' => continue,
+                    _ => return TupleIndex::Missing,
+                };
+                if digit as u64 >= radix || value > u32::MAX as u64 {
+                    return TupleIndex::Missing;
+                }
+                value = value * radix + digit as u64;
+            }
+            return tuple_numeric_index(value as f64);
+        }
+    }
+    let mut cleaned = Vec::new();
+    let raw = if numeric_token && bytes.contains(&b'_') {
+        for &ch in bytes {
+            if ch != b'_' {
+                cleaned.push(ch);
+            }
+        }
+        cleaned.as_slice()
+    } else {
+        bytes
+    };
+    if !numeric_token {
+        let digits = if raw[0] == b'-' { &raw[1..] } else { raw };
+        if digits.is_empty() || digits[0] < b'0' || digits[0] > b'9'
+            || (digits.len() > 1 && digits[0] == b'0' && digits[1] != b'.')
+            || (raw.contains(&b'.') && raw[raw.len() - 1] == b'0')
+            || raw == b"-0"
+        {
+            return TupleIndex::NonNumeric;
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(raw) {
+        if let Ok(value) = text.parse::<f64>() {
+            return tuple_numeric_index(value);
+        }
+    }
+    if numeric_token { TupleIndex::Missing } else { TupleIndex::NonNumeric }
+}
+
 struct Checker<'a> {
     bytes: &'a [u8],
     ast: &'a Ast,
@@ -1105,8 +1191,9 @@ struct Checker<'a> {
     prop_decl_scratch: Vec<u32>,
     array_intern_slots: Vec<u32>,
     array_intern_count: usize,
-    union_arms: Vec<u32>,
+    type_list: Vec<u32>,
     union_scratch: Vec<u32>,
+    tuple_scratch: Vec<u32>,
     type_slots: Vec<u32>,
     type_slot_count: usize,
     bindings: Vec<TypeBinding>,
@@ -1178,8 +1265,9 @@ impl<'a> Checker<'a> {
             prop_decl_scratch: Vec::new(),
             array_intern_slots: Vec::new(),
             array_intern_count: 0,
-            union_arms: Vec::new(),
+            type_list: Vec::new(),
             union_scratch: Vec::new(),
+            tuple_scratch: Vec::new(),
             type_slots: Vec::new(),
             type_slot_count: 0,
             bindings: Vec::new(),
@@ -1324,7 +1412,7 @@ impl<'a> Checker<'a> {
             let scratch = self.union_scratch.len();
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 if self.is_type_parameter(arm) || self.guard_arm_matches(arm, target, loose, typeof_test) {
                     self.push_union_arm(arm);
                 }
@@ -1336,7 +1424,7 @@ impl<'a> Checker<'a> {
             let yes = self.finish_union(scratch);
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 if self.is_type_parameter(arm) || !self.guard_arm_matches(arm, target, loose, typeof_test) {
                     self.push_union_arm(arm);
                 }
@@ -1400,7 +1488,7 @@ impl<'a> Checker<'a> {
                     let scratch = self.union_scratch.len();
                     let mut i = start;
                     while i < end {
-                        let arm = self.union_arms[i];
+                        let arm = self.type_list[i];
                         if let Some((prop, _)) = self.lookup_prop_on_type(arm, name, hash) {
                             if self.types_overlap(prop, value_ty) {
                                 self.push_union_arm(arm);
@@ -1411,7 +1499,7 @@ impl<'a> Checker<'a> {
                     let yes = self.finish_union(scratch);
                     let mut i = start;
                     while i < end {
-                        let arm = self.union_arms[i];
+                        let arm = self.type_list[i];
                         if self.lookup_prop_on_type(arm, name, hash).map(|p| p.0) != Some(value_ty) {
                             self.push_union_arm(arm);
                         }
@@ -1518,10 +1606,10 @@ impl<'a> Checker<'a> {
 
     fn operator_family(&self, ty: u32) -> u32 {
         if let Some((start, end)) = self.union_range(ty) {
-            let first = self.literal_base(self.union_arms[start]);
+            let first = self.literal_base(self.type_list[start]);
             let mut i = start + 1;
             while i < end {
-                if self.literal_base(self.union_arms[i]) != first {
+                if self.literal_base(self.type_list[i]) != first {
                     return ty;
                 }
                 i += 1;
@@ -1597,6 +1685,10 @@ impl<'a> Checker<'a> {
             }
             (value as u32, (value >> 32) as u32, (value ^ (value >> 32)) as u32)
         };
+        Ok(self.intern_literal_key(ty, key_lo, key_hi, hash))
+    }
+
+    fn intern_literal_key(&mut self, ty: u32, key_lo: u32, key_hi: u32, hash: u32) -> u32 {
         let hash = hash.wrapping_mul(0x9E3779B1);
         self.ensure_type_slots();
         let mask = self.type_slots.len() - 1;
@@ -1612,7 +1704,7 @@ impl<'a> Checker<'a> {
                     slot.prop_start == key_lo && slot.prop_count == key_hi
                 };
                 if same {
-                    return Ok(id);
+                    return id;
                 }
             }
             i = (i + 1) & mask;
@@ -1628,7 +1720,7 @@ impl<'a> Checker<'a> {
         });
         self.type_slots[i] = id;
         self.type_slot_count += 1;
-        Ok(id)
+        id
     }
 
     fn has_literal_arm(&self, ty: u32, base: u32) -> bool {
@@ -1638,7 +1730,7 @@ impl<'a> Checker<'a> {
         if let Some((start, end)) = self.union_range(ty) {
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 if arm != base && self.literal_base(arm) == base {
                     return true;
                 }
@@ -1652,6 +1744,17 @@ impl<'a> Checker<'a> {
         if (got != TY_STRING && got != TY_NUMBER && got != TY_BOOLEAN) || !self.has_literal_arm(want, got) {
             return Ok(got);
         }
+        let id = self.literal_origin(expr);
+        let kind = self.ast.node(id).kind;
+        if kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
+            || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
+        {
+            return self.intern_literal(id);
+        }
+        Ok(got)
+    }
+
+    fn literal_origin(&self, expr: u32) -> u32 {
         let mut id = unwrap_parens(self.ast, expr);
         if self.ast.node(id).kind == Kind::Identifier as u16 && self.current_scope != NONE {
             if let Some(sym) = self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(id)) {
@@ -1664,13 +1767,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let kind = self.ast.node(id).kind;
-        if kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
-            || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
-        {
-            return self.intern_literal(id);
-        }
-        Ok(got)
+        id
     }
 
     #[inline]
@@ -1685,9 +1782,36 @@ impl<'a> Checker<'a> {
         None
     }
 
+    #[inline]
+    fn tuple_range(&self, ty: u32) -> Option<(usize, usize)> {
+        if ty >= TY_STRUCT_BASE {
+            let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_TUPLE {
+                let start = slot.prop_start as usize;
+                return Some((start, start + slot.prop_count as usize));
+            }
+        }
+        None
+    }
+
+    fn finish_tuple(&mut self, start: usize) -> u32 {
+        let end = self.tuple_scratch.len();
+        let length = (end - start) as u32;
+        let length_ty = self.intern_literal_key(TY_NUMBER, length, 0, length);
+        let mut hash = 0x0732c631u32;
+        let mut i = start;
+        while i < end {
+            hash = (hash ^ self.tuple_scratch[i]).wrapping_mul(0x01000193);
+            i += 1;
+        }
+        let ty = self.intern_type_list(STRUCT_TUPLE, start, end, hash, length_ty);
+        self.tuple_scratch.truncate(start);
+        ty
+    }
+
     fn push_union_arm(&mut self, ty: u32) {
         if let Some((start, end)) = self.union_range(ty) {
-            self.union_scratch.extend_from_slice(&self.union_arms[start..end]);
+            self.union_scratch.extend_from_slice(&self.type_list[start..end]);
         } else if ty != TY_NEVER {
             self.union_scratch.push(ty);
         }
@@ -1723,7 +1847,7 @@ impl<'a> Checker<'a> {
         if let Some((start, end)) = self.union_range(a) {
             let mut i = start;
             while i < end {
-                if self.types_overlap(self.union_arms[i], b) {
+                if self.types_overlap(self.type_list[i], b) {
                     return true;
                 }
                 i += 1;
@@ -1742,7 +1866,7 @@ impl<'a> Checker<'a> {
         if let Some((start, end)) = self.union_range(ty) {
             let mut i = start;
             while i < end {
-                if self.union_arms[i] == arm {
+                if self.type_list[i] == arm {
                     return true;
                 }
                 i += 1;
@@ -1826,7 +1950,7 @@ impl<'a> Checker<'a> {
         } else if len == start + 1 {
             self.union_scratch[start]
         } else {
-            self.intern_union(start, len, hash)
+            self.intern_type_list(STRUCT_UNION, start, len, hash, 0)
         };
         self.union_scratch.truncate(start);
         ty
@@ -1853,8 +1977,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn intern_union(&mut self, start: usize, end: usize, hash: u32) -> u32 {
+    fn intern_type_list(&mut self, kind: u8, start: usize, end: usize, hash: u32, length_ty: u32) -> u32 {
         self.ensure_type_slots();
+        let entries = if kind == STRUCT_UNION {
+            &self.union_scratch[start..end]
+        } else {
+            &self.tuple_scratch[start..end]
+        };
         let mask = self.type_slots.len() - 1;
         let mut idx = (hash as usize) & mask;
         loop {
@@ -1863,9 +1992,9 @@ impl<'a> Checker<'a> {
                 break;
             }
             let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
-            if slot.kind == STRUCT_UNION && slot.table_offset == hash && slot.prop_count as usize == end - start {
+            if slot.kind == kind && slot.table_offset == hash && slot.prop_count as usize == end - start {
                 let offset = slot.prop_start as usize;
-                if self.union_arms[offset..offset + end - start] == self.union_scratch[start..end] {
+                if &self.type_list[offset..offset + end - start] == entries {
                     return ty;
                 }
             }
@@ -1873,14 +2002,14 @@ impl<'a> Checker<'a> {
         }
         let ty = TY_STRUCT_BASE + self.struct_types.len() as u32;
         self.struct_types.push(StructType {
-            kind: STRUCT_UNION,
-            prop_start: self.union_arms.len() as u32,
+            kind,
+            prop_start: self.type_list.len() as u32,
             prop_count: (end - start) as u32,
             table_offset: hash,
-            table_mask: 0,
+            table_mask: length_ty,
             type_sym_id: NONE,
         });
-        self.union_arms.extend_from_slice(&self.union_scratch[start..end]);
+        self.type_list.extend_from_slice(entries);
         self.type_slots[idx] = ty;
         self.type_slot_count += 1;
         ty
@@ -2082,6 +2211,9 @@ impl<'a> Checker<'a> {
                 }
                 return None;
             }
+            if st.kind == STRUCT_TUPLE && name == b"length" {
+                return Some((st.table_mask, false));
+            }
         }
         if name == b"length" && (self.literal_base(ty) == TY_STRING || ty == TY_EMPTY_ARRAY || self.is_struct_array(ty)) {
             return Some((TY_NUMBER, false));
@@ -2157,6 +2289,25 @@ impl<'a> Checker<'a> {
             self.struct_depth -= 1;
             return eq;
         }
+        if sa.kind == STRUCT_TUPLE {
+            if sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
+                return false;
+            }
+            self.struct_depth += 1;
+            let mut eq = true;
+            let mut i = 0u32;
+            while i < sa.prop_count {
+                let at = self.type_list[(sa.prop_start + i) as usize];
+                let bt = self.type_list[(sb.prop_start + i) as usize];
+                if !self.types_structurally_equal(at, bt) {
+                    eq = false;
+                    break;
+                }
+                i += 1;
+            }
+            self.struct_depth -= 1;
+            return eq;
+        }
         if sa.kind == STRUCT_UNION {
             if sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
                 return false;
@@ -2165,11 +2316,11 @@ impl<'a> Checker<'a> {
             let mut eq = true;
             let mut i = 0u32;
             while i < sa.prop_count {
-                let at = self.union_arms[(sa.prop_start + i) as usize];
+                let at = self.type_list[(sa.prop_start + i) as usize];
                 let mut found = false;
                 let mut j = 0u32;
                 while j < sb.prop_count {
-                    let bt = self.union_arms[(sb.prop_start + j) as usize];
+                    let bt = self.type_list[(sb.prop_start + j) as usize];
                     if self.types_structurally_equal(at, bt) {
                         found = true;
                         break;
@@ -2250,7 +2401,7 @@ impl<'a> Checker<'a> {
         if let Some((start, end)) = self.union_range(source) {
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 if !self.is_assignable(target, arm) {
                     return false;
                 }
@@ -2261,7 +2412,7 @@ impl<'a> Checker<'a> {
         if let Some((start, end)) = self.union_range(target) {
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 if self.is_assignable(arm, source) {
                     return true;
                 }
@@ -2297,17 +2448,49 @@ impl<'a> Checker<'a> {
             return false;
         }
         if self.is_struct_array(target) {
-            if !self.is_struct_array(source) {
-                return false;
-            }
             let t_elem = self.array_elem_type(target);
-            let s_elem = self.array_elem_type(source);
             self.coinductive_pairs.push((target, source));
             self.struct_depth += 1;
-            let ok = self.is_assignable(t_elem, s_elem);
+            let ok = if self.is_struct_array(source) {
+                self.is_assignable(t_elem, self.array_elem_type(source))
+            } else if let Some((start, end)) = self.tuple_range(source) {
+                let mut ok = true;
+                let mut i = start;
+                while i < end {
+                    if !self.is_assignable(t_elem, self.type_list[i]) {
+                        ok = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                ok
+            } else {
+                false
+            };
             self.struct_depth -= 1;
             self.coinductive_pairs.pop();
             return ok;
+        }
+        if let Some((want, end)) = self.tuple_range(target) {
+            if let Some((got, got_end)) = self.tuple_range(source) {
+                if end - want == got_end - got {
+                    self.coinductive_pairs.push((target, source));
+                    self.struct_depth += 1;
+                    let mut ok = true;
+                    let mut i = 0;
+                    while i < end - want {
+                        if !self.is_assignable(self.type_list[want + i], self.type_list[got + i]) {
+                            ok = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    self.struct_depth -= 1;
+                    self.coinductive_pairs.pop();
+                    return ok;
+                }
+            }
+            return false;
         }
         if self.is_struct_object(target) {
             let t_st = self.struct_types[(target - TY_STRUCT_BASE) as usize];
@@ -2361,7 +2544,8 @@ impl<'a> Checker<'a> {
             return;
         }
         if self.is_struct_object(want)
-            && (self.is_struct_object(got) || self.is_struct_array(got) || got == TY_EMPTY_ARRAY)
+            && (self.is_struct_object(got) || self.is_struct_array(got) || got == TY_EMPTY_ARRAY
+                || self.tuple_range(got).is_some())
         {
             let missing = self.count_missing_props(want, got);
             if missing == 1 {
@@ -2630,11 +2814,22 @@ impl<'a> Checker<'a> {
             let elem = self.substitute_type(slot.prop_start, start, pos, depth + 1)?;
             return Ok(if elem == slot.prop_start { ty } else { self.get_or_create_array_type(elem) });
         }
+        if slot.kind == STRUCT_TUPLE {
+            let scratch = self.tuple_scratch.len();
+            let mut i = 0u32;
+            while i < slot.prop_count {
+                let elem = self.type_list[(slot.prop_start + i) as usize];
+                let actual = self.substitute_type(elem, start, pos, depth + 1)?;
+                self.tuple_scratch.push(actual);
+                i += 1;
+            }
+            return Ok(self.finish_tuple(scratch));
+        }
         if slot.kind == STRUCT_UNION {
             let scratch = self.union_scratch.len();
             let mut i = 0u32;
             while i < slot.prop_count {
-                let arm = self.union_arms[(slot.prop_start + i) as usize];
+                let arm = self.type_list[(slot.prop_start + i) as usize];
                 let actual = self.substitute_type(arm, start, pos, depth + 1)?;
                 self.push_union_arm(actual);
                 i += 1;
@@ -2804,6 +2999,21 @@ impl<'a> Checker<'a> {
             }
             self.error_at(name_node.data, DIAG_CANNOT_FIND_NAME);
             return Ok(TY_ERROR);
+        }
+        if k == NODE_TUPLE_TYPE {
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return Err(CheckError { pos: n.data, reason: "type nesting depth exceeded" });
+            }
+            self.struct_depth += 1;
+            let scratch = self.tuple_scratch.len();
+            let mut elem = n.first_child;
+            while elem != NONE {
+                let ty = self.resolve_type_node(elem)?;
+                self.tuple_scratch.push(ty);
+                elem = self.ast.node(elem).next_sibling;
+            }
+            self.struct_depth -= 1;
+            return Ok(self.finish_tuple(scratch));
         }
         if k == NODE_ARRAY_TYPE {
             let elem_node = n.first_child;
@@ -4221,9 +4431,23 @@ impl<'a> Checker<'a> {
             return;
         }
         if self.is_struct_array(pattern) {
-            if self.is_struct_array(actual) || actual == TY_EMPTY_ARRAY {
-                let elem = if actual == TY_EMPTY_ARRAY { TY_NEVER } else { self.array_elem_type(actual) };
+            if actual == TY_EMPTY_ARRAY {
+                self.infer_type_argument(self.array_elem_type(pattern), TY_NEVER, start, depth + 1, merge);
+            } else if let Some(elem) = self.read_array_element(actual) {
                 self.infer_type_argument(self.array_elem_type(pattern), elem, start, depth + 1, merge);
+            }
+            return;
+        }
+        if let Some((from, end)) = self.tuple_range(pattern) {
+            if let Some((got, got_end)) = self.tuple_range(actual) {
+                let count = (end - from).min(got_end - got);
+                let mut i = 0usize;
+                while i < count {
+                    self.infer_type_argument(
+                        self.type_list[from + i], self.type_list[got + i], start, depth + 1, merge,
+                    );
+                    i += 1;
+                }
             }
             return;
         }
@@ -4231,7 +4455,7 @@ impl<'a> Checker<'a> {
             let mut variable = NONE;
             let mut i = from;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 i += 1;
                 if self.is_type_parameter(arm) && self.matching_binding(arm, start).is_some() {
                     if variable == NONE {
@@ -4249,11 +4473,11 @@ impl<'a> Checker<'a> {
                     let scratch = self.union_scratch.len();
                     let mut j = actual_start;
                     while j < actual_end {
-                        let candidate = self.union_arms[j];
+                        let candidate = self.type_list[j];
                         let mut covered = false;
                         let mut k = from;
                         while k < end {
-                            let arm = self.union_arms[k];
+                            let arm = self.type_list[k];
                             if arm != variable && self.is_assignable(arm, candidate) {
                                 covered = true;
                                 break;
@@ -4275,7 +4499,7 @@ impl<'a> Checker<'a> {
             } else {
                 let mut i = from;
                 while i < end {
-                    let arm = self.union_arms[i];
+                    let arm = self.type_list[i];
                     if !self.is_type_parameter(arm) {
                         self.infer_type_argument(arm, actual, start, depth + 1, merge);
                     }
@@ -4325,9 +4549,13 @@ impl<'a> Checker<'a> {
             while i < param_count {
                 let arg = self.arg_nodes_buf[nodes + i];
                 let pattern = self.params[param_start + i].ty;
-                let value = self.check_expr(arg)?;
                 let inner = unwrap_parens(self.ast, arg);
                 let k = self.ast.node(inner).kind;
+                let value = if k == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(pattern) {
+                    self.check_tuple_literal(inner, TY_UNRESOLVED, self.ast.first_token_start(arg), DIAG_ARG_NOT_ASSIGNABLE)?
+                } else {
+                    self.check_expr(arg)?
+                };
                 let inferred = if self.is_type_parameter(pattern) && ret == pattern && (
                     k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
                         || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16
@@ -4389,7 +4617,7 @@ impl<'a> Checker<'a> {
             let scratch = self.union_scratch.len();
             let mut i = start;
             while i < end {
-                if let Some((prop, _)) = self.lookup_prop_on_type(self.union_arms[i], name, hash) {
+                if let Some((prop, _)) = self.lookup_prop_on_type(self.type_list[i], name, hash) {
                     self.push_union_arm(prop);
                 }
                 i += 1;
@@ -4675,6 +4903,89 @@ impl<'a> Checker<'a> {
         Ok(target_arr)
     }
 
+    fn has_tuple_arm(&self, ty: u32) -> bool {
+        if self.tuple_range(ty).is_some() {
+            return true;
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            let mut i = start;
+            while i < end {
+                if self.tuple_range(self.type_list[i]).is_some() {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        false
+    }
+
+    fn tuple_element_context(&mut self, target: u32, index: usize, actual_len: usize) -> u32 {
+        if let Some((start, end)) = self.tuple_range(target) {
+            return if index < end - start { self.type_list[start + index] } else { TY_UNRESOLVED };
+        }
+        if let Some((start, end)) = self.union_range(target) {
+            let scratch = self.union_scratch.len();
+            let mut found = false;
+            let mut i = start;
+            while i < end {
+                let arm = self.type_list[i];
+                if let Some((first, last)) = self.tuple_range(arm) {
+                    if last - first == actual_len && index < actual_len {
+                        self.push_union_arm(self.type_list[first + index]);
+                        found = true;
+                    }
+                } else if self.is_struct_array(arm) {
+                    self.push_union_arm(self.array_elem_type(arm));
+                    found = true;
+                }
+                i += 1;
+            }
+            if found {
+                return self.finish_union(scratch);
+            }
+        }
+        TY_UNRESOLVED
+    }
+
+    fn check_tuple_literal(
+        &mut self,
+        id: u32,
+        target: u32,
+        diag_pos: u32,
+        code: u32,
+    ) -> Result<u32, CheckError> {
+        let first = self.ast.node(id).first_child;
+        let mut len = 0usize;
+        if self.union_range(target).is_some() {
+            let mut elem = first;
+            while elem != NONE {
+                len += 1;
+                elem = self.ast.node(elem).next_sibling;
+            }
+        }
+        let before = self.diagnostics.len();
+        let scratch = self.tuple_scratch.len();
+        let mut elem = first;
+        let mut i = 0usize;
+        while elem != NONE {
+            let context = self.tuple_element_context(target, i, len);
+            let actual = if context == TY_UNRESOLVED {
+                self.check_expr(elem)?
+            } else {
+                let pos = self.ast.first_token_start(elem);
+                self.check_expr_assignable_to(elem, context, pos, DIAG_NOT_ASSIGNABLE)?
+            };
+            self.tuple_scratch.push(actual);
+            elem = self.ast.node(elem).next_sibling;
+            i += 1;
+        }
+        let actual = self.finish_tuple(scratch);
+        if target != TY_UNRESOLVED && before == self.diagnostics.len() {
+            self.check_assignable(diag_pos, target, actual, code);
+        }
+        Ok(actual)
+    }
+
     fn check_expr_assignable_to(
         &mut self,
         expr_id: u32,
@@ -4690,13 +5001,16 @@ impl<'a> Checker<'a> {
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(target) {
             return self.check_array_literal_against(inner_id, target);
         }
+        if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(target) {
+            return self.check_tuple_literal(inner_id, target, diag_pos, fallback_code);
+        }
         if ik == NODE_OBJECT_LITERAL_EXPRESSION || ik == NODE_ARRAY_LITERAL_EXPRESSION {
             if let Some((start, end)) = self.union_range(target) {
                 let mut selected = NONE;
                 let mut count = 0u32;
                 let mut i = start;
                 while i < end {
-                    let arm = self.union_arms[i];
+                    let arm = self.type_list[i];
                     let matches = if ik == NODE_OBJECT_LITERAL_EXPRESSION {
                         self.is_struct_object(arm)
                     } else {
@@ -4723,7 +5037,7 @@ impl<'a> Checker<'a> {
                     let scratch = self.union_scratch.len();
                     let mut i = start;
                     while i < end {
-                        let arm = self.union_arms[i];
+                        let arm = self.type_list[i];
                         if self.is_struct_array(arm) {
                             self.push_union_arm(self.array_elem_type(arm));
                         }
@@ -4772,7 +5086,7 @@ impl<'a> Checker<'a> {
             let mut compatible = false;
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 i += 1;
                 if self.is_struct_object(arm) {
                     let descriptor = &self.struct_types[(arm - TY_STRUCT_BASE) as usize];
@@ -4839,7 +5153,7 @@ impl<'a> Checker<'a> {
             let scratch = self.union_scratch.len();
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 i += 1;
                 if arm == TY_NULL || arm == TY_UNDEFINED {
                     continue;
@@ -4884,6 +5198,9 @@ impl<'a> Checker<'a> {
                 return Ok(ty);
             }
         }
+        if self.has_tuple_arm(base_ty) {
+            return Ok(self.check_tuple_index(base_ty, idx_ty, idx_id));
+        }
         if let Some(elem_ty) = self.read_array_element(base_ty) {
             if idx_ty == TY_NUMBER || idx_ty == TY_ANY || idx_ty == TY_NEVER || idx_ty == TY_ERROR {
                 return Ok(elem_ty);
@@ -4906,6 +5223,113 @@ impl<'a> Checker<'a> {
         Ok(TY_ANY)
     }
 
+    fn check_tuple_index(&mut self, base: u32, index_ty: u32, index_node: u32) -> u32 {
+        let pos = self.ast.first_token_start(index_node);
+        if let Some((start, end)) = self.union_range(index_ty) {
+            let scratch = self.union_scratch.len();
+            let mut i = start;
+            while i < end {
+                let ty = self.check_tuple_index(base, self.type_list[i], index_node);
+                self.push_union_arm(ty);
+                i += 1;
+            }
+            return self.finish_union(scratch);
+        }
+        let origin = self.literal_origin(index_node);
+        let node = *self.ast.node(origin);
+        let index = if node.kind == Kind::NumericLiteral as u16 {
+            tuple_index_number(self.node_bytes(origin), true)
+        } else if node.kind == NODE_PREFIX_UNARY_EXPRESSION && node.flags == Kind::MinusToken as u16
+            && self.ast.node(unwrap_parens(self.ast, node.first_child)).kind == Kind::NumericLiteral as u16
+        {
+            match tuple_index_number(self.node_bytes(unwrap_parens(self.ast, node.first_child)), true) {
+                TupleIndex::Position(0) => TupleIndex::Position(0),
+                _ => TupleIndex::Negative,
+            }
+        } else if node.kind == Kind::StringLiteral as u16 {
+            let text = self.node_bytes(origin);
+            tuple_index_number(&text[1..text.len() - 1], false)
+        } else if index_ty == TY_NUMBER || index_ty == TY_ANY {
+            TupleIndex::Numeric
+        } else if index_ty == TY_NEVER || index_ty == TY_ERROR {
+            return index_ty;
+        } else if index_ty >= TY_STRUCT_BASE && self.literal_base(index_ty) == TY_NUMBER {
+            let slot = self.struct_types[(index_ty - TY_STRUCT_BASE) as usize];
+            if slot.prop_count != 0 { TupleIndex::Missing } else { TupleIndex::Position(slot.prop_start) }
+        } else if index_ty >= TY_STRUCT_BASE && self.literal_base(index_ty) == TY_STRING {
+            let slot = self.struct_types[(index_ty - TY_STRUCT_BASE) as usize];
+            let text = &self.bytes[slot.prop_start as usize..slot.prop_count as usize];
+            if let Some(ty) = self.read_property(base, text, hash_bytes(text)) {
+                return ty;
+            }
+            tuple_index_number(text, false)
+        } else if self.literal_base(index_ty) == TY_STRING {
+            TupleIndex::NonNumeric
+        } else {
+            self.error_at(pos, DIAG_CANNOT_USE_AS_INDEX);
+            return TY_ERROR;
+        };
+        match index {
+            TupleIndex::NonNumeric => {
+                self.error_at(pos, DIAG_IMPLICIT_ANY_INDEX);
+                TY_ERROR
+            }
+            TupleIndex::Numeric => {
+                match self.read_array_element(base) {
+                    Some(ty) => ty,
+                    None => {
+                        self.error_at(pos, DIAG_ELEMENT_IMPLICITLY_ANY_INDEX);
+                        TY_ERROR
+                    }
+                }
+            }
+            _ => {
+                let scratch = self.union_scratch.len();
+                let valid = self.push_tuple_selection(base, index);
+                let ty = self.finish_union(scratch);
+                if !valid {
+                    let code = match index {
+                        TupleIndex::Negative => DIAG_TUPLE_INDEX_NEGATIVE,
+                        _ => DIAG_TUPLE_INDEX_OUT_OF_BOUNDS,
+                    };
+                    self.error_at(pos, code);
+                }
+                ty
+            }
+        }
+    }
+
+    fn push_tuple_selection(&mut self, ty: u32, index: TupleIndex) -> bool {
+        if let Some((start, end)) = self.union_range(ty) {
+            let mut valid = false;
+            let mut i = start;
+            while i < end {
+                valid |= self.push_tuple_selection(self.type_list[i], index);
+                i += 1;
+            }
+            return valid;
+        }
+        if let Some((start, end)) = self.tuple_range(ty) {
+            if let TupleIndex::Position(i) = index {
+                if (i as usize) < end - start {
+                    self.push_union_arm(self.type_list[start + i as usize]);
+                    return true;
+                }
+            }
+            self.push_union_arm(TY_UNDEFINED);
+            return false;
+        }
+        if self.is_struct_array(ty) {
+            self.push_union_arm(self.array_elem_type(ty));
+            return true;
+        }
+        if ty == TY_EMPTY_ARRAY {
+            self.push_union_arm(TY_ANY);
+            return true;
+        }
+        false
+    }
+
     fn read_array_element(&mut self, ty: u32) -> Option<u32> {
         if ty == TY_EMPTY_ARRAY {
             return Some(TY_ANY);
@@ -4913,11 +5337,20 @@ impl<'a> Checker<'a> {
         if self.is_struct_array(ty) {
             return Some(self.array_elem_type(ty));
         }
+        if let Some((start, end)) = self.tuple_range(ty) {
+            let scratch = self.union_scratch.len();
+            let mut i = start;
+            while i < end {
+                self.push_union_arm(self.type_list[i]);
+                i += 1;
+            }
+            return Some(self.finish_union(scratch));
+        }
         if let Some((start, end)) = self.union_range(ty) {
             let scratch = self.union_scratch.len();
             let mut i = start;
             while i < end {
-                let arm = self.union_arms[i];
+                let arm = self.type_list[i];
                 i += 1;
                 if arm == TY_NULL || arm == TY_UNDEFINED {
                     continue;
@@ -5356,7 +5789,7 @@ impl<'a> Checker<'a> {
                 let scratch = self.union_scratch.len();
                 let mut i = start;
                 while i < end {
-                    let arm = self.union_arms[i];
+                    let arm = self.type_list[i];
                     if self.types_overlap(arm, got) {
                         self.push_union_arm(arm);
                     }
