@@ -876,11 +876,12 @@ fn is_line_separator_utf8(bytes: &[u8], pos: usize) -> bool {
 
 pub const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
+// Diagnostic positions use decoded UTF-16 columns. Token spans stay byte-based.
 pub fn line_and_column(bytes: &[u8], pos: usize) -> (usize, usize) {
     let limit = if pos < bytes.len() { pos } else { bytes.len() };
     let mut line = 1usize;
-    let mut line_start = 0usize;
-    let mut i = 0usize;
+    let mut column = 1usize;
+    let mut i = if bytes.starts_with(UTF8_BOM) { UTF8_BOM.len() } else { 0 };
     while i < limit {
         let b = bytes[i];
         if b == b'\n' || b == b'\r' {
@@ -889,16 +890,19 @@ pub fn line_and_column(bytes: &[u8], pos: usize) -> (usize, usize) {
                 i += 1;
             }
             line += 1;
-            line_start = i;
+            column = 1;
         } else if b == 0xE2 && i + 2 < limit && is_line_separator_utf8(bytes, i) {
             i += 3;
             line += 1;
-            line_start = i;
+            column = 1;
         } else {
+            if b & 0xC0 != 0x80 {
+                column += if b >= 0xF0 { 2 } else { 1 };
+            }
             i += 1;
         }
     }
-    (line, limit - line_start + 1)
+    (line, column)
 }
 
 #[derive(Clone, Copy)]

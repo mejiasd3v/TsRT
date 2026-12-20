@@ -164,11 +164,6 @@ def parse_emit_ns(stderr: bytes, wall_ns: int) -> int:
     return emit_ns
 
 
-def _line_lengths(src_bytes: bytes) -> list[int]:
-    lines = src_bytes.replace(b"\r\n", b"\n").split(b"\n")
-    return [len(ln.rstrip(b"\r")) for ln in lines]
-
-
 def parse_emit_diagnostics(stderr: bytes, src_bytes: bytes) -> list[str]:
     """Validate sorted, deduped `line:column TS<code>` LF-terminated diagnostics."""
     if b"\r" in stderr:
@@ -185,7 +180,7 @@ def parse_emit_diagnostics(stderr: bytes, src_bytes: bytes) -> list[str]:
         if marker in text_low:
             raise ValueError(f"non-semantic failure marker ({marker!r}) in stderr: {text!r}")
 
-    line_lens = _line_lengths(src_bytes)
+    line_lens = bc.diagnostic_line_lengths(src_bytes)
     lines = text.split("\n")[:-1]
     keys: list[tuple[int, int, int]] = []
     seen: set[tuple[int, int, int]] = set()

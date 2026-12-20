@@ -454,7 +454,12 @@ fn format_semantic_diagnostics(
             )
         })?;
         let (line0, byte_col) = tsrs_core::position_to_line_and_byte_offset(pos, line_starts);
-        let line_start = line_starts[line0] as usize;
+        // CLI diagnostics exclude a leading BOM. The parser sees the original bytes.
+        let line_start = if line0 == 0 && text.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            line_starts[line0] as usize
+        };
         let col0 = if text.is_ascii() {
             byte_col
         } else {

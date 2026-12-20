@@ -223,10 +223,10 @@ def parse_check_ns(stderr: bytes, wall_ns: int) -> int:
     return check_ns
 
 
-def _line_lengths(src_bytes: bytes) -> list[int]:
-    """Return length (excluding line terminators) of each LF/CRLF-delimited line."""
-    lines = src_bytes.replace(b"\r\n", b"\n").split(b"\n")
-    return [len(ln.rstrip(b"\r")) for ln in lines]
+def diagnostic_line_lengths(src_bytes: bytes) -> list[int]:
+    """Count UTF-16 units on each decoded source line, excluding a leading BOM."""
+    lines = re.split(r"\r\n|[\r\n\u2028\u2029]", src_bytes.decode("utf-8-sig"))
+    return [len(line.encode("utf-16-le")) // 2 for line in lines]
 
 
 def parse_check_diagnostics(stderr: bytes, src_bytes: bytes) -> list[str]:
@@ -245,7 +245,7 @@ def parse_check_diagnostics(stderr: bytes, src_bytes: bytes) -> list[str]:
         if marker in text_low:
             raise ValueError(f"non-checker failure marker ({marker!r}) in stderr: {text!r}")
 
-    line_lens = _line_lengths(src_bytes)
+    line_lens = diagnostic_line_lengths(src_bytes)
     lines = text.split("\n")[:-1]
     keys: list[tuple[int, int, int]] = []
     seen: set[tuple[int, int, int]] = set()
@@ -1590,6 +1590,7 @@ def run_self_test() -> int:
             pass
 
     # 4. Diagnostics parser (sorting, dedup, CRLF line lengths, markers).
+    assert diagnostic_line_lengths("\ufeffa😀\r\nb\u2028c\rd\u2029".encode()) == [3, 1, 1, 1, 0]
     assert parse_check_diagnostics(b"TS2322 1 7\nTS2345 2 10\n", src) == [
         "TS2322 1 7",
         "TS2345 2 10",
