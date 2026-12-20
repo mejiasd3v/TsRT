@@ -119,7 +119,7 @@ BODY_MUTATION_CASES: tuple[tuple[str, bytes, list[str]], ...] = (
     ),
 )
 UNSUPPORTED_SUBSET_SNIPPETS = (
-    "const xs = [1, ...a];",
+    "const xs = { ...{ count: 1 } };",
     "function f() { return 1;",
     "let n: Date = 2;",
 )
@@ -669,14 +669,25 @@ def collect_error_entries(
     return entries
 
 
+def differential_runner(launcher: sb.Launcher, conformance_lib: bool):
+    def run(engine: sb.Engine, args: list[str]) -> sb.RunResult:
+        if conformance_lib and engine.name == "tsrs":
+            args = ["--conformance-lib", *args]
+        return launcher.run(engine.path, args)
+
+    return run
+
+
 def check_phase_time_run(
     launcher: sb.Launcher,
     eng: sb.Engine,
     path: Path,
     repeats: int,
     expected: tuple[int, int],
+    conformance_lib: bool = False,
 ) -> tuple[sb.RunResult, int]:
-    res = launcher.run(eng.path, engine_args(eng, path, repeats, check_time=True))
+    run = differential_runner(launcher, conformance_lib)
+    res = run(eng, engine_args(eng, path, repeats, check_time=True))
     if res.exit_code != 0:
         raise RuntimeError(
             f"--check-time exit={res.exit_code} stderr={res.stderr.decode(errors='replace').strip()!r}"
@@ -708,9 +719,11 @@ def run_mutations(
     check_time: bool,
     verify_tsc: bool,
     suite: str,
+    conformance_lib: bool = False,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Run focused negative mutations proving full-file real checking."""
     print("\n=== Negative Mutation Checks ===")
+    run = differential_runner(launcher, conformance_lib)
     ok = True
     details: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="tsrt-check-mut-") as tmp_s:
@@ -723,7 +736,7 @@ def run_mutations(
             case_ok = True
             errs: dict[str, str] = {}
             for eng in engines:
-                res = launcher.run(eng.path, engine_args(eng, p, 0))
+                res = run(eng, engine_args(eng, p, 0))
                 if res.exit_code != 0 or res.stderr:
                     errs[eng.name] = f"exit={res.exit_code} stderr={res.stderr!r}"
                     case_ok = False
@@ -761,7 +774,7 @@ def run_mutations(
                 if check_time:
                     modes.append((1, "check-time=1"))
                 for rep, mode_label in modes:
-                    res = launcher.run(eng.path, engine_args(eng, p, rep, check_time=mode_label.startswith("check-time")))
+                    res = run(eng, engine_args(eng, p, rep, check_time=mode_label.startswith("check-time")))
                     if res.exit_code != 2 or res.stdout:
                         errs[eng.name] = f"{mode_label}: expected exit=2 empty stdout, got rc={res.exit_code} out={len(res.stdout)}B"
                         case_ok = False
@@ -810,7 +823,7 @@ def run_mutations(
                 if check_time:
                     modes.append((1, "check-time=1"))
                 for rep, mode_label in modes:
-                    res = launcher.run(eng.path, engine_args(eng, p, rep, check_time=mode_label.startswith("check-time")))
+                    res = run(eng, engine_args(eng, p, rep, check_time=mode_label.startswith("check-time")))
                     if res.exit_code != 2 or res.stdout:
                         errs[eng.name] = f"{mode_label}: expected exit=2 empty stdout, got rc={res.exit_code} out={len(res.stdout)}B"
                         case_ok = False
@@ -845,19 +858,21 @@ def run_differential(
     *,
     check_time: bool = False,
     verify_tsc: bool = False,
+    conformance_lib: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     print(
         f"\n=== Checker Differential Check ({len(valid_entries)} valid, "
         f"{len(error_entries)} errors, {len(invalid_files)} syntax-invalid, "
         f"reference={ref_engine.name}, check_time_smoke={check_time}) ==="
     )
+    run = differential_runner(launcher, conformance_lib)
     ok = True
     valid_details: list[dict[str, Any]] = []
 
     for path, category, allow_empty, expected_rows in valid_entries:
         src_bytes = path.read_bytes()
         rel = path.relative_to(sb.REPO_ROOT) if path.is_relative_to(sb.REPO_ROOT) else path
-        ref_res = launcher.run(ref_engine.path, engine_args(ref_engine, path, 0))
+        ref_res = run(ref_engine, engine_args(ref_engine, path, 0))
         if ref_res.exit_code != 0 or ref_res.stderr:
             err = ref_res.stderr.decode(errors="replace").strip()
             print(f"[FAIL] {rel}: {ref_engine.name} dump exit={ref_res.exit_code} stderr={err!r}")
@@ -903,7 +918,7 @@ def run_differential(
         for eng in engines:
             eng_err: str | None = None
             if eng.name != ref_engine.name:
-                dump_res = launcher.run(eng.path, engine_args(eng, path, 0))
+                dump_res = run(eng, engine_args(eng, path, 0))
                 if dump_res.exit_code != 0:
                     eng_err = f"dump exit={dump_res.exit_code}: {dump_res.stderr.decode(errors='replace').strip()}"
                 elif dump_res.stderr:
@@ -913,7 +928,7 @@ def run_differential(
 
             if eng_err is None:
                 for rep, exp in ((1, exp1), (3, exp3)):
-                    chk_res = launcher.run(eng.path, engine_args(eng, path, rep))
+                    chk_res = run(eng, engine_args(eng, path, rep))
                     if chk_res.exit_code != 0:
                         eng_err = (
                             f"repeats={rep} exit={chk_res.exit_code}: "
@@ -938,7 +953,7 @@ def run_differential(
             if eng_err is None and check_time:
                 for rep, exp in ((1, exp1), (3, exp3)):
                     try:
-                        check_phase_time_run(launcher, eng, path, rep, exp)
+                        check_phase_time_run(launcher, eng, path, rep, exp, conformance_lib)
                     except (RuntimeError, ValueError) as exc:
                         eng_err = f"check-time r={rep}: {exc}"
                         break
@@ -991,7 +1006,7 @@ def run_differential(
                 modes.append((3, "check-time=3"))
             for rep, label in modes:
                 ct = label.startswith("check-time")
-                res = launcher.run(eng.path, engine_args(eng, path, rep, check_time=ct))
+                res = run(eng, engine_args(eng, path, rep, check_time=ct))
                 if res.exit_code != 2:
                     eng_err = f"{label}: expected exit=2, got exit={res.exit_code}"
                     break
@@ -1042,7 +1057,7 @@ def run_differential(
                 modes.append((3, "check-time=3"))
             for rep, mode_label in modes:
                 ct = mode_label.startswith("check-time")
-                res = launcher.run(eng.path, engine_args(eng, path, rep, check_time=ct))
+                res = run(eng, engine_args(eng, path, rep, check_time=ct))
                 eng_err = bp.check_controlled_rejection(res, mode_label)
                 if eng_err is not None:
                     break
@@ -1079,7 +1094,7 @@ def run_differential(
             eng_ok = True
             eng_errs: list[str] = []
             for label, cmd_args in cases:
-                res = launcher.run(eng.path, cmd_args)
+                res = run(eng, cmd_args)
                 err = _check_cli_error_case(res, label)
                 if err is not None:
                     eng_ok = False
@@ -1101,7 +1116,7 @@ def run_differential(
                 continue
             snip_ok = True
             for eng in targets:
-                res = launcher.run(eng.path, engine_args(eng, p, 0))
+                res = run(eng, engine_args(eng, p, 0))
                 err = bp.check_controlled_rejection(res, f"unsupported:{snippet}")
                 if err is not None:
                     snip_ok = False
@@ -1110,6 +1125,32 @@ def run_differential(
             if snip_ok:
                 print(f"[ OK ] unsupported rejected: {snippet!r}")
             cli_details.append({"unsupported": snippet, "ok": snip_ok})
+
+        if conformance_lib:
+            projection_guards = {
+                "overloaded": "declare const observed: { (value: string): string; (value: number): number };",
+                "mixed": "declare const observed: { (value: number): string; label: string };",
+            }
+            for eng in engines:
+                if eng.name != "tsrs":
+                    continue
+                for name, snippet in projection_guards.items():
+                    path = tmp / f"projection_{name}.ts"
+                    path.write_text(snippet + "\n", encoding="ascii")
+                    code, diagnostics, stderr = run_tsc_isolated(path)
+                    result = run(eng, engine_args(eng, path, 0))
+                    label = f"{name} callable object projection"
+                    err = bp.check_controlled_rejection(result, label)
+                    if code != 0 or diagnostics or stderr:
+                        err = f"{label}: fixture must be valid in tsc, got {code} {diagnostics!r} {stderr!r}"
+                    elif err is None and b"unsupported object type projection" not in result.stderr:
+                        err = f"{label}: unexpected rejection {result.stderr!r}"
+                    cli_details.append({"projection_guard": name, "ok": err is None})
+                    if err is None:
+                        print(f"[ OK ] {label} rejected")
+                    else:
+                        print(f"[FAIL] {err}")
+                        ok = False
 
     v_pass = sum(1 for d in valid_details if d["ok"])
     e_pass = sum(1 for d in error_details if d["ok"])
@@ -1696,6 +1737,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run only tsc 7.1.2 validation of corpus, fixtures, mutations, and workloads (no checker binaries needed)",
     )
+    p.add_argument(
+        "--conformance-lib",
+        action="store_true",
+        help="Use the TSRS iterator library profile for differential checks only",
+    )
     p.add_argument("--skip-fixtures", action="store_true", help="Skip tests/fixtures/*.ts in diff check")
     p.add_argument("--skip-es2026", action="store_true", help="Skip ES2026 Error.isError fixtures")
     p.add_argument("--skip-invalid", action="store_true", help="Skip bench/parser-corpus/invalid/*.ts")
@@ -1860,6 +1906,10 @@ def main() -> int:
     json_data["env"]["pinned_cpu"] = pinned_cpu
     json_data["engines"] = [{"name": e.name, "path": str(e.path), "sha256": e.sha256} for e in engines]
     json_data["reference"] = ref_engine.name
+    json_data["tsrs_differential_library"] = "minimal-with-iterators" if args.conformance_lib else "minimal"
+    json_data["tsrs_timing_library"] = "minimal"
+    if args.conformance_lib and not args.bench_only:
+        print("TSRS differential checks use the iterator library profile. Timing uses the historical minimal library.")
 
     print(f"Environment: {platform.platform()} | cpu={sb.cpu_model()} | pinned_cpu={pinned_cpu}")
     for eng in engines:
@@ -1893,6 +1943,7 @@ def main() -> int:
                 invalid_files,
                 check_time=args.check_time,
                 verify_tsc=args.verify_tsc,
+                conformance_lib=args.conformance_lib,
             )
             overall_ok = overall_ok and diff_ok
             json_data["differential"] = diff_report
@@ -1905,6 +1956,7 @@ def main() -> int:
                     check_time=args.check_time,
                     verify_tsc=args.verify_tsc,
                     suite=args.suite,
+                    conformance_lib=args.conformance_lib,
                 )
                 overall_ok = overall_ok and mut_ok
                 json_data["mutations"] = mut_report

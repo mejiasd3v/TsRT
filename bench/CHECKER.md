@@ -324,3 +324,40 @@ All five workloads passed `dump_verified=True` with identical checksums across a
   at ~200–260 KiB granularity, and binary/allocator baselines differ (static
   Rattle binary vs dynamic `rustc` host vs `mimalloc` TSRS).
 - Raw benchmark JSON files live under gitignored `build/checker-harness/`.
+
+## Conformance library profile
+
+Use `--conformance-lib` with `bench_checker.py` or `bench_emitter.py` to
+enable the iterator declarations for differential checks. Both TSRS adapters
+accept the same option and use the same declarations. For example, run
+`python3 bench/bench_checker.py --suite legacy --diff-only --verify-tsc --conformance-lib`
+after building the adapters. Use the same option with the members suite and
+the emitter runner. The existing array spread fixtures run in both suites
+with the same comparisons and expected diagnostic positions.
+
+The historical adapter library supplies an indexed Array under `noLib`.
+It has no Iterable declaration, so the oracle falls back to its array-only
+check and reports TS2461 for noniterable values. The added iterator profile
+supplies Iterable and the built-in array and string iterator signatures.
+The strict ES2026 TypeScript and TSRS CLIs with their normal libraries report
+TS2488 for those values. Both CLIs also report TS2488 when run with the
+adapter's expanded declarations under `noLib`.
+
+The timing runners continue to use the historical minimal library. Report
+metadata records the differential and timing profiles. Differential timer
+smoke checks validate the selected profile outside the timing comparisons.
+
+The conformance checker also projects an anonymous function type with one call
+signature and no properties, constructor or index signatures to its callable
+type tag. This covers the callback parameter in the call-spread fixture. The
+declaration checksum comparison still observes each row's kind, position and
+type tag.
+
+The phase harness checks that valid overloaded and mixed callable records still
+report an unsupported projection. This tag records the callable family.
+Standalone wrong-parameter and wrong-result mutations exercise the full type
+relation. The TSRS walk retains anonymous function-type parameters and inline
+arrow parameters, while the TsRT declaration walk does not enter those
+initializers and type annotations. The full row comparison therefore reports
+the additional TSRS rows in the call-spread fixture. Keep that result outside
+the phase benchmark comparisons.

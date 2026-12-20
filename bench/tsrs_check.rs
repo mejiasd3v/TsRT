@@ -93,7 +93,7 @@ use tsrs_tsoptions::{ParsedCommandLine, SourceOutputAndProjectReference};
 static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 const SCRATCH_INITIAL_BYTES: usize = 64 * 1024;
-const USAGE: &str = "usage: tsrs-check [--check-time] FILE.ts REPEATS";
+const USAGE: &str = "usage: tsrs-check [--conformance-lib] [--check-time] FILE.ts REPEATS";
 
 const MINIMAL_LIB_NAME: &str = "/__tsrt_minimal__/lib.tsrt-minimal-es2026.d.ts";
 const MINIMAL_LIB_TEXT: &str = "\
@@ -408,14 +408,21 @@ fn make_compiler_options() -> P<CompilerOptions> {
     })
 }
 
-fn preload_minimal_lib() -> Result<(P<SourceFile>, Path), String> {
-    let lib_path = Path::new(MINIMAL_LIB_NAME.to_string());
+fn preload_minimal_lib(conformance_lib: bool) -> Result<(P<SourceFile>, Path), String> {
+    let (name, text): (&str, &'static str) = if conformance_lib {
+        let combined = format!("{MINIMAL_LIB_TEXT}\n{}", include_str!("tsrs_iterable_lib.d.ts"));
+        // Embedded file text lives for the single adapter process.
+        ("/__tsrt_minimal__/lib.tsrt-iterable-es2026.d.ts", Box::leak(combined.into_boxed_str()))
+    } else {
+        (MINIMAL_LIB_NAME, MINIMAL_LIB_TEXT)
+    };
+    let lib_path = Path::new(name.to_string());
     let opts = SourceFileParseOptions {
         path: lib_path.clone(),
-        file_name: MINIMAL_LIB_NAME.to_string(),
+        file_name: name.to_string(),
         ..SourceFileParseOptions::default()
     };
-    let lib_file = tsrs_parser::parse_source_file_embedded(opts, MINIMAL_LIB_TEXT, ScriptKind::TS);
+    let lib_file = tsrs_parser::parse_source_file_embedded(opts, text, ScriptKind::TS);
     if !lib_file.diagnostics().is_empty() {
         return Err("internal error: minimal lib failed to parse".to_string());
     }
@@ -514,7 +521,7 @@ fn format_semantic_diagnostics(
     Ok(Some(out))
 }
 
-fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
+fn project_type_tag(checker: &mut Checker, ty: P<Type>, conformance_lib: bool) -> Result<u8, String> {
     let flags = ty.flags();
     if flags.intersects(TypeFlags::Enum | TypeFlags::EnumLiteral) {
         return Err(format!("unsupported enum type projection for {flags:?}"));
@@ -600,8 +607,20 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
             let call_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Call);
             let ctor_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Construct);
             let index_infos = checker.get_index_infos_of_type(ty);
-            if call_sigs.is_empty() && ctor_sigs.is_empty() && index_infos.is_empty() {
-                return Ok(10);
+            if ctor_sigs.is_empty() && index_infos.is_empty() {
+                if call_sigs.is_empty() {
+                    return Ok(10);
+                }
+                // A function type has a callable tag in TsRT's declaration
+                // projection. Keep mixed record and callable types distinct.
+                if conformance_lib && is_record && call_sigs.len() == 1
+                    && call_sigs[0].declaration().is_some_and(|declaration| {
+                        matches!(declaration.kind(), Kind::FunctionType | Kind::ArrowFunction | Kind::FunctionExpression)
+                    })
+                    && checker.get_properties_of_type_exported(ty).is_empty()
+                {
+                    return Ok(15);
+                }
             }
         }
         return Err(format!(
@@ -622,7 +641,7 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
         }
         if members.len() >= 2 {
             for &member in members {
-                project_type_tag(checker, member)?;
+                project_type_tag(checker, member, conformance_lib)?;
             }
             return Ok(12);
         }
@@ -630,7 +649,7 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
     Err(format!("unsupported type projection for {flags:?}"))
 }
 
-fn extract_row(checker: &mut Checker, node: P<Node>) -> Result<Option<CheckRow>, String> {
+fn extract_row(checker: &mut Checker, node: P<Node>, conformance_lib: bool) -> Result<Option<CheckRow>, String> {
     let decl_kind = node.kind();
     match decl_kind {
         Kind::FunctionDeclaration | Kind::Parameter | Kind::VariableDeclaration => {}
@@ -677,7 +696,7 @@ fn extract_row(checker: &mut Checker, node: P<Node>) -> Result<Option<CheckRow>,
         checker.get_type_of_symbol_exported(symbol)
     };
 
-    let type_tag = project_type_tag(checker, ty).map_err(|reason| {
+    let type_tag = project_type_tag(checker, ty, conformance_lib).map_err(|reason| {
         format!(
             "{reason} on {:?} at {}..{}",
             decl_kind,
@@ -697,14 +716,15 @@ fn extract_row(checker: &mut Checker, node: P<Node>) -> Result<Option<CheckRow>,
 fn walk_and_observe(
     checker: &mut Checker,
     node: P<Node>,
+    conformance_lib: bool,
     emit: &mut impl FnMut(CheckRow) -> Result<(), String>,
 ) -> Result<(), String> {
-    if let Some(row) = extract_row(checker, node)? {
+    if let Some(row) = extract_row(checker, node, conformance_lib)? {
         emit(row)?;
     }
     let mut err: Option<String> = None;
     node.for_each_child_static(&mut |child| {
-        if let Err(e) = walk_and_observe(checker, child, emit) {
+        if let Err(e) = walk_and_observe(checker, child, conformance_lib, emit) {
             err = Some(e);
             return true;
         }
@@ -735,6 +755,7 @@ struct SharedEnv {
     symlinks: P<KnownSymlinks>,
     cwd: String,
     common_dir: String,
+    conformance_lib: bool,
     ctx: Context,
 }
 
@@ -826,7 +847,7 @@ fn dump_check(env: &SharedEnv, opts: SourceFileParseOptions, text: &'static str)
         opts,
         text,
         |checker, file| {
-            walk_and_observe(checker, file.as_node(), &mut |row| {
+            walk_and_observe(checker, file.as_node(), env.conformance_lib, &mut |row| {
                 use std::fmt::Write as _;
                 let _ = writeln!(
                     buf,
@@ -867,7 +888,7 @@ fn check_repeats(
             base_opts.clone(),
             text,
             |checker, file| {
-                walk_and_observe(checker, file.as_node(), &mut |row| {
+                walk_and_observe(checker, file.as_node(), env.conformance_lib, &mut |row| {
                     total_rows = total_rows.wrapping_add(1);
                     update_checksum(&mut checksum, row);
                     Ok(())
@@ -895,7 +916,8 @@ fn check_repeats(
 }
 
 fn run() -> Result<(), RunError> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let conformance_lib = args.next_if(|arg| arg == "--conformance-lib").is_some();
     let first = args.next().ok_or_else(|| USAGE.to_string())?;
     let (check_time, path) = if first == "--check-time" {
         let path = args.next().ok_or_else(|| USAGE.to_string())?;
@@ -933,7 +955,7 @@ fn run() -> Result<(), RunError> {
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
     let cwd = tsrs_core::tspath::normalize_path(&cwd.to_string_lossy());
     let options = make_compiler_options();
-    let (lib_file, lib_path) = preload_minimal_lib().map_err(RunError::Message)?;
+    let (lib_file, lib_path) = preload_minimal_lib(conformance_lib).map_err(RunError::Message)?;
     let symlinks = P::new(KnownSymlinks::default());
     let env = SharedEnv {
         options,
@@ -942,6 +964,7 @@ fn run() -> Result<(), RunError> {
         symlinks,
         cwd,
         common_dir,
+        conformance_lib,
         ctx: Context::default(),
     };
 

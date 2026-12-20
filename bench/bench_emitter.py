@@ -100,7 +100,7 @@ TSC_LINE_RE = re.compile(r".+\.ts\((\d+),(\d+)\): error (TS\d+): .*")
 EMIT_NS_RE = re.compile(rb"^emit_ns ([1-9][0-9]*)\n$")
 
 UNSUPPORTED_SUBSET_SNIPPETS = (
-    "const xs = [1, ...a];",
+    "const xs = { ...{ count: 1 } };",
     "function f() { return 1;",
     "let n: Date = 2;",
 )
@@ -673,6 +673,7 @@ def run_differential(
     invalid_files: list[Path],
     *,
     emit_time: bool = False,
+    conformance_lib: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     ok_tsc, err = bc.ensure_tsc_available()
     if not ok_tsc:
@@ -683,6 +684,7 @@ def run_differential(
         f"({len(valid_entries)} valid, {len(error_entries)} errors, "
         f"{len(invalid_files)} syntax-invalid, emit_time_smoke={emit_time}) ==="
     )
+    run = bc.differential_runner(launcher, conformance_lib)
     ok = True
     valid_details: list[dict[str, Any]] = []
 
@@ -715,7 +717,7 @@ def run_differential(
                 ("oneshot", 0, "oneshot"),
                 ("emit", 0, "--emit 0"),
             ):
-                res = launcher.run(eng.path, engine_args(path, mode, rep))
+                res = run(eng, engine_args(path, mode, rep))
                 if res.exit_code != 0:
                     eng_err = f"{label}: exit={res.exit_code} stderr={res.stderr.decode(errors='replace').strip()!r}"
                     break
@@ -728,7 +730,7 @@ def run_differential(
 
             if eng_err is None:
                 for rep, exp in ((1, exp1), (3, exp3)):
-                    res = launcher.run(eng.path, engine_args(path, "emit", rep))
+                    res = run(eng, engine_args(path, "emit", rep))
                     if res.exit_code != 0:
                         eng_err = f"--emit {rep}: exit={res.exit_code} stderr={res.stderr.decode(errors='replace').strip()!r}"
                         break
@@ -746,7 +748,7 @@ def run_differential(
 
             if eng_err is None and emit_time:
                 for rep, exp in ((1, exp1), (3, exp3)):
-                    res = launcher.run(eng.path, engine_args(path, "emit-time", rep))
+                    res = run(eng, engine_args(path, "emit-time", rep))
                     _ns, err_s = _check_emit_time_summary(res, exp, f"--emit-time {rep}")
                     if err_s is not None:
                         eng_err = err_s
@@ -798,7 +800,7 @@ def run_differential(
             eng_err = None
             # Emit modes with JS output on semantic error.
             for mode, rep, label in (("oneshot", 0, "oneshot"), ("emit", 0, "--emit 0")):
-                res = launcher.run(eng.path, engine_args(path, mode, rep))
+                res = run(eng, engine_args(path, mode, rep))
                 if res.exit_code != 2:
                     eng_err = f"{label}: expected exit=2, got exit={res.exit_code}"
                     break
@@ -822,7 +824,7 @@ def run_differential(
                         [("emit-time", 1, "--emit-time 1"), ("emit-time", 3, "--emit-time 3")]
                     )
                 for mode, rep, label in rep_modes:
-                    res = launcher.run(eng.path, engine_args(path, mode, rep))
+                    res = run(eng, engine_args(path, mode, rep))
                     if res.exit_code != 2:
                         eng_err = f"{label}: expected exit=2, got exit={res.exit_code}"
                         break
@@ -866,7 +868,7 @@ def run_differential(
             if emit_time:
                 modes.append(("emit-time", 3, "--emit-time 3"))
             for mode, rep, mode_label in modes:
-                res = launcher.run(eng.path, engine_args(path, mode, rep))
+                res = run(eng, engine_args(path, mode, rep))
                 eng_err = bp.check_controlled_rejection(res, mode_label)
                 if eng_err is not None:
                     break
@@ -910,7 +912,7 @@ def run_differential(
             eng_ok = True
             eng_errs: list[str] = []
             for label, cmd_args in cases:
-                res = launcher.run(eng.path, cmd_args)
+                res = run(eng, cmd_args)
                 err_s = _check_cli_error_case(res, label)
                 if err_s is not None:
                     eng_ok = False
@@ -934,7 +936,7 @@ def run_differential(
                 if emit_time:
                     modes.append(("emit-time", 1, "--emit-time 1"))
                 for mode, rep, mode_label in modes:
-                    res = launcher.run(eng.path, engine_args(p, mode, rep))
+                    res = run(eng, engine_args(p, mode, rep))
                     err_s = bp.check_controlled_rejection(res, f"unsupported:{snippet} ({mode_label})")
                     if err_s is None and b"emit_ns" in res.stderr:
                         err_s = f"unsupported:{snippet} ({mode_label}): unexpected emit_ns"
@@ -1571,6 +1573,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Smoke-test corpus, fixtures, and generated workloads with pinned tsc 7.1.2 only (no engine binaries needed)",
     )
+    p.add_argument(
+        "--conformance-lib",
+        action="store_true",
+        help="Use the TSRS iterator library profile for differential checks only",
+    )
     p.add_argument("--skip-fixtures", action="store_true", help="Skip tests/fixtures/*.ts in diff check")
     p.add_argument("--skip-es2026", action="store_true", help="Skip ES2026 Error.isError fixtures")
     p.add_argument("--skip-extended", action="store_true", help="Skip tier='extended' corpus fixtures")
@@ -1708,6 +1715,10 @@ def main() -> int:
     json_data["env"]["pinned_cpu"] = pinned_cpu
     json_data["engines"] = [{"name": e.name, "path": str(e.path), "sha256": e.sha256} for e in engines]
     json_data["reference"] = ref_engine.name
+    json_data["tsrs_differential_library"] = "minimal-with-iterators" if args.conformance_lib else "minimal"
+    json_data["tsrs_timing_library"] = "minimal"
+    if args.conformance_lib and not args.bench_only:
+        print("TSRS differential checks use the iterator library profile. Timing uses the historical minimal library.")
 
     print(f"Environment: {platform.platform()} | cpu={sb.cpu_model()} | pinned_cpu={pinned_cpu}")
     for eng in engines:
@@ -1752,6 +1763,7 @@ def main() -> int:
                 error_entries,
                 invalid_files,
                 emit_time=emit_time_smoke,
+                conformance_lib=args.conformance_lib,
             )
             overall_ok = overall_ok and diff_ok
             json_data["differential"] = diff_report

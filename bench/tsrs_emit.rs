@@ -79,7 +79,7 @@ use tsrs_tsoptions::{ParsedCommandLine, SourceOutputAndProjectReference};
 static ALLOCATOR: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 const SCRATCH_INITIAL_BYTES: usize = 64 * 1024;
-const USAGE: &str = "usage: tsrs-emit FILE.ts | tsrs-emit --emit FILE.ts REPEATS | tsrs-emit --emit-time FILE.ts REPEATS";
+const USAGE: &str = "usage: tsrs-emit [--conformance-lib] (FILE.ts | --emit FILE.ts REPEATS | --emit-time FILE.ts REPEATS)";
 
 const MINIMAL_LIB_NAME: &str = "/__tsrt_minimal__/lib.tsrt-minimal-es2026.d.ts";
 const MINIMAL_LIB_TEXT: &str = "\
@@ -377,14 +377,21 @@ fn make_compiler_options() -> P<CompilerOptions> {
     })
 }
 
-fn preload_minimal_lib() -> Result<(P<SourceFile>, Path), String> {
-    let lib_path = Path::new(MINIMAL_LIB_NAME.to_string());
+fn preload_minimal_lib(conformance_lib: bool) -> Result<(P<SourceFile>, Path), String> {
+    let (name, text): (&str, &'static str) = if conformance_lib {
+        let combined = format!("{MINIMAL_LIB_TEXT}\n{}", include_str!("tsrs_iterable_lib.d.ts"));
+        // Embedded file text lives for the single adapter process.
+        ("/__tsrt_minimal__/lib.tsrt-iterable-es2026.d.ts", Box::leak(combined.into_boxed_str()))
+    } else {
+        (MINIMAL_LIB_NAME, MINIMAL_LIB_TEXT)
+    };
+    let lib_path = Path::new(name.to_string());
     let opts = SourceFileParseOptions {
         path: lib_path.clone(),
-        file_name: MINIMAL_LIB_NAME.to_string(),
+        file_name: name.to_string(),
         ..SourceFileParseOptions::default()
     };
-    let lib_file = tsrs_parser::parse_source_file_embedded(opts, MINIMAL_LIB_TEXT, ScriptKind::TS);
+    let lib_file = tsrs_parser::parse_source_file_embedded(opts, text, ScriptKind::TS);
     if !lib_file.diagnostics().is_empty() {
         return Err("internal error: minimal lib failed to parse".to_string());
     }
@@ -789,9 +796,8 @@ enum EmitMode {
     BenchTime { repeats: u64 },
 }
 
-fn parse_cli() -> Result<(EmitMode, std::ffi::OsString), String> {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
+fn parse_cli(args: &[std::ffi::OsString]) -> Result<(EmitMode, std::ffi::OsString), String> {
+    match args {
         [path] => {
             let s = path
                 .to_str()
@@ -821,7 +827,10 @@ fn parse_cli() -> Result<(EmitMode, std::ffi::OsString), String> {
 }
 
 fn run() -> Result<(), RunError> {
-    let (mode, path) = parse_cli()?;
+    let mut args = std::env::args_os().skip(1).peekable();
+    let conformance_lib = args.next_if(|arg| arg == "--conformance-lib").is_some();
+    let args: Vec<std::ffi::OsString> = args.collect();
+    let (mode, path) = parse_cli(&args)?;
 
     let bytes = std::fs::read(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.to_string_lossy()))?;
@@ -838,7 +847,7 @@ fn run() -> Result<(), RunError> {
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
     let cwd = tsrs_core::tspath::normalize_path(&cwd.to_string_lossy());
     let options = make_compiler_options();
-    let (lib_file, lib_path) = preload_minimal_lib().map_err(RunError::Message)?;
+    let (lib_file, lib_path) = preload_minimal_lib(conformance_lib).map_err(RunError::Message)?;
     let symlinks = P::new(KnownSymlinks::default());
     let env = SharedEnv {
         options,

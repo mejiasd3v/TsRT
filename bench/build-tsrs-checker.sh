@@ -93,6 +93,7 @@ panic = "unwind"
 EOF
 
 cp "$REPO_ROOT/bench/tsrs_check.rs" "$REF_DIR/src/main.rs"
+cp "$REPO_ROOT/bench/tsrs_iterable_lib.d.ts" "$REF_DIR/src/"
 
 # Always seed Cargo.lock from pinned upstream .tools/tsrs/Cargo.lock so neither fresh
 # nor existing workspaces retain drifted transitive crate versions.
