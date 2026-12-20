@@ -47,6 +47,8 @@ DEFAULT_STRUCTURAL_UPSTREAM_DIR = REPO_ROOT / "build" / "coverage" / "conformanc
 DEFAULT_STRUCTURAL_OUT_DIR = REPO_ROOT / "build" / "coverage" / "conformance"
 DEFAULT_COMBINED_OUT_DIR = REPO_ROOT / "build" / "next" / "conformance"
 DEFAULT_COMBINED_UPSTREAM_DIR = DEFAULT_COMBINED_OUT_DIR / "ts-ref"
+DEFAULT_MEMBERS_OUT_DIR = REPO_ROOT / "build" / "members" / "conformance"
+DEFAULT_MEMBERS_UPSTREAM_DIR = DEFAULT_MEMBERS_OUT_DIR / "ts-ref"
 DEFAULT_COMPILER = REPO_ROOT / "build" / "rts-o3"
 
 # Deterministic emitter-relevant sparse checkout patterns (non-cone).
@@ -110,10 +112,35 @@ COMBINED_PATTERNS: tuple[str, ...] = tuple(
     )
 )
 
+# Complete conformance and compiler regression sources selected by feature.
+MEMBERS_PATTERNS: tuple[str, ...] = tuple(
+    f"/{CONFORMANCE_SUBPATH.parent.as_posix()}/{case}"
+    for case in (
+        # Contextual tuples, element access and fixed lengths.
+        "conformance/types/tuple/contextualTypeWithTuple.ts",
+        "conformance/types/tuple/indexerWithTuple.ts",
+        "conformance/types/tuple/strictTupleLength.ts",
+        "compiler/tupleTypeInference.ts",
+        # Method signatures, optionality and calls.
+        "conformance/types/objectTypeLiteral/methodSignatures/functionLiterals.ts",
+        "conformance/types/objectTypeLiteral/methodSignatures/methodSignaturesWithOverloads.ts",
+        "conformance/types/typeRelationships/typeInference/genericCallToOverloadedMethodWithOverloadedArguments.ts",
+        "conformance/types/namedTypes/optionalMethods.ts",
+        # Generic interface bases, including specialized and recursive bases.
+        "conformance/interfaces/interfaceDeclarations/interfaceThatInheritsFromItself.ts",
+        "conformance/types/typeAliases/genericTypeAliases.ts",
+        "conformance/types/typeParameters/recurringTypeParamForContainerOfBase01.ts",
+        "compiler/nonConflictingRecursiveBaseTypeMembers.ts",
+        "compiler/recursiveInheritanceGeneric.ts",
+        "compiler/inheritedGenericCallSignature.ts",
+    )
+)
+
 SUITES: dict[str, tuple[tuple[str, ...], Path, Path]] = {
     "default": (FEATURE_PATTERNS, DEFAULT_UPSTREAM_DIR, DEFAULT_OUT_DIR),
     "structural": (STRUCTURAL_PATTERNS, DEFAULT_STRUCTURAL_UPSTREAM_DIR, DEFAULT_STRUCTURAL_OUT_DIR),
     "combined": (COMBINED_PATTERNS, DEFAULT_COMBINED_UPSTREAM_DIR, DEFAULT_COMBINED_OUT_DIR),
+    "members": (MEMBERS_PATTERNS, DEFAULT_MEMBERS_UPSTREAM_DIR, DEFAULT_MEMBERS_OUT_DIR),
 }
 
 OPT_RE = re.compile(r"^//\s*@([0-9A-Za-z_]+)\s*:\s*(.*)$", re.MULTILINE)
@@ -495,7 +522,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"- Upstream: `microsoft/TypeScript` `{report['upstream']['tag']}` (`{report['upstream']['commit']}`)")
     if report.get("suite") and report["suite"] != "default":
         lines.append(f"- Suite: `{report['suite']}`")
-    lines.append(f"- Upstream root: `{CONFORMANCE_SUBPATH.as_posix()}`")
+    upstream_root = report["upstream"].get("root", CONFORMANCE_SUBPATH.as_posix())
+    lines.append(f"- Upstream root: `{upstream_root}`")
     lines.append(f"- Compiler: `{report['compiler']['path']}` (`sha256={report['compiler']['sha256']}`)")
     lines.append(f"- Repo HEAD: `{report['repo_head']}`")
     lines.append(f"- Flags: `{' '.join(report['flags'])}`")
@@ -613,16 +641,24 @@ def main() -> int:
 
     if args.fetch:
         fetch_upstream(upstream_dir, patterns)
-    conformance_root = upstream_dir / CONFORMANCE_SUBPATH
+    case_subpath = CONFORMANCE_SUBPATH.parent if args.suite == "members" else CONFORMANCE_SUBPATH
+    conformance_root = upstream_dir / case_subpath
     if not conformance_root.is_dir():
         raise SystemExit(
             f"error: conformance directory not found: {conformance_root} (pass --fetch to sparse-checkout pinned v7.1.2)"
         )
 
+    if args.suite == "members":
+        case_paths = sorted(upstream_dir / pattern.lstrip("/") for pattern in patterns)
+        for path in case_paths:
+            if not path.is_file():
+                raise SystemExit(f"error: members case missing from pinned checkout: {path}")
+    else:
+        case_paths = sorted(p for p in conformance_root.rglob("*") if p.is_file())
+
     all_cases = [
         classify_case(p, conformance_root, strict_no_directives=args.strict_no_directives)
-        for p in sorted(conformance_root.rglob("*"))
-        if p.is_file()
+        for p in case_paths
     ]
     eligible = [c for c in all_cases if c.status == "eligible"]
     incompatible = [c for c in all_cases if c.status != "eligible"]
@@ -694,6 +730,8 @@ def main() -> int:
             for c in incompatible
         ],
     }
+    if args.suite == "members":
+        report["upstream"]["root"] = case_subpath.as_posix()
 
     json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
