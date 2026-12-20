@@ -313,6 +313,23 @@ impl BoundProgram {
     #[inline]
     pub fn resolve_space(&self, bytes: &[u8], mut scope_id: u32, name: &[u8], meaning: u32) -> Option<u32> {
         let hash = hash_bytes(name);
+        if !self.scope_exports.is_empty() {
+            return self.resolve_with_exports(bytes, scope_id, name, hash, meaning);
+        }
+        while scope_id != NONE {
+            if let Some(sym_id) = self.lookup_with_hash(bytes, scope_id, name, hash) {
+                if self.symbols[sym_id as usize].flags & meaning != 0 {
+                    return Some(sym_id);
+                }
+            }
+            scope_id = self.scopes[scope_id as usize].parent;
+        }
+        None
+    }
+
+    fn resolve_with_exports(
+        &self, bytes: &[u8], mut scope_id: u32, name: &[u8], hash: u64, meaning: u32,
+    ) -> Option<u32> {
         while scope_id != NONE {
             if let Some(sym_id) = self.lookup_with_hash(bytes, scope_id, name, hash) {
                 if (self.symbols[sym_id as usize].flags & meaning) != 0 {
@@ -929,6 +946,9 @@ impl<'a> Binder<'a> {
     }
 
     fn namespace_target(&self, statement: u32, default: u32) -> u32 {
+        if self.namespace_depth == 0 {
+            return default;
+        }
         let scope = self.block_scope_container;
         if let Some(&exports) = self.scope_exports.get(scope as usize) {
             if exports != NONE && (self.namespace_ambient

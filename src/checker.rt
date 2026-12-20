@@ -30,7 +30,7 @@ use crate::parser::{
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION,
-    NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
+    NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::{
@@ -87,7 +87,8 @@ const TY_LABEL_FUNCTION: u32 = 23;
 const TY_LABEL_SYMBOL: u32 = 24;
 const TY_LABEL_BIGINT: u32 = 25;
 const TY_SYMBOL: u32 = 26;
-const TY_STRUCT_BASE: u32 = 27;
+const TY_THIS_RETURN: u32 = 27;
+const TY_STRUCT_BASE: u32 = 28;
 
 const STRUCT_OBJECT: u8 = 0;
 const STRUCT_ARRAY: u8 = 1;
@@ -159,6 +160,7 @@ pub const DIAG_USED_BEFORE_ASSIGNED: u32 = 2454;
 pub const DIAG_CIRCULAR_TYPE_ALIAS: u32 = 2456;
 pub const DIAG_TUPLE_INDEX_OUT_OF_BOUNDS: u32 = 2493;
 pub const DIAG_TUPLE_INDEX_NEGATIVE: u32 = 2514;
+pub const DIAG_THIS_TYPE_OUTSIDE_MEMBER: u32 = 2526;
 pub const DIAG_CANNOT_USE_AS_INDEX: u32 = 2538;
 pub const DIAG_OBJECT_POSSIBLY_NULL: u32 = 2531;
 pub const DIAG_OBJECT_POSSIBLY_UNDEFINED: u32 = 2532;
@@ -610,6 +612,7 @@ fn is_type_node_kind(kind: u16) -> bool {
         || kind == NODE_UNION_TYPE
         || kind == NODE_PARENTHESIZED_TYPE
         || kind == NODE_LITERAL_TYPE
+        || kind == NODE_THIS_TYPE
         || kind == Kind::StringKeyword as u16
         || kind == Kind::NumberKeyword as u16
         || kind == Kind::BooleanKeyword as u16
@@ -1395,6 +1398,9 @@ struct Checker<'a> {
     struct_types: Vec<StructType>,
     props: Vec<ObjectProp>,
     object_indexes: Vec<[IndexSignature; 2]>,
+    interface_member: bool,
+    has_receiver_methods: bool,
+    receiver_override_checks: Vec<(u32, u32, u32)>,
     prop_slots: Vec<u32>,
     prop_scratch: Vec<ObjectProp>,
     prop_decl_scratch: Vec<u32>,
@@ -1484,6 +1490,9 @@ impl<'a> Checker<'a> {
             struct_types: Vec::new(),
             props: Vec::new(),
             object_indexes: Vec::new(),
+            interface_member: false,
+            has_receiver_methods: false,
+            receiver_override_checks: Vec::new(),
             prop_slots: Vec::new(),
             prop_scratch: Vec::new(),
             prop_decl_scratch: Vec::new(),
@@ -2206,6 +2215,26 @@ impl<'a> Checker<'a> {
         ty
     }
 
+    fn member_returns_receiver(&self, ty: u32) -> bool {
+        self.callable_type(self.method_without_optional(ty))
+            .map(|signature| signature.type_sym_id == TY_THIS_RETURN).unwrap_or(false)
+    }
+
+    fn member_with_receiver(&mut self, ty: u32, receiver: u32) -> u32 {
+        let callable = self.method_without_optional(ty);
+        if let Some(signature) = self.callable_type(callable) {
+            if signature.type_sym_id == TY_THIS_RETURN {
+                let scratch = self.callable_scratch.len();
+                let start = signature.prop_start as usize;
+                let end = start + signature.prop_count as usize;
+                self.callable_scratch.extend_from_slice(&self.type_list[start..end]);
+                let specialized = self.finish_callable(scratch, signature.table_mask, receiver);
+                return if callable != ty { self.union_of(specialized, TY_UNDEFINED) } else { specialized };
+            }
+        }
+        ty
+    }
+
     fn boxed_type(&mut self, family: usize) -> u32 {
         let cached = self.boxed_types[family];
         if cached != TY_UNRESOLVED {
@@ -2648,7 +2677,13 @@ impl<'a> Checker<'a> {
 
     #[inline]
     fn property_matches(&self, prop: ObjectProp, name: &[u8], hash: u64) -> bool {
-        prop.hash == hash && self.property_name(prop, &mut [0; 16]) == name
+        if prop.hash != hash {
+            return false;
+        }
+        if prop.decl_node & NORMALIZED_PROP_NAME == 0 {
+            return &self.bytes[prop.name_start as usize..prop.name_end as usize] == name;
+        }
+        self.property_name(prop, &mut [0; 16]) == name
     }
 
     #[inline]
@@ -3252,7 +3287,12 @@ impl<'a> Checker<'a> {
                 match self.lookup_prop_on_type(source, name, tp.hash) {
                     Some((sp_ty, sp_optional)) => {
                         has_match = true;
-                        if (!optional && sp_optional) || !self.is_assignable(tp.ty, sp_ty) {
+                        let (want, got) = if self.has_receiver_methods {
+                            (self.member_with_receiver(tp.ty, target), self.member_with_receiver(sp_ty, source))
+                        } else {
+                            (tp.ty, sp_ty)
+                        };
+                        if (!optional && sp_optional) || !self.is_assignable(want, got) {
                             ok = false;
                             break;
                         }
@@ -3935,6 +3975,13 @@ impl<'a> Checker<'a> {
     fn resolve_type_node(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
+        if k == NODE_THIS_TYPE {
+            if self.interface_member {
+                return Err(CheckError { pos: n.data, reason: "polymorphic this outside a direct method return" });
+            }
+            self.error_at(n.data, DIAG_THIS_TYPE_OUTSIDE_MEMBER);
+            return Ok(TY_ERROR);
+        }
         if k == Kind::StringKeyword as u16 {
             return Ok(TY_STRING);
         }
@@ -4209,10 +4256,21 @@ impl<'a> Checker<'a> {
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
 
-    fn resolve_member_type(&mut self, kind: u16, first: u32, optional: u32) -> Result<u32, CheckError> {
-        if kind != NODE_METHOD_SIGNATURE {
-            return self.resolve_property_type(first, optional);
-        }
+    fn resolve_member_type(
+        &mut self, kind: u16, first: u32, optional: u32, interface: bool,
+    ) -> Result<u32, CheckError> {
+        let previous = self.interface_member;
+        self.interface_member = interface;
+        let result = if kind == NODE_METHOD_SIGNATURE {
+            self.resolve_method_type(first, optional)
+        } else {
+            self.resolve_property_type(first, optional)
+        };
+        self.interface_member = previous;
+        result
+    }
+
+    fn resolve_method_type(&mut self, first: u32, optional: u32) -> Result<u32, CheckError> {
         let names_start = self.method_params.len();
         let scratch = self.callable_scratch.len();
         let mut cur = first;
@@ -4251,7 +4309,16 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(ty);
             cur = self.ast.node(cur).next_sibling;
         }
-        let ret = self.resolve_type_node(cur)?;
+        let mut result = cur;
+        while self.ast.node(result).kind == NODE_PARENTHESIZED_TYPE {
+            result = self.ast.node(result).first_child;
+        }
+        let ret = if self.interface_member && self.ast.node(result).kind == NODE_THIS_TYPE {
+            self.has_receiver_methods = true;
+            TY_THIS_RETURN
+        } else {
+            self.resolve_type_node(cur)?
+        };
         let ty = self.finish_callable(scratch, type_params | METHOD_CALLABLE, ret);
         self.method_params.truncate(names_start);
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
@@ -4287,7 +4354,7 @@ impl<'a> Checker<'a> {
             let mut storage = [0; 16];
             let bytes = self.property_name(property, &mut storage);
             let (annotation, optional) = self.property_annotation(name_id);
-            property.ty = self.resolve_member_type(node.kind, annotation, optional)?;
+            property.ty = self.resolve_member_type(node.kind, annotation, optional, false)?;
             property.decl_node |= optional;
             if let Some(i) = self.find_prop_in_scratch(scratch, self.prop_scratch.len(), bytes, property.hash) {
                 let prev_id = self.prop_scratch[i].node_id();
@@ -4678,10 +4745,13 @@ impl<'a> Checker<'a> {
             let mut storage = [0; 16];
             let pname_bytes = self.property_name(property, &mut storage);
             let phash = property.hash;
-            let pty = self.resolve_member_type(mn.kind, ptype_id, optional)?;
+            let pty = self.resolve_member_type(mn.kind, ptype_id, optional, true)?;
             property.ty = pty;
             property.decl_node |= optional;
             if let Some(family) = family {
+                if self.has_receiver_methods && self.member_returns_receiver(pty) {
+                    return Err(CheckError { pos: pnn.data, reason: "polymorphic this on boxed interface" });
+                }
                 if emit_diags && optional != 0 && mn.kind == NODE_METHOD_SIGNATURE
                     && Self::boxed_method_signature(family, pname_bytes).is_some()
                 {
@@ -4720,9 +4790,17 @@ impl<'a> Checker<'a> {
                 if prev_iface == NONE {
                     // Inherited property from a base interface: allow safe narrower overrides,
                     // report TS2430 on the derived interface name otherwise.
-                    if emit_diags && ((!prev_prop.is_optional() && optional != 0)
-                        || !self.is_assignable(prev_prop.ty, pty)) {
-                        self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+                    if emit_diags {
+                        if !prev_prop.is_optional() && optional != 0 {
+                            self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+                        } else if self.has_receiver_methods && self.member_returns_receiver(pty)
+                            && !self.member_returns_receiver(prev_prop.ty)
+                        {
+                            // The receiver needs its inherited and own properties before comparison.
+                            self.receiver_override_checks.push((prev_prop.ty, pty, heritage_name_pos));
+                        } else if !self.is_assignable(prev_prop.ty, pty) {
+                            self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+                        }
                     }
                     self.prop_scratch[prev_idx] = property;
                     self.prop_decl_scratch[owner_slot] = decl_id;
@@ -4986,9 +5064,12 @@ impl<'a> Checker<'a> {
 
     fn resolve_type_symbol(&mut self, sym_id: u32) -> Result<u32, CheckError> {
         let prev = self.method_param_floor;
+        let prev_interface = self.interface_member;
         self.method_param_floor = self.method_params.len();
+        self.interface_member = false;
         let result = self.resolve_type_symbol_in_scope(sym_id);
         self.method_param_floor = prev;
+        self.interface_member = prev_interface;
         result
     }
 
@@ -5056,6 +5137,7 @@ impl<'a> Checker<'a> {
             self.type_sym_types[sym_id as usize] = obj_ty;
             let scratch_start = self.prop_scratch.len();
             let decl_scratch_start = self.prop_decl_scratch.len();
+            let override_start = self.receiver_override_checks.len();
             let res = self.collect_interface_props_from_ast(
                 sym_id,
                 scratch_start,
@@ -5067,6 +5149,7 @@ impl<'a> Checker<'a> {
                 Err(e) => {
                     self.prop_scratch.truncate(scratch_start);
                     self.prop_decl_scratch.truncate(decl_scratch_start);
+                    self.receiver_override_checks.truncate(override_start);
                     self.current_scope = save_scope;
                     return Err(e);
                 }
@@ -5074,6 +5157,16 @@ impl<'a> Checker<'a> {
             self.finalize_object_props(obj_ty, scratch_start);
             self.store_indexes(obj_ty, indexes);
             self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_FINALIZED;
+            let mut i = override_start;
+            while i < self.receiver_override_checks.len() {
+                let (want, raw, pos) = self.receiver_override_checks[i];
+                let got = self.member_with_receiver(raw, obj_ty);
+                if !self.is_assignable(want, got) {
+                    self.error_at(pos, DIAG_INCORRECTLY_EXTENDS);
+                }
+                i += 1;
+            }
+            self.receiver_override_checks.truncate(override_start);
             self.validate_index_members(obj_ty, inherited, Some(decl_scratch_start));
             self.prop_decl_scratch.truncate(decl_scratch_start);
             self.current_scope = save_scope;
@@ -7231,7 +7324,12 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 if let Some((prop, _)) = self.lookup_prop_on_type(arm, name, hash) {
-                    self.push_union_arm(prop);
+                    let specialized = if self.has_receiver_methods {
+                        self.member_with_receiver(prop, arm)
+                    } else {
+                        prop
+                    };
+                    self.push_union_arm(specialized);
                 } else {
                     self.union_scratch.truncate(scratch);
                     return None;
@@ -7242,7 +7340,8 @@ impl<'a> Checker<'a> {
             }
             return Some(self.finish_union(scratch));
         }
-        self.lookup_prop_on_type(ty, name, hash).map(|p| p.0)
+        let (property, _) = self.lookup_prop_on_type(ty, name, hash)?;
+        Some(if self.has_receiver_methods { self.member_with_receiver(property, ty) } else { property })
     }
 
     fn read_element_name(&mut self, base: u32, key: &[u8], write_pos: Option<(u32, u32)>) -> Option<u32> {
@@ -7647,6 +7746,9 @@ impl<'a> Checker<'a> {
     fn check_expr(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
+        if k == Kind::ThisKeyword as u16 {
+            return Err(CheckError { pos: n.data, reason: "runtime this expression" });
+        }
         if k == NODE_BINARY_EXPRESSION {
             let left_id = n.first_child;
             let op_id = self.ast.node(left_id).next_sibling;
