@@ -1315,7 +1315,7 @@ impl<'a> Scanner<'a> {
                 Some(kind) => kind,
                 None => Kind::Unknown,
             },
-            b'`' => self.set_error(pos, "template literals not supported"),
+            b'`' => self.scan_template(true),
             b'\\' => self.set_error(pos, "unicode identifier escapes not supported"),
             0xef if pos == 0 && self.bytes.starts_with(UTF8_BOM) => {
                 self.pos = UTF8_BOM.len();
@@ -1362,6 +1362,58 @@ impl<'a> Scanner<'a> {
         };
         self.token = token;
         token
+    }
+
+    /// Continue a template after the parser consumes an interpolation expression.
+    pub fn re_scan_template_token(&mut self) -> Kind {
+        if self.token == Kind::CloseBraceToken {
+            self.pos = self.token_start;
+            self.token = self.scan_template(false);
+        }
+        self.token
+    }
+
+    #[inline(never)]
+    fn scan_template(&mut self, opening: bool) -> Kind {
+        let tail = if opening { Kind::NoSubstitutionTemplateLiteral } else { Kind::TemplateTail };
+        let bytes = self.bytes;
+        let mut pos = self.pos + 1;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'`' => {
+                    self.pos = pos + 1;
+                    return tail;
+                }
+                b'$' if bytes.get(pos + 1) == Some(&b'{') => {
+                    self.pos = pos + 2;
+                    return if opening { Kind::TemplateHead } else { Kind::TemplateMiddle };
+                }
+                b'\\' => {
+                    self.token_flags |= FLAG_CONTAINS_ESCAPE;
+                    if let Some(&next) = bytes.get(pos + 1) {
+                        if next >= 0x80 {
+                            // An escaped non-ASCII character is a valid identity escape here.
+                            pos += 2;
+                            continue;
+                        }
+                        if next >= b'1' && next <= b'9'
+                            || next == b'0' && bytes.get(pos + 2).is_some_and(|c| c.is_ascii_digit())
+                        {
+                            self.token_flags |= FLAG_CONTAINS_INVALID_ESCAPE;
+                        }
+                    }
+                    self.pos = pos;
+                    if !self.scan_escape_sequence() {
+                        return tail;
+                    }
+                    pos = self.pos;
+                }
+                _ => pos += 1,
+            }
+        }
+        self.pos = pos;
+        self.token_flags |= FLAG_UNTERMINATED;
+        tail
     }
 
     // Scans ASCII identifier part bytes starting at `self.pos`.

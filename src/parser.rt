@@ -69,7 +69,9 @@ pub const NODE_PREFIX_UNARY_EXPRESSION: u16 = 225;
 pub const NODE_POSTFIX_UNARY_EXPRESSION: u16 = 226;
 pub const NODE_BINARY_EXPRESSION: u16 = 227;
 pub const NODE_CONDITIONAL_EXPRESSION: u16 = 228;
+pub const NODE_TEMPLATE_EXPRESSION: u16 = 229;
 pub const NODE_AS_EXPRESSION: u16 = 235;
+pub const NODE_TEMPLATE_SPAN: u16 = 240;
 pub const NODE_BLOCK: u16 = 242;
 pub const NODE_EMPTY_STATEMENT: u16 = 243;
 pub const NODE_VARIABLE_STATEMENT: u16 = 244;
@@ -167,6 +169,7 @@ pub struct Node {
     // TupleType/UnionType/IntersectionType: leading `token_start`.
     // For TypeAssertionExpression/ConditionalExpression/FunctionExpression/ArrowFunction:
     // leading `token_start`.
+    // For TemplateExpression/TemplateSpan: leading `token_start`.
     // For AsExpression: the `as` token start.
     // For CallExpression: number of explicit type arguments following the callee.
     // For PropertySignature/MethodSignature/ArrayType/PropertyAssignment/
@@ -1157,6 +1160,9 @@ impl<'a> Parser<'a> {
                 self.alloc_node(NODE_LITERAL_TYPE, 0, pos, end, literal, 0)
             }
             Kind::TypeOfKeyword => self.parse_type_query(),
+            Kind::TemplateHead | Kind::NoSubstitutionTemplateLiteral => {
+                self.set_error(self.token_start(), "template literal type")
+            }
             kind => {
                 let name = if kind == Kind::ConstKeyword {
                     // The assertion grammar represents 'as const' as a TypeReference.
@@ -3225,6 +3231,9 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         loop {
+            if matches!(self.token, Kind::TemplateHead | Kind::NoSubstitutionTemplateLiteral) {
+                return self.set_error(self.token_start(), "tagged template expression");
+            }
             if self.parse_optional(Kind::DotToken) {
                 let name = self.parse_identifier_name();
                 if self.error.is_some() {
@@ -3498,6 +3507,7 @@ impl<'a> Parser<'a> {
             Kind::OpenBraceToken => self.parse_object_literal_expression(),
             Kind::FunctionKeyword => self.parse_function_expression(),
             Kind::NumericLiteral | Kind::StringLiteral => self.parse_literal(),
+            Kind::TemplateHead | Kind::NoSubstitutionTemplateLiteral => self.parse_template_expression(),
             Kind::TrueKeyword | Kind::FalseKeyword | Kind::NullKeyword | Kind::ThisKeyword => self.parse_token_node(),
             Kind::BigIntLiteral => self.set_error(self.token_start(), "bigint literal"),
             Kind::EndOfFile => self.set_error(self.token_start(), "unexpected end of file"),
@@ -3508,6 +3518,62 @@ impl<'a> Parser<'a> {
                 self.set_error(self.token_start(), "character outside grammar")
             }
         }
+    }
+
+    fn parse_template_expression(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        let substituted = self.token == Kind::TemplateHead;
+        self.require_type_semantics(start, "template literal");
+        let head = self.parse_template_token();
+        if self.error.is_some() {
+            return NONE;
+        }
+        if !substituted {
+            return head;
+        }
+        let mut last = head;
+        loop {
+            let span_pos = self.node_pos();
+            let span_start = self.token_start();
+            let expression = self.parse_expression_allow_in();
+            if self.error.is_some() {
+                return NONE;
+            }
+            if self.token != Kind::CloseBraceToken {
+                return self.set_error(self.token_start(), "expected } in template interpolation");
+            }
+            self.token = self.scanner.re_scan_template_token();
+            let tail = self.token == Kind::TemplateTail;
+            let literal = self.parse_template_token();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.nodes[expression as usize].next_sibling = literal;
+            let span = self.alloc_node(
+                NODE_TEMPLATE_SPAN, 0, span_pos, self.node_pos(), expression, span_start,
+            );
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.nodes[last as usize].next_sibling = span;
+            last = span;
+            if tail {
+                return self.alloc_node(NODE_TEMPLATE_EXPRESSION, 0, pos, self.node_pos(), head, start);
+            }
+        }
+    }
+
+    fn parse_template_token(&mut self) -> u32 {
+        let flags = self.token_flags();
+        let start = self.token_start();
+        if flags & FLAG_UNTERMINATED != 0 {
+            return self.set_error(start, "unterminated template literal");
+        }
+        if flags & FLAG_CONTAINS_INVALID_ESCAPE != 0 {
+            return self.set_error(start, "invalid escape in template literal");
+        }
+        self.parse_literal()
     }
 
     fn parse_literal(&mut self) -> u32 {

@@ -25,7 +25,8 @@ use crate::parser::{
     NODE_FUNCTION_DECLARATION, NODE_FUNCTION_EXPRESSION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
     NODE_MODULE_DECLARATION, NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
-    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION,
+    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TEMPLATE_EXPRESSION,
+    NODE_TYPE_ALIAS_DECLARATION,
     NODE_TYPE_ASSERTION_EXPRESSION, NODE_TYPE_PARAMETER, NODE_TYPEOF_EXPRESSION,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
@@ -1497,6 +1498,26 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn emit_template_expression(&mut self, head: u32) -> Result<(), EmitError> {
+        self.w.write_str(self.node_text(head));
+        let mut previous_end = self.ast.node(head).end;
+        let mut span = self.ast.node(head).next_sibling;
+        while span != NONE {
+            let part = self.ast.node(span);
+            let expression = part.first_child;
+            let value = self.ast.node(expression);
+            let literal = value.next_sibling;
+            let segment = self.ast.node(literal);
+            self.emit_inline_comments(previous_end, self.ast.first_token_start(expression), true, false);
+            self.emit_expr(expression)?;
+            self.emit_inline_comments(value.end, segment.data, true, false);
+            self.w.write_str(self.node_text(literal));
+            previous_end = segment.end;
+            span = part.next_sibling;
+        }
+        Ok(())
+    }
+
     fn emit_expr(&mut self, id: u32) -> Result<(), EmitError> {
         let n = *self.ast.node(id);
         let k = n.kind;
@@ -1505,6 +1526,9 @@ impl<'a> Emitter<'a> {
         }
         if k == NODE_ARROW_FUNCTION {
             return self.emit_arrow_function(n);
+        }
+        if k == NODE_TEMPLATE_EXPRESSION {
+            return self.emit_template_expression(n.first_child);
         }
         if k == NODE_AS_EXPRESSION {
             let operand = n.first_child;
@@ -1607,6 +1631,7 @@ impl<'a> Emitter<'a> {
             || k == Kind::NullKeyword as u16
             || k == Kind::ThisKeyword as u16
             || k == Kind::StringLiteral as u16
+            || k == Kind::NoSubstitutionTemplateLiteral as u16
             || k == Kind::Identifier as u16
         {
             self.w.write_str(self.node_text(id));
