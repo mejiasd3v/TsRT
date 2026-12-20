@@ -90,7 +90,7 @@ Stored under [`bench/checker-corpus/`](checker-corpus/) with metadata in
 [`bench/checker-corpus/manifest.json`](checker-corpus/manifest.json), plus
 reused `tests/fixtures/*.ts` and `bench/parser-corpus/invalid/*.ts`:
 
-- **`bench/checker-corpus/valid/`** (`5` files, `tsc 7.1.2 --strict` exit `0`,
+- **`bench/checker-corpus/valid/`** (`6` files, `tsc 7.1.2 --strict` exit `0`,
   hand-verified `expected_rows` including normalized `type_tag` in
   `manifest.json`):
   - `annotations_and_inference.ts` (`14` rows): explicit annotations, `const`
@@ -101,10 +101,13 @@ reused `tests/fixtures/*.ts` and `bench/parser-corpus/invalid/*.ts`:
     inferred wrapper.
   - `inferred_returns.ts` (`18` rows): inferred single-return `number`,
     `string`, and `boolean` functions consumed by typed and inferred variables.
+  - `recursion_and_forward_chain.ts` (`8` rows): bare direct self-call infers
+    `never` (tag `7`), downstream `never` propagation, and forward unannotated
+    call with a 2-hop inference chain.
   - `crlf_valid.ts` (`6` rows): CRLF line endings with typed/inferred
     declarations and calls.
   - `comments_only.ts` (`0` rows, `allow_empty_rows: true`): trivia only.
-- **`bench/checker-corpus/errors/`** (`7` files, exact `TS<code> <line> <column>`
+- **`bench/checker-corpus/errors/`** (`8` files, exact `TS<code> <line> <column>`
   diagnostics verified against pinned `tsc 7.1.2 --strict` and
   `manifest.json`):
   - `assignability_and_inference.errors.ts` (`5` diags: `TS2322`)
@@ -114,6 +117,9 @@ reused `tests/fixtures/*.ts` and `bench/parser-corpus/invalid/*.ts`:
     forward calls)
   - `crlf_errors.errors.ts` (`5` diags: `TS2322`, `TS2365`, `TS2345`, `TS2304`
     on CRLF)
+  - `cycles_and_nested_calls.errors.ts` (`9` diags: unannotated mutual
+    recursion `TS7023` on both members, plus nested wrong-argument short-circuit
+    vs `TS2554` arity checks)
   - `missing_names_and_params.errors.ts` (`5` diags: `TS2304`, `TS7006`,
     `TS2349`)
   - `operator_mistakes.errors.ts` (`8` diags: `TS2365`, `TS2362`, `TS2363`,
@@ -167,24 +173,30 @@ current `build/rts-o3` compiler mode (exit `0`, empty stderr):
 | `forward_returns` | 262,533 B | 7,452 | 64 | Forward call chains targeting explicitly typed callees plus downstream inferred wrappers (`fr_`) |
 | `heldout_large` | 1,048,656 B | 25,552 | 16 | Independent larger held-out mix combining all 4 patterns with comments (`ho_`) |
 
-## Verification status (pre-binary)
+## Verification status
 
 - `python3 bench/bench_checker.py --self-test`: **PASS** (validators, fast vs
   naive checksums across `0, 1, 3, 17`, `--check-time` parser, diagnostic
   ordering/dedup/CRLF bounds, manifest structural validity, 5 deterministic
   workload generators).
-- `python3 bench/bench_checker.py --tsc-only --json build/checker-harness/tsc-verify.json`:
-  **PASS** (`32/32` files: `5` valid corpus, `7` error corpus, `15` compiler
-  fixtures, `5` generated workloads).
+- `python3 bench/bench_checker.py --tsrs-only --diff-only --verify-tsc --check-time --cpu 7`
+  on pinned `build/tsrs-check` (`sha256=d9444e4324ad`): **PASS**
+  - `tsc 7.1.2`: **34/34 OK** (`6` valid corpus, `8` error corpus, `15`
+    compiler fixtures, `5` generated workloads).
+  - Differential matrix: **valid `11/11`**, **errors `18/18`**,
+    **syntax-invalid `19/19`**, **CLI contract `4/4`**, **unsupported syntax
+    rejected** (`function f() { return 1;`), with `--check-time` smoke checks.
+  - Note: `es2026.ts` and `es2026.errors.ts` passed on `build/tsrs-check`
+    without needing `--skip-es2026`.
+  - Negative mutations: **12/12 OK** (`3` type flips, `4` body mutations, `5`
+    workload tail mutations).
+- New regression cases `recursion_and_forward_chain.ts` and
+  `cycles_and_nested_calls.errors.ts` also cross-checked with
+  `tsc 7.1.2 --declaration --emitDeclarationOnly` and `build/tsrs-bind`.
 - All 5 workloads checked with `build/rts-o3` compiler mode: **PASS** (exit
   `0`, empty stderr).
-- All 9 manifest `expected_rows` files (`78` rows) cross-checked against
-  `build/tsrs-bind`: **PASS** (`declaration_kind`, `name_pos`, `name_end` match
-  100%).
-- All 4 body mutations and all 5 workload tail mutations verified against
-  pinned `tsc 7.1.2`: **PASS**.
-- Full differential and 3-way benchmark runs have **not** been run yet (waiting
-  on `build/tsrs-check`, `build/rts-o3 --check`, and `build/rts-host --check`).
+- 3-way differential and benchmark runs have **not** been run yet (waiting on
+  `build/rts-o3 --check` and `build/rts-host --check`).
 
 ## Recommended commands (once binaries are built)
 

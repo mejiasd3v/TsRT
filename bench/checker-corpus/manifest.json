@@ -91,6 +91,19 @@
         [261, 472, 485, 2],
         [261, 518, 532, 3]
       ]
+    },
+    "recursion_and_forward_chain.ts": {
+      "note": "bare direct self-call infers never (tag 7), downstream never propagation, forward unannotated call with 2-hop inference chain",
+      "expected_rows": [
+        [263, 8, 17, 7],
+        [170, 18, 19, 1],
+        [261, 62, 71, 7],
+        [261, 92, 101, 2],
+        [263, 121, 126, 2],
+        [170, 127, 128, 1],
+        [263, 170, 175, 2],
+        [170, 176, 177, 1]
+      ]
     }
   },
   "errors": {
@@ -126,6 +139,20 @@
     "crlf_errors.errors.ts": {
       "tsc_diags": ["TS2322 2 7", "TS2365 3 16", "TS2322 4 38", "TS2345 5 24", "TS2304 6 16"],
       "note": "CRLF 1-based line and column diagnostic positions"
+    },
+    "cycles_and_nested_calls.errors.ts": {
+      "tsc_diags": [
+        "TS7023 1 10",
+        "TS7023 2 10",
+        "TS2345 6 24",
+        "TS2345 6 28",
+        "TS2345 7 34",
+        "TS2345 7 40",
+        "TS2554 8 19",
+        "TS2554 9 25",
+        "TS2345 9 33"
+      ],
+      "note": "unannotated mutual recursion TS7023 on both members, plus nested wrong-argument short-circuit vs arity checks"
     },
     "missing_names_and_params.errors.ts": {
       "tsc_diags": ["TS2304 1 11", "TS2304 2 11", "TS2304 3 45", "TS7006 4 18", "TS2349 6 1"],
