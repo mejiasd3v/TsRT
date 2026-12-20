@@ -47,8 +47,8 @@ The compiler checks and emits this subset.
 
 - Single or multi-declarator `const`, `let`, and `var` declarations (initialized
   and uninitialized, with `TS1155`/`TS2454` checks). Annotations can use
-  `number`, `boolean`, `string`, `void`, `any`, `never`, `unknown`, `null`,
-  `undefined`, named types, object types, arrays, fixed tuples and unions.
+  `number`, `boolean`, `string`, `symbol`, `void`, `any`, `never`, `unknown`,
+  `null`, `undefined`, named types, object types, arrays, fixed tuples and unions.
   `(A | B)[]` is an array of union elements. `A | B[]` has an array as one
   union arm.
 - Fixed tuples such as `[number, string]` and `[]` have position-specific
@@ -65,8 +65,9 @@ The compiler checks and emits this subset.
 - Object literals (normal `x: expr` and shorthand `x`, optional trailing comma,
   duplicate `TS1117`, excess `TS2353`, missing `TS2741`/`TS2739`), array
   literals with inferred or contextual element types, property access `.prop`
-  (`TS2339`), array and string `.length`, and numeric/numeric-string element
-  access `xs[i]` (`TS2538`/`TS7015`/`TS7053`).
+  (`TS2339`), array and string `.length`, numeric/numeric-string element access
+  `xs[i]` (`TS2538`/`TS7015`/`TS7053`), and selected built-in methods on
+  primitive and boxed values.
 - Named functions (including multi-statement bodies, locals, nested functions,
   empty bodies, bare or expression `return`, and trailing commas in parameters
   and calls), with inferred or annotated return types, including unions.
@@ -115,7 +116,7 @@ status 2 after JavaScript emission, matching `tsc 7.1.2`):
 Compiler mode rejects strict-mode `eval`/`arguments` names, merged `var`
 declarations, duplicate function implementations and function/variable
 conflicts as unsupported. It also rejects unimplemented keyword and library
-types such as `bigint`, `symbol`, `object` and `Date`, and legacy octal or
+types such as `bigint`, `object` and `Date`, and legacy octal or
 leading-zero decimal literals. See the checker and parser limits below for
 the remaining type and syntax restrictions.
 
@@ -161,9 +162,7 @@ Calling `find("id")` reports `TS2345` at the argument. Replacing `row[1]` with
 
 Malformed numeric exponents/radix literals (`1e`, `1e+`, `0x`, `0b`, `0o`) and
 invalid `\x`/`\u`/`\u{...}` string escapes are flagged by the scanner and
-stop parsing with exit status 1 and empty stdout. TsRT implements the
-`Error.isError` hook and does not load TypeScript's standard library. Only
-use trusted test files.
+stop parsing with exit status 1 and empty stdout. Only use trusted test files.
 
 ### Emitter CLI (`build/rts --emit FILE.ts REPEATS` / `--emit-time`)
 
@@ -267,10 +266,31 @@ Every exact match at `e911fe8` remained exact at `23873c4`.
 | Structural | 45 | 3 | 3 |
 | Combined | 14 | 0 | 2 |
 
-Run the combined sample with a local native compiler build.
+#### Members comparison (`5f99748` and `e8a1917`)
+
+Both revisions used the same pinned inputs, exclusions and strict ES2026
+flags. The default sample includes one eligible file without a directive.
+All other eligible files have a target-only directive, and the harness
+compiles them with the effective ES2026 target.
+
+| Suite | Eligible files | Exact at `5f99748` | Exact at `e8a1917` | Unsupported at `e8a1917` |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 116 | 16 | 26 | 90 |
+| Structural | 45 | 3 | 3 | 42 |
+| Combined | 14 | 2 | 4 | 10 |
+| Members | 12 | 0 | 1 | 11 |
+
+Every baseline exact match held. Each other eligible file produced a
+controlled unsupported result, with zero mismatches among accepted compiles.
+Remaining blockers in these samples include numeric-named members, ambient
+declarations, multiple interface bases, standalone call signatures and indexed
+access types.
+
+Run either sample with a local native build of the revision under test.
 
 ```sh
 python3 tests/conformance.py --suite combined --fetch --compiler build/rts-o3
+python3 tests/conformance.py --suite members --fetch --compiler build/rts-o3
 ```
 
 ### Checker CLI (`build/rts --check FILE.ts REPEATS` / `--check-time`)
@@ -299,12 +319,13 @@ variables and parameters and the signature return type of functions, normalized
 to primitive and structural families for observation only: `1=number`,
 `2=string`, `3=boolean`, `4=void`, `5=any`, `6=undefined`, `7=never`,
 `8=unknown`, `9=null`, `10=object`, `11=array`, `12=union`,
-`13=type parameter`, `14=tuple`, `15=callable`. A function returning a fixed
-tuple and a variable storing that tuple both report tag `14`. A variable
-storing a checked method reports tag `15`. An instantiated interface object
-reports tag `10`. Method-signature parameters are type-only and do not produce
-declaration rows. Every dumped and timed row verifies owner-scope lookup and
-tag bounds (`1..=15`). An unsupported projection exits with status 1.
+`13=type parameter`, `14=tuple`, `15=callable`, `16=symbol`. A function
+returning a fixed tuple and a variable storing that tuple both report tag
+`14`. A variable storing a checked method reports tag `15`. Boxed library
+types and instantiated interface objects report tag `10`. Method-signature
+parameters are type-only and do not produce declaration rows. Every dumped
+and timed row verifies owner-scope lookup and tag bounds (`1..=16`). An
+unsupported projection exits with status 1.
 Positive `REPEATS` seeds `checksum = 0u64` once.
 It accumulates `checksum = checksum.wrapping_mul(31).wrapping_add(value)`
 across all 4 fields in row order across all iterations. Each iteration drops
@@ -445,9 +466,9 @@ Ported core script checker (`src/checker.rt`):
   `sym_flags_ext`, `functions`, `params`, reusable `args_buf`, `resolving_fns`)
   built directly over `BoundProgram`, with reusable scratch space and no
   line/column scanning on valid programs.
-- Primitive declarations and inference across the 9 observable primitive
+- Primitive declarations and inference across the ten observable primitive
   families (`number`, `string`, `boolean`, `void`, `any`, `undefined`, `never`,
-  `unknown`, `null`), function signatures with typed/untyped (`TS7006`)
+  `unknown`, `null`, `symbol`), function signatures with typed/untyped (`TS7006`)
   parameters, lazy memoized return inference (including forward calls to
   unannotated functions and forward variable references), call arity (`TS2554`)
   and first-failing-argument assignability (`TS2345`) with nested argument
@@ -471,6 +492,17 @@ Ported core script checker (`src/checker.rt`):
   substituted through an inherited base. Generic method calls support
   explicit and inferred type arguments. An optional method can be called
   after a supported guard excludes `undefined`.
+- Built-in types include `Object`, `Number`, `String`, `Boolean` and
+  `PropertyKey` (`string | number | symbol`). The member model covers number
+  formatting (`toFixed`, `toExponential`, `toPrecision`, `toString`), string
+  access (`charAt`, `charCodeAt`, `codePointAt`, `at`), `valueOf`, and
+  inherited `Object` members including `toString`, `hasOwnProperty`,
+  `propertyIsEnumerable` and `isPrototypeOf`.
+- Primitive and boxed member lookups share signatures. Inherited `Object`
+  members participate in reads and structural assignability. Global
+  interface declarations can augment the modeled boxed interfaces, including
+  method overloads. Resolution respects declaration order and prioritizes
+  literal overloads. Local interface declarations keep their lexical scope.
 - Assigning from a union checks every source arm. Assigning to a union allows
   a compatible target arm. A heterogeneous literal can fit `(A | B)[]`.
   An array literal assigned to `A[] | B[]` must fit one complete arm.
@@ -486,20 +518,23 @@ Ported core script checker (`src/checker.rt`):
 
 Limitations relative to TSRS:
 
-- No standard library (`lib.*.d.ts`), only the minimal ES2026 `Error.isError`
-  global hook; strict-mode `eval`/`arguments` reports `TS1100` without
-  lib-collision `TS2451`/`TS2300`.
+- The checker models selected built-ins internally, including the
+  `Error.isError` hook. Full `lib.*.d.ts` loading and broader library APIs
+  fall outside the subset.
 - Literal types cover unescaped ASCII strings, booleans and nonnegative
   decimal integers up to `9007199254740991`. General compound-condition or
   alias-based narrowing and logical expressions that require combining
   different result types fall outside the subset.
-- Generic constraints, defaults, merged generic interfaces and method
-  overloads fall outside the checked subset. Structural nesting and generic
-  specialization have a depth limit of 64. Interface heritage also excludes
-  multiple or qualified bases and array bases.
+- Generic constraints, defaults and merged generic interfaces fall outside
+  the checked subset. Method overloads are limited to global augmentations of
+  the modeled boxed interfaces. Unions of different overload sets are
+  unsupported. Structural nesting and generic specialization have a depth
+  limit of 64. Interface heritage also excludes multiple or qualified bases
+  and array bases.
 - Raw checker mode reports declaration diagnostics such as merged `var`
   (`TS2403`), duplicate function implementations (`TS2393`) and strict-mode
-  names (`TS1100`). Compiler mode rejects those cases as unsupported.
+  names (`TS1100`). Its strict-name check omits library collision diagnostics
+  (`TS2451`/`TS2300`). Compiler mode rejects those cases as unsupported.
 
 ### Binder scope and limitations
 
