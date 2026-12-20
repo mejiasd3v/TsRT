@@ -875,6 +875,10 @@ pub fn line_and_column(bytes: &[u8], pos: usize) -> (usize, usize) {
             }
             line += 1;
             line_start = i;
+        } else if b == 0xE2 && i + 2 < limit && is_line_separator_utf8(bytes, i) {
+            i += 3;
+            line += 1;
+            line_start = i;
         } else {
             i += 1;
         }
@@ -1345,14 +1349,16 @@ impl<'a> Scanner<'a> {
         self.pos = pos;
         if term == 2 {
             let b = bytes[pos];
-            return self.set_error(
-                pos,
-                if b == b'\\' {
-                    "unicode identifier escapes not supported"
-                } else {
-                    "non-ASCII identifier not supported"
-                },
-            );
+            if !is_line_separator_utf8(bytes, pos) {
+                return self.set_error(
+                    pos,
+                    if b == b'\\' {
+                        "unicode identifier escapes not supported"
+                    } else {
+                        "non-ASCII identifier not supported"
+                    },
+                );
+            }
         }
         lookup_keyword_span(bytes, start, pos - start)
     }
@@ -1395,14 +1401,16 @@ impl<'a> Scanner<'a> {
         self.pos += 1;
         if self.scan_ascii_ident_parts() == 2 {
             let tail = self.bytes[self.pos];
-            return Some(self.set_error(
-                self.pos,
-                if tail == b'\\' {
-                    "unicode identifier escapes not supported"
-                } else {
-                    "non-ASCII private identifier not supported"
-                },
-            ));
+            if !is_line_separator_utf8(self.bytes, self.pos) {
+                return Some(self.set_error(
+                    self.pos,
+                    if tail == b'\\' {
+                        "unicode identifier escapes not supported"
+                    } else {
+                        "non-ASCII private identifier not supported"
+                    },
+                ));
+            }
         }
         Some(Kind::PrivateIdentifier)
     }

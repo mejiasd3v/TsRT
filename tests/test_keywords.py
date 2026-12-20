@@ -154,17 +154,33 @@ def main() -> int:
             check_dump(f"all85-t{tlen}", joined + (b" " * tlen), args.engine, args.tsrs, tmp)
             cases += 1
 
-        # 5. Optional error parity vs prior TsRT scanner on unsupported non-ASCII / escape tails.
-        if args.error_ref is not None:
-            for bad in (b"return\\u0061", b"const\xc3\xa9", b"#if\\u0061", b"let\xe2\x80\xa8x"):
-                p = tmp / "err.ts"
-                p.write_bytes(bad)
+        # 5. U+2028/U+2029 line separators terminate ASCII identifiers and private identifiers.
+        for sep_name, sep in (("ls", b"\xe2\x80\xa8"), ("ps", b"\xe2\x80\xa9")):
+            for prefix in (b"let", b"return", b"foo", b"#priv"):
+                check_dump(f"{prefix.decode()}-{sep_name}", prefix + sep + b"x", args.engine, args.tsrs, tmp)
+                cases += 1
+
+        # 6. Unsupported non-ASCII / escape / truncated 0xE2 tails still fail.
+        for bad in (
+            b"return\\u0061",
+            b"const\xc3\xa9",
+            b"#if\\u0061",
+            b"let\xe2",
+            b"let\xe2\x80",
+            b"let\xe2\x80\xa7x",
+            b"#a\xe2\x80\xa7x",
+            b"#\xe2\x80\xa8x",
+        ):
+            p = tmp / "err.ts"
+            p.write_bytes(bad)
+            got = subprocess.run([str(args.engine), str(p), "0"], capture_output=True)
+            assert got.returncode != 0, f"expected failure for {bad!r}, got {got}"
+            if args.error_ref is not None:
                 ref = subprocess.run([str(args.error_ref), str(p), "0"], capture_output=True)
-                got = subprocess.run([str(args.engine), str(p), "0"], capture_output=True)
                 assert (ref.returncode, ref.stdout, ref.stderr) == (got.returncode, got.stdout, got.stderr), (
                     bad, ref, got
                 )
-                cases += 1
+            cases += 1
 
     print(
         f"PASS: {cases} keyword regression cases "
