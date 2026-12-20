@@ -85,6 +85,7 @@ TYPE_TAG_NAMES = {
     13: "type parameter",
     14: "tuple",
 }
+CONFORMANCE_CALLABLE_TAG = 15
 
 CHECK_DIAG_RE = re.compile(r"^TS([0-9]+) ([1-9][0-9]*) ([1-9][0-9]*)$")
 CHECK_NS_RE = re.compile(rb"^check_ns ([1-9][0-9]*)\n$")
@@ -140,6 +141,7 @@ def parse_check_dump(
     src_bytes: bytes,
     *,
     allow_empty: bool = False,
+    conformance_lib: bool = False,
 ) -> list[ROW_FIELDS]:
     """Parse and structurally validate a 4-field LF-terminated checker dump."""
     file_len = len(src_bytes)
@@ -175,7 +177,7 @@ def parse_check_dump(
             raise ValueError(
                 f"check dump line {lineno}: invalid name span {name_pos}..{name_end} (file_len={file_len})"
             )
-        if type_tag not in TYPE_TAG_NAMES:
+        if type_tag not in TYPE_TAG_NAMES and not (conformance_lib and type_tag == CONFORMANCE_CALLABLE_TAG):
             raise ValueError(
                 f"check dump line {lineno}: invalid type_tag {type_tag}"
             )
@@ -742,7 +744,7 @@ def run_mutations(
                     case_ok = False
                     continue
                 try:
-                    rows = parse_check_dump(res.stdout, src)
+                    rows = parse_check_dump(res.stdout, src, conformance_lib=conformance_lib)
                 except ValueError as exc:
                     errs[eng.name] = str(exc)
                     case_ok = False
@@ -881,7 +883,9 @@ def run_differential(
             continue
 
         try:
-            ref_rows = parse_check_dump(ref_res.stdout, src_bytes, allow_empty=allow_empty)
+            ref_rows = parse_check_dump(
+                ref_res.stdout, src_bytes, allow_empty=allow_empty, conformance_lib=conformance_lib,
+            )
         except ValueError as exc:
             print(f"[FAIL] {rel}: invalid check dump from {ref_engine.name}: {exc}")
             ok = False
@@ -1611,6 +1615,7 @@ def run_self_test() -> int:
         except ValueError:
             pass
     assert parse_check_dump(b"", b"", allow_empty=True) == []
+    assert parse_check_dump(b"261 5 7 15\n", src, conformance_lib=True) == [(261, 5, 7, 15)]
     assert parse_check_dump(b"261 5 7 10\n261 5 7 11\n261 5 7 12\n261 5 7 13\n261 5 7 14\n", src) == [
         (261, 5, 7, 10),
         (261, 5, 7, 11),
