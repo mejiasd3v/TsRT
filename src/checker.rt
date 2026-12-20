@@ -18,7 +18,7 @@
 use crate::binder::{
     hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER, DIAG_INVALID_USE_IN_STRICT_MODE,
     SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_FUNCTION, SYMBOL_INTERFACE, SYMBOL_TYPE_ALIAS,
-    SYMBOL_TYPE_PARAMETER,
+    SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE,
 };
 use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
@@ -134,6 +134,7 @@ pub const DIAG_CANNOT_USE_AS_INDEX: u32 = 2538;
 pub const DIAG_OBJECT_POSSIBLY_NULL: u32 = 2531;
 pub const DIAG_OBJECT_POSSIBLY_UNDEFINED: u32 = 2532;
 pub const DIAG_OBJECT_POSSIBLY_NULL_OR_UNDEFINED: u32 = 2533;
+pub const DIAG_CANNOT_FIND_NAME_WITH_SUGGESTION: u32 = 2552;
 pub const DIAG_NO_COMMON_PROPERTIES: u32 = 2559;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
 pub const DIAG_WRONG_TYPE_ARG_COUNT: u32 = 2558;
@@ -156,6 +157,9 @@ pub const DIAG_POSSIBLY_UNDEFINED: u32 = 18048;
 pub const DIAG_POSSIBLY_NULL_OR_UNDEFINED: u32 = 18049;
 pub const DIAG_NULL_OR_UNDEFINED_VALUE: u32 = 18050;
 pub const DIAG_ALWAYS_FALSY: u32 = 2873;
+
+const ERROR_VALUE_NAME: &[u8] = b"Error";
+const UNDEFINED_VALUE_NAME: &[u8] = b"undefined";
 
 #[derive(Clone, Copy)]
 pub struct CheckOptions {
@@ -294,6 +298,64 @@ fn next_pow2_usize(mut n: usize) -> usize {
         n |= n >> 32;
     }
     n + 1
+}
+
+// ASCII specialization of TypeScript's core.getSpellingSuggestion. Diagnostics
+// carry only codes and positions, so any eligible candidate is sufficient.
+fn is_spelling_candidate(name: &[u8], candidate: &[u8], row: &mut Vec<f64>) -> bool {
+    if candidate.is_empty() || name == candidate {
+        return false;
+    }
+    if candidate.len() < 3 {
+        return name.eq_ignore_ascii_case(candidate);
+    }
+    let band = name.len() * 2 / 5;
+    let length_difference = name.len().abs_diff(candidate.len());
+    if length_difference > band || length_difference > (name.len() * 34 / 100).max(2) {
+        return false;
+    }
+
+    let limit = band as f64 + 0.9;
+    let outside = limit + 0.01;
+    row.clear();
+    let mut j = 0;
+    while j <= candidate.len() {
+        row.push(j as f64);
+        j += 1;
+    }
+    let mut i = 1;
+    while i <= name.len() {
+        let first = i.saturating_sub(band).max(1);
+        let last = (i + band).min(candidate.len());
+        let mut diagonal = row[first - 1];
+        let mut row_min = i as f64;
+        row[first - 1] = if first == 1 { row_min } else { outside };
+        j = first;
+        while j <= last {
+            let above = row[j];
+            let left = row[j - 1];
+            let a = name[i - 1];
+            let b = candidate[j - 1];
+            let distance = if a == b {
+                diagonal
+            } else {
+                let substitution = if a.eq_ignore_ascii_case(&b) { 0.1 } else { 2.0 };
+                (above + 1.0).min((left + 1.0).min(diagonal + substitution))
+            };
+            row[j] = distance;
+            row_min = row_min.min(distance);
+            diagonal = above;
+            j += 1;
+        }
+        if row_min > limit {
+            return false;
+        }
+        if last < candidate.len() {
+            row[last + 1] = outside;
+        }
+        i += 1;
+    }
+    row[candidate.len()] <= limit
 }
 
 #[inline]
@@ -3843,11 +3905,40 @@ impl<'a> Checker<'a> {
                 return Ok((TY_ERROR, NONE));
             }
         }
-        if self.opts.allow_error_is_error && name_bytes == b"Error" {
+        if self.opts.allow_error_is_error && name_bytes == ERROR_VALUE_NAME {
             return Ok((TY_ERROR_CTOR, NONE));
         }
-        self.error_at(pos, DIAG_CANNOT_FIND_NAME);
+        let code = self.unknown_value_name_diagnostic(name_bytes);
+        self.error_at(pos, code);
         Ok((TY_ANY, NONE))
+    }
+
+    #[cold]
+    fn unknown_value_name_diagnostic(&self, name: &[u8]) -> u32 {
+        let mut row = Vec::new();
+        let mut scope_id = self.current_scope;
+        while scope_id != NONE {
+            let scope = &self.bound.scopes[scope_id as usize];
+            let mut symbol_id = scope.first_symbol;
+            while symbol_id != NONE {
+                let symbol = &self.bound.symbols[symbol_id as usize];
+                if (symbol.flags & SYMBOL_VALUE) != 0 {
+                    let candidate = &self.bytes[symbol.name_start as usize..symbol.name_end as usize];
+                    if is_spelling_candidate(name, candidate, &mut row) {
+                        return DIAG_CANNOT_FIND_NAME_WITH_SUGGESTION;
+                    }
+                }
+                symbol_id = symbol.next_in_scope;
+            }
+            scope_id = scope.parent;
+        }
+        if (self.opts.allow_error_is_error && is_spelling_candidate(name, ERROR_VALUE_NAME, &mut row))
+            || (!self.opts.reject_extended_syntax
+                && is_spelling_candidate(name, UNDEFINED_VALUE_NAME, &mut row))
+        {
+            return DIAG_CANNOT_FIND_NAME_WITH_SUGGESTION;
+        }
+        DIAG_CANNOT_FIND_NAME
     }
 
     /// Resolve and memoize a function's return type (analogous to TSRS
@@ -4991,7 +5082,7 @@ impl<'a> Checker<'a> {
         }
         if k == Kind::Identifier as u16 {
             let name_bytes = self.node_bytes(id);
-            if name_bytes == b"undefined" && !self.opts.reject_extended_syntax {
+            if name_bytes == UNDEFINED_VALUE_NAME && !self.opts.reject_extended_syntax {
                 if self.current_scope == NONE
                     || self.bound.resolve(self.bytes, self.current_scope, name_bytes).is_none()
                 {
