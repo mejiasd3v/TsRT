@@ -2,11 +2,26 @@ use std::fs;
 use std::path::Path;
 
 use super::config::{canonical, join, parent, Config, Paths};
+use super::libraries;
 use crate::scanner;
 
 pub struct Source {
     pub path: String,
     pub text: String,
+    pub kind: SourceKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Script,
+    Declaration,
+    DefaultLibrary,
+}
+
+impl SourceKind {
+    pub fn is_declaration(self) -> bool {
+        self != SourceKind::Script
+    }
 }
 
 pub struct Inputs {
@@ -414,7 +429,14 @@ impl Loader {
                 break;
             }
         }
-        let file = Source { path, text: source };
+        let kind = if is_library {
+            SourceKind::DefaultLibrary
+        } else if path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts") {
+            SourceKind::Declaration
+        } else {
+            SourceKind::Script
+        };
+        let file = Source { path, text: source, kind };
         if is_library {
             self.inputs.libraries.push(file);
         } else {
@@ -490,5 +512,6 @@ pub fn load(config: &Config) -> Result<Inputs, String> {
             }
         }
     }
+    loader.inputs.libraries.sort_by_key(|file| libraries::priority(file.path.as_str()));
     Ok(loader.inputs)
 }

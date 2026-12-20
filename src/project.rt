@@ -1,6 +1,7 @@
 mod config;
 mod diagnostics;
 mod files;
+mod libraries;
 
 use std::process::ExitCode;
 
@@ -9,11 +10,26 @@ use crate::checker::{self, CheckOptions};
 use crate::parser::{self, Ast, Node, NONE};
 use crate::scanner::{self, Kind};
 use config::canonical;
-use files::Source;
+use files::{Source, SourceKind};
 
 struct Command<'a> {
     path: &'a str,
     list_only: bool,
+    skip_lib_check: Option<bool>,
+    skip_default_lib_check: Option<bool>,
+}
+
+fn skip_switch(args: &[String], index: &mut usize) -> bool {
+    if let Some(value) = args.get(*index + 1) {
+        match value.as_str() {
+            "true" | "false" => {
+                *index += 1;
+                return value.as_str() == "true";
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn options(args: &[String]) -> Result<Command<'_>, String> {
@@ -22,6 +38,8 @@ fn options(args: &[String]) -> Result<Command<'_>, String> {
     let mut incremental = false;
     let mut pretty = false;
     let mut list_only = false;
+    let mut skip_lib_check = None;
+    let mut skip_default_lib_check = None;
     let mut index = 1usize;
     while index < args.len() {
         let option = args[index].as_str();
@@ -48,6 +66,12 @@ fn options(args: &[String]) -> Result<Command<'_>, String> {
                 }
             }
             "--listFilesOnly" if !list_only => list_only = true,
+            "--skipLibCheck" if skip_lib_check.is_none() => {
+                skip_lib_check = Some(skip_switch(args, &mut index));
+            }
+            "--skipDefaultLibCheck" if skip_default_lib_check.is_none() => {
+                skip_default_lib_check = Some(skip_switch(args, &mut index));
+            }
             _ => return Err(format!("unsupported project argument '{}'", option)),
         }
         index += 1;
@@ -55,7 +79,20 @@ fn options(args: &[String]) -> Result<Command<'_>, String> {
     if !no_emit || !incremental || !pretty {
         return Err(String::from("project checking requires --noEmit --incremental false --pretty false"));
     }
-    Ok(Command { path: path.ok_or("missing --project")?, list_only })
+    Ok(Command { path: path.ok_or("missing --project")?, list_only, skip_lib_check, skip_default_lib_check })
+}
+
+#[derive(Clone, Copy)]
+struct DeclarationPolicy {
+    skip_lib_check: bool,
+    skip_default_lib_check: bool,
+}
+
+impl DeclarationPolicy {
+    fn skips(self, kind: SourceKind) -> bool {
+        (self.skip_lib_check && kind.is_declaration()) ||
+            (self.skip_default_lib_check && kind == SourceKind::DefaultLibrary)
+    }
 }
 
 fn display_path(path: &str, cwd: &str) -> String {
@@ -99,7 +136,7 @@ fn parse_file(file: &Source, cwd: &str, no_lib: bool) -> Result<Ast, String> {
             return Err(source_error(file, cwd, start, "project checking supports global scripts only"));
         }
         let kind = ast.node(statement).kind;
-        if file.path.ends_with(".d.ts") && kind != parser::NODE_INTERFACE_DECLARATION &&
+        if file.kind.is_declaration() && kind != parser::NODE_INTERFACE_DECLARATION &&
             kind != parser::NODE_TYPE_ALIAS_DECLARATION && first != Kind::DeclareKeyword {
             return Err(source_error(file, cwd, start, "unsupported top-level declaration-file statement"));
         }
@@ -216,6 +253,92 @@ impl<'a> Program<'a> {
         let range = &self.files[low];
         (range.file, pos.min(range.end).saturating_sub(range.start))
     }
+
+    fn keep_unchecked_declaration(
+        &mut self,
+        id: u32,
+        policy: DeclarationPolicy,
+        cwd: &str,
+        depth: u32,
+    ) -> Result<bool, String> {
+        let declaration = *self.ast.node(id);
+        match declaration.kind {
+            parser::NODE_INTERFACE_DECLARATION | parser::NODE_TYPE_ALIAS_DECLARATION => return Ok(false),
+            parser::NODE_VARIABLE_STATEMENT | parser::NODE_FUNCTION_DECLARATION => return Ok(true),
+            _ => {}
+        }
+        let (file, pos) = self.location(declaration.pos);
+        if declaration.kind != parser::NODE_MODULE_DECLARATION || depth == 64 {
+            return Err(source_error(file, cwd, pos, "declaration kind or depth requires per-file checker support"));
+        }
+        let name = self.ast.declaration_child(&declaration);
+        let body = if name == NONE { NONE } else { self.ast.node(name).next_sibling };
+        if body == NONE {
+            return Err(source_error(file, cwd, pos, "unsupported ambient namespace body"));
+        }
+        match self.ast.node(body).kind {
+            // A dotted namespace chains declaration wrappers around the block.
+            parser::NODE_MODULE_DECLARATION => self.keep_unchecked_declaration(body, policy, cwd, depth + 1),
+            parser::NODE_MODULE_BLOCK => {
+                self.schedule_statement_list(body, policy, cwd, depth + 1)?;
+                Ok(true)
+            }
+            _ => Err(source_error(file, cwd, pos, "unsupported ambient namespace body")),
+        }
+    }
+
+    fn schedule_statement_list(
+        &mut self,
+        owner: u32,
+        policy: DeclarationPolicy,
+        cwd: &str,
+        depth: u32,
+    ) -> Result<(), String> {
+        let mut current = self.ast.node(owner).first_child;
+        let mut first = NONE;
+        let mut tail = NONE;
+        while current != NONE {
+            let node = *self.ast.node(current);
+            let (file, _) = self.location(node.pos);
+            if !policy.skips(file.kind) || self.keep_unchecked_declaration(current, policy, cwd, depth)? {
+                if tail == NONE {
+                    first = current;
+                } else {
+                    self.ast.nodes[tail as usize].next_sibling = current;
+                }
+                tail = current;
+            }
+            current = node.next_sibling;
+        }
+        self.ast.nodes[owner as usize].first_child = first;
+        if tail != NONE {
+            self.ast.nodes[tail as usize].next_sibling = NONE;
+        }
+        Ok(())
+    }
+
+    fn schedule_checks(
+        &mut self,
+        policy: DeclarationPolicy,
+        bound: &binder::BoundProgram,
+        cwd: &str,
+    ) -> Result<(), String> {
+        if !self.files.iter().any(|range| policy.skips(range.file.kind)) {
+            return Ok(());
+        }
+        for diagnostic in &bound.diagnostics {
+            let (file, pos) = self.location(diagnostic.start);
+            if policy.skips(file.kind) {
+                return Err(source_error(file, cwd, pos, "binding diagnostic in an unchecked declaration file"));
+            }
+        }
+
+        // The binder has already seen the complete program. Remove eager
+        // interface and type-alias checks from the statement lists.
+        // Their nodes remain addressable by symbol ID for demand resolution.
+        // Keep ambient variable and function signatures on the checker path.
+        self.schedule_statement_list(self.ast.root, policy, cwd, 0)
+    }
 }
 
 fn has_global_type(bound: &binder::BoundProgram, source: &str, name: &str) -> bool {
@@ -240,6 +363,10 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    let policy = DeclarationPolicy {
+        skip_lib_check: command.skip_lib_check.unwrap_or(config.skip_lib_check),
+        skip_default_lib_check: command.skip_default_lib_check.unwrap_or(config.skip_default_lib_check),
+    };
     let cwd = canonical(".")?;
     let cwd = cwd.as_str();
     // Validate user ASTs first so that an unsupported library cannot hide the
@@ -282,6 +409,7 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
             }
         }
     }
+    program.schedule_checks(policy, &bound, cwd)?;
     let mut options = CheckOptions::compiler();
     options.allow_error_is_error = false;
     let checked = checker::check(program.source.as_str(), &program.ast, &bound, options).map_err(|error| {
@@ -291,6 +419,9 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     let mut diagnostics: Vec<(&str, usize, usize, u32, u32)> = Vec::new();
     for diagnostic in &checked.diagnostics {
         let (file, pos) = program.location(diagnostic.pos);
+        if policy.skips(file.kind) {
+            return Err(source_error(file, cwd, pos, "checker cannot defer this declaration diagnostic"));
+        }
         let (line, column) = scanner::line_and_column(file.text.as_bytes(), pos as usize);
         diagnostics.push((file.path.as_str(), line, column, diagnostic.code, diagnostic.pos));
     }

@@ -46,16 +46,77 @@ def put(path, text):
     path.write_bytes(text.encode())
 
 
+def check_declaration_policy(compiler, oracles, directory):
+    put(directory / "tsconfig.json", '{"compilerOptions":{"noLib":true,"skipLibCheck":true},"files":["globals.d.ts","src/main.ts"]}')
+    put(directory / "globals.d.ts", GLOBALS)
+    declarations = directory / "types" / "inputs.d.ts"
+    put(declarations, """\
+type UnusedDeclaration = MissingDeclarationType;
+type ProjectNumber = number;
+declare const ambientCount: ProjectNumber;
+declare function ambientDouble(n: ProjectNumber): ProjectNumber;
+""")
+    source = directory / "src" / "main.ts"
+    prefix = '/// <reference path="../types/inputs.d.ts" />\n'
+    put(source, prefix + "const valid: ProjectNumber = ambientDouble(ambientCount);\n")
+
+    def check(flags, status):
+        native = run(compiler, source.parent, "-p", "..", *FLAGS, *flags)
+        for oracle in oracles:
+            expected = run(oracle, source.parent, "-p", "..", *FLAGS, *flags)
+            compare(native, expected, status)
+        return native.stdout
+
+    assert check([], 0) == ""
+    expected_declaration = "../types/inputs.d.ts(1,26): error TS2304: Cannot find name 'MissingDeclarationType'."
+    assert check(["--skipLibCheck", "false"], 2).splitlines() == [expected_declaration]
+    put(source, prefix + 'const invalid: string = ambientDouble(ambientCount);\nambientCount = 1;\n')
+    expected_source = [
+        "main.ts(2,7): error TS2322",
+        "main.ts(3,1): error TS2588: Cannot assign to 'ambientCount' because it is a constant.",
+    ]
+    assert check(["--skipLibCheck", "true"], 2).splitlines() == expected_source
+    all_diagnostics = [*expected_source, expected_declaration]
+    assert check(["--skipLibCheck", "false"], 2).splitlines() == all_diagnostics
+    assert check(["--skipLibCheck", "false", "--skipDefaultLibCheck"], 2).splitlines() == all_diagnostics
+    listing = run(compiler, source.parent, "-p", "..", *FLAGS, "--skipLibCheck", "--listFilesOnly")
+    assert listing.returncode == 0 and str(declarations) in listing.stdout, listing
+
+    put(declarations, """\
+declare namespace AmbientShapes {
+    export type Broken = MissingDeclarationType;
+    export interface Options { size: number }
+}
+""")
+    put(source, prefix + "const options: AmbientShapes.Options = { size: 1 };\n")
+    assert check([], 0) == ""
+    expected_declaration = "../types/inputs.d.ts(2,26): error TS2304: Cannot find name 'MissingDeclarationType'."
+    assert check(["--skipLibCheck", "false"], 2).splitlines() == [expected_declaration]
+    put(source, prefix + 'const options: AmbientShapes.Options = { size: "large" };\n')
+    assert check([], 2).splitlines() == ["main.ts(2,42): error TS2322"]
+
+    put(declarations, "interface Unfinished {\n")
+    syntax = run(compiler, source.parent, "-p", "..", *FLAGS)
+    assert syntax.returncode == 1 and syntax.stdout == "" and "inputs.d.ts(2,1) unsupported" in syntax.stderr, syntax
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--tsc", type=Path, default=Path(__file__).parent / "node_modules/.bin/tsc")
+    parser.add_argument("--tsrs", type=Path)
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     # Keep an installed tsc launcher path intact when it is a package-manager shim.
     tsc = args.tsc.absolute()
     oracle_version = run(tsc, Path.cwd(), "--version")
     assert oracle_version.stdout.strip() == "Version 7.1.2", oracle_version
+    oracles = [tsc]
+    if args.tsrs:
+        tsrs = args.tsrs.resolve()
+        version = run(tsrs, Path.cwd(), "--version")
+        assert version.stdout.strip() == "Version 7.1.2 (tsrs 7.1.0, microsoft/TypeScript@715a8bf8d11b)", version
+        oracles.append(tsrs)
 
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -167,7 +228,16 @@ def main():
         assert native.stdout == oracle.stdout, (native, oracle)
         put(project / "tsconfig.json", '{"compilerOptions":{"target":"ES2017","lib":["ES2015"],"skipLibCheck":true},"files":["source/a.ts"]}')
         skipped = run(compiler, project, "-p", ".", *FLAGS, libs=libraries)
-        assert skipped.returncode == 1 and skipped.stdout == "" and "skipLibCheck" in skipped.stderr, skipped
+        assert skipped.returncode == 1 and skipped.stdout == "" and "cannot defer" in skipped.stderr, skipped
+        put(component, 'type UnusedLibraryAlias = AbsentLibraryType;\ndeclare const libraryValue: number;\n')
+        native = run(compiler, project, "-p", ".", *FLAGS, "--skipLibCheck", "false", libs=libraries)
+        oracle = run(tsc, project, "-p", "oracle.json", *FLAGS)
+        compare(native, oracle, 2)
+        assert native.stdout == oracle.stdout, (native, oracle)
+        skipped = run(compiler, project, "-p", ".", *FLAGS, "--skipLibCheck", "false", "--skipDefaultLibCheck", libs=libraries)
+        assert skipped.returncode == 0 and skipped.stdout == skipped.stderr == "", skipped
+
+        check_declaration_policy(compiler, oracles, root / "declaration-policy")
 
         unicode_project = root / "unicode"
         put(unicode_project / "tsconfig.json", '{"compilerOptions":{"noLib":true},"files":["globals.d.ts"],"include":["?.ts"]}')

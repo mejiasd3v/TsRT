@@ -178,7 +178,7 @@ The second full run took 36.21 seconds with ten sibling busy ticks total and at 
 
 ## Project discovery checkpoint
 
-The native TsRT project CLI accepts the original project arguments. With `TSRT_LIB_DIR` pointing to the verified TypeScript 7.1.2 declaration inputs, `--listFilesOnly` discovers 40 and 35 sources in the same order as TypeScript, plus all 13 standard library files with matching content hashes. The library display order is deterministic local discovery order. The TSRS and TypeScript library orders also differ in this suite. The discovery gate checks file counts, paths, source order and library content hashes.
+The native TsRT project CLI accepts the original project arguments. With `TSRT_LIB_DIR` pointing to the verified TypeScript 7.1.2 declaration inputs, `--listFilesOnly` discovers 40 and 35 sources in the same order as TypeScript, plus all 13 standard library files with matching content hashes. The full lists match TSRS `9551cbe0` exactly after mapping its bundled library URLs to the actual paths. Independent TypeScript 7.1.2 uses a different library order. The listing verifies resolution and the order of loaded inputs. It does not record how the checker uses the declarations.
 
 For a separate compilation run, remove only `--listFilesOnly` from the preceding discovery probe. Both original projects currently return exit 1 during source parsing. This checkpoint has no TsRT timing. The project checker currently handles a bounded strict global-script subset and emits file-local positions and diagnostic codes for completed checks. The checker still needs non-strict-null settings, namespace merges, real standard-library declarations and diagnostic message arguments for the published projects.
 
@@ -226,4 +226,31 @@ The source-only Microsoft benchmark checkout also names independent `tsc-startup
 
 The assignment and call errors cluster around enum/zero interactions, nested structural differences and tuple/rest arguments. The real error text needs the checker's source and target types and the reason chain. Project mode can now print selected messages when the code has fixed text or the checker identifies the exact single-name token. Type relations remain code-only until the checker returns the actual type arguments.
 
-The historical and pinned local TSRS commands preserve `skipLibCheck` in both default and fast modes. Declaration files are program inputs, and referenced declarations participate in type resolution. TSRS omits scheduled semantic checks of declaration files under this option. Fast mode can also defer parsing declaration members. TsRT currently resolves and reads the real library closure and stops at an unsupported source feature on the public projects. A supported local check with declaration checking enabled also parses, binds and checks loaded declaration inputs. The public gate still needs a checker policy for `skipLibCheck` that preserves declaration resolution and user diagnostics. [Pinned TSRS program check policy](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/crates/tsrs_compiler/src/program.rs#L1834) · [TSRS fast-mode settings](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/docs/USAGE.md#performance-options)
+The historical and pinned local TSRS commands preserve `skipLibCheck` in both default and fast modes. Referenced declarations remain visible for type resolution. TSRS omits scheduled semantic checks of declaration files under this option. `skipDefaultLibCheck` applies only to TSRS's library files. Fast mode can also defer parsing declaration members. [Pinned TSRS program check policy](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/crates/tsrs_compiler/src/program.rs#L1834) · [TSRS fast-mode settings](https://github.com/oxc-project/tsrs/blob/9551cbe0ec390411cd563b46068ea008ab336dfb/docs/USAGE.md#performance-options)
+
+TsRT parses and binds every loaded file in a supported project. Under the skip options it defers eager interface and type-alias checks in declaration files, including inside ambient namespaces. It keeps the symbols available to source files and prepares ambient variable and function signatures. It fails explicitly if syntax, binding or eager signature resolution still requires unsupported work. The project tests compare valid and erroneous user declarations, their use from another source file, and flag overrides against pinned TSRS and TypeScript 7.1.2. The tests also exercise a small fixture from a compiler library directory.
+
+With front end `ca5eb34`, the unchanged public calls advance to the branded intersection type in `types.ts`, at 41:31 in Compiler-Unions and 54:31 in Compiler. Separate parse probes of all 13 real libraries succeed only on the ES2015 reference aggregator. The first actual library, `lib.es5.d.ts`, requires construct signatures. Other first errors include generic constraints/defaults, type operators, symbol-named properties, and intersections. Eligibility requires parser and checker coverage for the real library graph, the public strictness and unused-diagnostic options, and equivalent diagnostics. The TsRT timings are still pending that gate.
+
+### Complete Compiler-Unions syntax counts
+
+The pinned TSRS parser accepted all 35 project sources and produced 382,122 AST nodes across 146 kinds. The adapter verifies the source manifest against the original project files in their resolved order. It retains each raw AST and both input and AST SHA-256 values. The same counts and dumps matched on a replay from the pinned TSRS CLI file list.
+
+| Area | Occurrences and files |
+| --- | --- |
+| Assertions and conditional expressions | 3,457 assertions in 27 files, including 3,039 angle-bracket assertions, 414 `as` assertions and four non-null assertions. 1,387 conditional expressions in 31 files. |
+| Enums and flag operations | 91 enum declarations and 1,261 enum members in 18 files, plus 1,498 `&`, 832 `\|`, 344 `<<`, 266 `\|=` and 33 `&=` expressions. |
+| Loops, switches and flow exits | 727 loop statements in 27 files, 312 switches in 27 files, and 563 break, continue and label nodes in 23 files. |
+| Signatures and contextual functions | 651 optional parameters in 27 files, 16 rest parameters in six files, 497 arrows in 23 files, 347 function or constructor types in 30 files, and 266 type predicates in nine files. |
+| Other runtime syntax | 88 template-related nodes in 21 files, 80 binding patterns in 23 files, 47 regular expression literals in 12 files, 42 `new` expressions in 14 files, and three classes in two files. |
+
+The first parser blocker accounts for 23 intersection types in six files. The counts also identify checker work for enums, switches, and signatures that have gained parser support. Several syntax categories can occur in the same file or expression.
+
+```sh
+out="$PWD/build/overnight-20261220/bench"
+python3 bench/tsrs_corpus_features.py \
+  --project "$out/.work/suite/cases/solutions/Compiler-Unions" \
+  --file-list "$out/baseline-9551cbe0/Compiler-Unions/tsrs-files.stdout" \
+  --tsrs-parser "$out/preserved/e8a1917-ccc165a/tsrs-parse" \
+  --tsrs-checkout .tools/tsrs --out "$out/Compiler-Unions-features-replay"
+```

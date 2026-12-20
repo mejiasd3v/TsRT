@@ -235,6 +235,8 @@ pub struct Config {
     pub exclude: Option<Paths>,
     pub lib: Option<Vec<String>>,
     pub no_lib: bool,
+    pub skip_lib_check: bool,
+    pub skip_default_lib_check: bool,
     pub default_lib: String,
     pub output_dirs: Vec<String>,
     pub semantic_limits: Vec<String>,
@@ -337,7 +339,8 @@ pub fn load(input: &str) -> Result<Config, String> {
     let raw = read_raw(path.as_str(), &mut Vec::new())?;
     let mut config = Config {
         path, files: raw.files, include: raw.include, exclude: raw.exclude,
-        lib: None, no_lib: false, default_lib: String::from("es2026"),
+        lib: None, no_lib: false, skip_lib_check: false, skip_default_lib_check: false,
+        default_lib: String::from("es2026"),
         output_dirs: Vec::new(), semantic_limits: Vec::new(),
     };
     let mut strict = true;
@@ -346,6 +349,8 @@ pub fn load(input: &str) -> Result<Config, String> {
         match name.as_str() {
             "strict" => strict = flag(&value, name.as_str())?,
             "noLib" => config.no_lib = flag(&value, name.as_str())?,
+            "skipLibCheck" => config.skip_lib_check = flag(&value, name.as_str())?,
+            "skipDefaultLibCheck" => config.skip_default_lib_check = flag(&value, name.as_str())?,
             "lib" => config.lib = Some(strings(&value, "lib")?),
             "types" => {
                 if !strings(&value, "types")?.is_empty() {
@@ -386,7 +391,7 @@ pub fn load(input: &str) -> Result<Config, String> {
                     config.semantic_limits.push(name);
                 }
             }
-            "noUnusedLocals" | "noUnusedParameters" | "skipLibCheck" => {
+            "noUnusedLocals" | "noUnusedParameters" => {
                 if flag(&value, name.as_str())? {
                     config.semantic_limits.push(name);
                 }

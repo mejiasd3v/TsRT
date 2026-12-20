@@ -12,7 +12,7 @@ use scanner::{Kind, Scanner, UTF8_BOM};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time|--emit|--emit-time] FILE.ts [REPEATS]\n       rts -p|--project PATH --noEmit --incremental false --pretty false [--listFilesOnly]";
+const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time|--emit|--emit-time] FILE.ts [REPEATS]\n       rts -p|--project PATH --noEmit --incremental false --pretty false [--skipLibCheck [BOOL]] [--skipDefaultLibCheck [BOOL]] [--listFilesOnly]";
 
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
