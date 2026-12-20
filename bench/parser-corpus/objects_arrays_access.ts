@@ -1,0 +1,16 @@
+const x = 1;
+const emptyObj = {};
+const emptyArr = [];
+const obj = { x, y: "a", };
+const nested = [{ a: 1 + 2 * 3, b: { c: [1, 2,] } },];
+const m = [[1, 2], [3, 4]];
+const v1 = m[0][1];
+const v2 = nested[0].b.c[0];
+const v3 = f(1, 2)[0].x;
+const v4 = ({ x: 1 }).x;
+const v5 = [1, 2][0];
+const v6 = [1, 2].length;
+const kw = { return: 1, default: true, interface: 2 };
+const spaced = /* a */ { /* b */ x /* c */ : /* d */ 1 /* e */ , /* f */ };
+const spacedArr = /* a */ [ /* b */ 1 /* c */ , /* d */ 2 /* e */ ];
+const spacedIdx = m /* a */ [ /* b */ 0 /* c */ ] /* d */ . /* e */ length;
