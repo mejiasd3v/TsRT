@@ -1,0 +1,1932 @@
+// Adapted from tsrs/crates/tsrs_checker/src/{checker_02.rs,checker_03.rs,checker_04.rs,checker_06.rs,checker_10.rs}
+// and tsrs/crates/tsrs_diagnostics/src/generated.rs at commit
+// 9551cbe0ec390411cd563b46068ea008ab336dfb (Oxc/TSRS checker, Apache-2.0).
+//
+// TsRT compact flat-array semantic checker built directly atop `crate::parser::Ast`
+// and `crate::binder::BoundProgram`:
+// - Reuses binder scopes, open-addressing symbol tables, symbol flags, and declaration
+//   identities directly (no re-binding or secondary symbol tables).
+// - Uses flat `Vec` storage (`sym_types`, `sym_fn_id`, `sym_flags_ext`, `node_scope`,
+//   `functions`, `params`, reusable `args_buf`) with no per-function or per-call heap
+//   allocations.
+// - Lazily resolves and memoizes function return types (including forward calls to
+//   unannotated functions) and forward-referenced variable declarations with cycle
+//   detection (`TAG_RESOLVING` -> `TS7023` for circular unannotated returns).
+// - Stores diagnostic byte offsets during checking so valid programs perform zero
+//   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
+
+use crate::binder::{
+    BoundProgram, DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_FUNCTION,
+};
+use crate::parser::{
+    self, Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EMPTY_STATEMENT,
+    NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION,
+    NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION,
+    NODE_PROPERTY_ACCESS_EXPRESSION, NODE_RETURN_STATEMENT, NODE_VARIABLE_DECLARATION,
+    NODE_VARIABLE_STATEMENT, NONE,
+};
+use crate::scanner::{
+    self, Kind, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING, FLAG_CONTAINS_ESCAPE,
+    FLAG_CONTAINS_LEADING_ZERO, FLAG_CONTAINS_SEPARATOR, FLAG_HEX_SPECIFIER, FLAG_OCTAL,
+    FLAG_OCTAL_SPECIFIER, FLAG_SCIENTIFIC, FLAG_UNTERMINATED,
+};
+
+// Public primitive type family tags (matching the `--check` observation contract).
+pub const TAG_UNRESOLVED: u8 = 0;
+pub const TAG_NUMBER: u8 = 1;
+pub const TAG_STRING: u8 = 2;
+pub const TAG_BOOLEAN: u8 = 3;
+pub const TAG_VOID: u8 = 4;
+pub const TAG_ANY: u8 = 5;
+pub const TAG_UNDEFINED: u8 = 6;
+pub const TAG_NEVER: u8 = 7;
+pub const TAG_UNKNOWN: u8 = 8;
+pub const TAG_NULL: u8 = 9;
+
+// Internal checker tags (never emitted as observation tags).
+const TAG_FUNCTION: u8 = 10;
+const TAG_ERROR_CTOR: u8 = 11;
+const TAG_IS_ERROR: u8 = 12;
+const TAG_RESOLVING: u8 = 254;
+
+// Per-symbol checker flags (`sym_flags_ext`).
+const EXT_FIRST_DECL_CHECKED: u8 = 1 << 0;
+const EXT_UNINIT: u8 = 1 << 1;
+const EXT_NO_TYPE_ANN: u8 = 1 << 2;
+const EXT_IS_CONST: u8 = 1 << 3;
+const EXT_VAR_SEEN_IN_SCOPE: u8 = 1 << 4;
+
+// TSRS diagnostic codes.
+pub const DIAG_CONST_INIT: u32 = 1155;
+pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
+pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
+pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
+pub const DIAG_NOT_CALLABLE: u32 = 2349;
+pub const DIAG_LHS_ARITHMETIC: u32 = 2362;
+pub const DIAG_RHS_ARITHMETIC: u32 = 2363;
+pub const DIAG_OPERATOR_TYPES: u32 = 2365;
+pub const DIAG_COMPARISON_UNINTENTIONAL: u32 = 2367;
+pub const DIAG_DUPLICATE_FUNCTION: u32 = 2393;
+pub const DIAG_SUBSEQUENT_VAR_TYPE: u32 = 2403;
+pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
+pub const DIAG_USED_BEFORE_ASSIGNED: u32 = 2454;
+pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
+pub const DIAG_IMPLICIT_ANY_PARAM: u32 = 7006;
+pub const DIAG_IMPLICIT_ANY_RETURN_CIRCULAR: u32 = 7023;
+pub const DIAG_TYPE_UNKNOWN: u32 = 18046;
+pub const DIAG_NULL_OR_UNDEFINED_VALUE: u32 = 18050;
+pub const DIAG_ALWAYS_FALSY: u32 = 2873;
+
+#[derive(Clone, Copy)]
+pub struct CheckOptions {
+    pub allow_error_is_error: bool,
+    pub reject_strict_mode_names: bool,
+    pub reject_duplicate_functions: bool,
+    pub reject_merged_vars: bool,
+    pub reject_fn_var_conflicts: bool,
+    pub reject_extended_syntax: bool,
+    pub allow_extended_types: bool,
+}
+
+impl CheckOptions {
+    #[inline]
+    pub fn compiler() -> CheckOptions {
+        CheckOptions {
+            allow_error_is_error: true,
+            reject_strict_mode_names: true,
+            reject_duplicate_functions: true,
+            reject_merged_vars: true,
+            reject_fn_var_conflicts: true,
+            reject_extended_syntax: true,
+            allow_extended_types: false,
+        }
+    }
+
+    #[inline]
+    pub fn check_cli() -> CheckOptions {
+        CheckOptions {
+            allow_error_is_error: true,
+            reject_strict_mode_names: false,
+            reject_duplicate_functions: false,
+            reject_merged_vars: false,
+            reject_fn_var_conflicts: false,
+            reject_extended_syntax: false,
+            allow_extended_types: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CheckError {
+    pub pos: u32,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub struct CheckDiagnostic {
+    pub pos: u32,
+    pub code: u32,
+}
+
+pub struct FnInfo {
+    pub node_id: u32,
+    pub sym_id: u32,
+    pub scope_id: u32,
+    pub name_node: u32,
+    pub body_id: u32,
+    pub param_start: u32,
+    pub param_count: u32,
+    pub ret_type_node: u32,
+    pub ret_ty: u8,
+    pub body_checked: bool,
+    pub has_circular_diag: bool,
+}
+
+pub struct ParamInfo {
+    pub node_id: u32,
+    pub name_node: u32,
+    pub sym_id: u32,
+    pub type_node: u32,
+    pub ty: u8,
+}
+
+pub struct CheckedProgram {
+    pub sym_types: Vec<u8>,
+    pub sym_fn_id: Vec<u32>,
+    pub functions: Vec<FnInfo>,
+    pub params: Vec<ParamInfo>,
+    pub diagnostics: Vec<CheckDiagnostic>,
+}
+
+#[inline(always)]
+pub fn is_observable_tag(tag: u8) -> bool {
+    tag >= TAG_NUMBER && tag <= TAG_NULL
+}
+
+#[inline]
+fn unwrap_parens(ast: &Ast, mut id: u32) -> u32 {
+    while ast.node(id).kind == NODE_PARENTHESIZED_EXPRESSION {
+        id = ast.node(id).first_child;
+    }
+    id
+}
+
+/// Compare two simple decimal numeric literal byte slices by normalized value
+/// (e.g. `1` == `1.0`, `0` == `0.00`). Returns `true` (conservatively comparable)
+/// for complex forms (hex/binary/octal/exponent/separator) so we never emit a
+/// false-positive `TS2367`.
+fn numeric_literals_equal(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut ai = 0usize;
+    while ai < a.len() {
+        let ch = a[ai];
+        if (ch < b'0' || ch > b'9') && ch != b'.' {
+            return true;
+        }
+        ai += 1;
+    }
+    let mut bi = 0usize;
+    while bi < b.len() {
+        let ch = b[bi];
+        if (ch < b'0' || ch > b'9') && ch != b'.' {
+            return true;
+        }
+        bi += 1;
+    }
+    let mut a_dot = a.len();
+    ai = 0;
+    while ai < a.len() {
+        if a[ai] == b'.' {
+            a_dot = ai;
+            break;
+        }
+        ai += 1;
+    }
+    let mut b_dot = b.len();
+    bi = 0;
+    while bi < b.len() {
+        if b[bi] == b'.' {
+            b_dot = bi;
+            break;
+        }
+        bi += 1;
+    }
+    let mut a_is = 0usize;
+    while a_is < a_dot && a[a_is] == b'0' {
+        a_is += 1;
+    }
+    let mut b_is = 0usize;
+    while b_is < b_dot && b[b_is] == b'0' {
+        b_is += 1;
+    }
+    if &a[a_is..a_dot] != &b[b_is..b_dot] {
+        return false;
+    }
+    let a_fs = if a_dot < a.len() { a_dot + 1 } else { a.len() };
+    let mut a_fe = a.len();
+    while a_fe > a_fs && a[a_fe - 1] == b'0' {
+        a_fe -= 1;
+    }
+    let b_fs = if b_dot < b.len() { b_dot + 1 } else { b.len() };
+    let mut b_fe = b.len();
+    while b_fe > b_fs && b[b_fe - 1] == b'0' {
+        b_fe -= 1;
+    }
+    &a[a_fs..a_fe] == &b[b_fs..b_fe]
+}
+
+#[inline]
+fn is_assignable(target: u8, source: u8) -> bool {
+    if target == source {
+        return true;
+    }
+    if target == TAG_ANY || target == TAG_UNKNOWN {
+        return true;
+    }
+    if source == TAG_NEVER {
+        return true;
+    }
+    if source == TAG_ANY {
+        return target != TAG_NEVER;
+    }
+    if target == TAG_VOID && source == TAG_UNDEFINED {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn is_type_node_kind(kind: u16) -> bool {
+    kind == parser::NODE_TYPE_REFERENCE
+        || kind == Kind::StringKeyword as u16
+        || kind == Kind::NumberKeyword as u16
+        || kind == Kind::BooleanKeyword as u16
+        || kind == Kind::AnyKeyword as u16
+        || kind == Kind::VoidKeyword as u16
+        || kind == Kind::UnknownKeyword as u16
+        || kind == Kind::NeverKeyword as u16
+        || kind == Kind::UndefinedKeyword as u16
+        || kind == Kind::ObjectKeyword as u16
+        || kind == Kind::SymbolKeyword as u16
+        || kind == Kind::BigIntKeyword as u16
+}
+
+/// Split a `VariableDeclaration` node into `(name_id, type_id, init_id)`.
+/// Children are stored in order: `name`, optional `type_annotation`, optional `initializer`.
+#[inline]
+pub fn split_var_decl(ast: &Ast, decl_id: u32) -> (u32, u32, u32) {
+    let name_id = ast.node(decl_id).first_child;
+    let cur = ast.node(name_id).next_sibling;
+    if cur == NONE {
+        return (name_id, NONE, NONE);
+    }
+    let next = ast.node(cur).next_sibling;
+    if next != NONE {
+        (name_id, cur, next)
+    } else if is_type_node_kind(ast.node(cur).kind) {
+        (name_id, cur, NONE)
+    } else {
+        (name_id, NONE, cur)
+    }
+}
+
+#[inline]
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 0usize;
+    while v > 0 {
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        out.push(buf[i] as char);
+    }
+}
+
+#[inline(always)]
+fn push_field(checksum: &mut u64, value: u64) {
+    *checksum = checksum.wrapping_mul(31).wrapping_add(value);
+}
+
+#[inline]
+fn push_check_row(out: &mut String, kind: u64, pos: u64, end: u64, tag: u64) {
+    push_u64(out, kind);
+    out.push(' ');
+    push_u64(out, pos);
+    out.push(' ');
+    push_u64(out, end);
+    out.push(' ');
+    push_u64(out, tag);
+    out.push('\n');
+}
+
+#[inline]
+fn is_op_supported_in_compiler(kind: u16) -> bool {
+    kind == Kind::EqualsEqualsToken as u16
+        || kind == Kind::ExclamationEqualsToken as u16
+        || kind == Kind::EqualsEqualsEqualsToken as u16
+        || kind == Kind::ExclamationEqualsEqualsToken as u16
+        || kind == Kind::LessThanToken as u16
+        || kind == Kind::GreaterThanToken as u16
+        || kind == Kind::LessThanEqualsToken as u16
+        || kind == Kind::GreaterThanEqualsToken as u16
+        || kind == Kind::PlusToken as u16
+        || kind == Kind::MinusToken as u16
+        || kind == Kind::AsteriskToken as u16
+        || kind == Kind::SlashToken as u16
+        || kind == Kind::PercentToken as u16
+}
+
+#[inline]
+fn op_category(kind: u16) -> u8 {
+    // 1 = equality, 2 = relational, 3 = plus, 4 = arithmetic, 5 = bitwise, 6 = logical, 0 = unsupported
+    if kind == Kind::EqualsEqualsToken as u16
+        || kind == Kind::ExclamationEqualsToken as u16
+        || kind == Kind::EqualsEqualsEqualsToken as u16
+        || kind == Kind::ExclamationEqualsEqualsToken as u16
+    {
+        1
+    } else if kind == Kind::LessThanToken as u16
+        || kind == Kind::GreaterThanToken as u16
+        || kind == Kind::LessThanEqualsToken as u16
+        || kind == Kind::GreaterThanEqualsToken as u16
+    {
+        2
+    } else if kind == Kind::PlusToken as u16 {
+        3
+    } else if kind == Kind::MinusToken as u16
+        || kind == Kind::AsteriskToken as u16
+        || kind == Kind::SlashToken as u16
+        || kind == Kind::PercentToken as u16
+        || kind == Kind::AsteriskAsteriskToken as u16
+        || kind == Kind::LessThanLessThanToken as u16
+        || kind == Kind::GreaterThanGreaterThanToken as u16
+        || kind == Kind::GreaterThanGreaterThanGreaterThanToken as u16
+    {
+        4
+    } else if kind == Kind::BarToken as u16
+        || kind == Kind::CaretToken as u16
+        || kind == Kind::AmpersandToken as u16
+    {
+        5
+    } else if kind == Kind::AmpersandAmpersandToken as u16
+        || kind == Kind::BarBarToken as u16
+        || kind == Kind::QuestionQuestionToken as u16
+    {
+        6
+    } else {
+        0
+    }
+}
+
+impl CheckedProgram {
+    #[inline]
+    pub fn has_errors(&self) -> bool {
+        !self.diagnostics.is_empty()
+    }
+
+    /// Sort and deduplicate diagnostics, converting byte offsets to 1-based `(line, col)`.
+    /// When `check_cli_format` is true, emits `TS<code> <line> <column>\n`.
+    /// Otherwise emits `line:column TS<code>\n` (matching normal compiler mode).
+    pub fn format_diagnostics(
+        &self,
+        bytes: &[u8],
+        check_cli_format: bool,
+        out: &mut String,
+    ) {
+        if self.diagnostics.is_empty() {
+            return;
+        }
+        let mut entries: Vec<(usize, usize, u32)> = Vec::with_capacity(self.diagnostics.len());
+        let mut i = 0usize;
+        while i < self.diagnostics.len() {
+            let d = self.diagnostics[i];
+            let (line, col) = scanner::line_and_column(bytes, d.pos as usize);
+            entries.push((line, col, d.code));
+            i += 1;
+        }
+        entries.sort();
+        let mut prev: Option<(usize, usize, u32)> = None;
+        let mut j = 0usize;
+        while j < entries.len() {
+            let e = entries[j];
+            if prev != Some(e) {
+                prev = Some(e);
+                if check_cli_format {
+                    out.push_str("TS");
+                    push_u64(out, e.2 as u64);
+                    out.push(' ');
+                    push_u64(out, e.0 as u64);
+                    out.push(' ');
+                    push_u64(out, e.1 as u64);
+                    out.push('\n');
+                } else {
+                    push_u64(out, e.0 as u64);
+                    out.push(':');
+                    push_u64(out, e.1 as u64);
+                    out.push_str(" TS");
+                    push_u64(out, e.2 as u64);
+                    out.push('\n');
+                }
+            }
+            j += 1;
+        }
+    }
+
+    /// Dump checked declarations in AST preorder:
+    /// `<declaration_kind> <name_pos> <name_end> <type_tag>\n`.
+    pub fn dump(
+        &self,
+        bytes: &[u8],
+        ast: &Ast,
+        bound: &BoundProgram,
+        out: &mut String,
+    ) -> Result<(), &'static str> {
+        if ast.root == NONE {
+            return Ok(());
+        }
+        let nodes = ast.nodes.as_slice();
+        let decl_symbols = bound.decl_symbols.as_slice();
+        let sym_types = self.sym_types.as_slice();
+        let sym_fn_id = self.sym_fn_id.as_slice();
+        let functions = self.functions.as_slice();
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(nodes[ast.root as usize].first_child);
+        while let Some(mut cur) = stack.pop() {
+            while cur != NONE {
+                let n = &nodes[cur as usize];
+                let next = n.next_sibling;
+                let kind = n.kind;
+                if kind == NODE_FUNCTION_DECLARATION {
+                    let sym_id = decl_symbols[cur as usize];
+                    if sym_id == NONE {
+                        return Err("missing symbol for FunctionDeclaration");
+                    }
+                    let sym = &bound.symbols[sym_id as usize];
+                    let name = &bytes[sym.name_start as usize..sym.name_end as usize];
+                    if bound.lookup(bytes, sym.scope_id, name) != Some(sym_id) {
+                        return Err("owner scope table mismatch for FunctionDeclaration");
+                    }
+                    let fn_id = sym_fn_id[sym_id as usize];
+                    if fn_id == NONE {
+                        return Err("missing function info for FunctionDeclaration");
+                    }
+                    let tag = functions[fn_id as usize].ret_ty;
+                    if !is_observable_tag(tag) {
+                        return Err("unsupported function return type projection");
+                    }
+                    let name_node = &nodes[n.first_child as usize];
+                    push_check_row(
+                        out,
+                        kind as u64,
+                        name_node.pos as u64,
+                        name_node.end as u64,
+                        tag as u64,
+                    );
+                    let mut child = name_node.next_sibling;
+                    let mut body_first = NONE;
+                    while child != NONE {
+                        let cn = &nodes[child as usize];
+                        if cn.kind == NODE_PARAMETER {
+                            let psym_id = decl_symbols[child as usize];
+                            if psym_id == NONE {
+                                return Err("missing symbol for Parameter");
+                            }
+                            let psym = &bound.symbols[psym_id as usize];
+                            let pname_bytes =
+                                &bytes[psym.name_start as usize..psym.name_end as usize];
+                            if bound.lookup(bytes, psym.scope_id, pname_bytes) != Some(psym_id) {
+                                return Err("owner scope table mismatch for Parameter");
+                            }
+                            let ptag = sym_types[psym_id as usize];
+                            if !is_observable_tag(ptag) {
+                                return Err("unsupported parameter type projection");
+                            }
+                            let pname = &nodes[cn.first_child as usize];
+                            push_check_row(
+                                out,
+                                NODE_PARAMETER as u64,
+                                pname.pos as u64,
+                                pname.end as u64,
+                                ptag as u64,
+                            );
+                        } else if cn.kind == NODE_BLOCK {
+                            body_first = cn.first_child;
+                            break;
+                        }
+                        child = cn.next_sibling;
+                    }
+                    if body_first != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = body_first;
+                        continue;
+                    }
+                } else if kind == NODE_VARIABLE_STATEMENT {
+                    let list_id = n.first_child;
+                    if list_id != NONE {
+                        let mut decl = nodes[list_id as usize].first_child;
+                        while decl != NONE {
+                            let dn = &nodes[decl as usize];
+                            if dn.kind == NODE_VARIABLE_DECLARATION {
+                                let dsym_id = decl_symbols[decl as usize];
+                                if dsym_id == NONE {
+                                    return Err("missing symbol for VariableDeclaration");
+                                }
+                                let dsym = &bound.symbols[dsym_id as usize];
+                                let dname_bytes =
+                                    &bytes[dsym.name_start as usize..dsym.name_end as usize];
+                                if bound.lookup(bytes, dsym.scope_id, dname_bytes) != Some(dsym_id)
+                                {
+                                    return Err(
+                                        "owner scope table mismatch for VariableDeclaration",
+                                    );
+                                }
+                                let dtag = sym_types[dsym_id as usize];
+                                if !is_observable_tag(dtag) {
+                                    return Err("unsupported variable type projection");
+                                }
+                                let dname = &nodes[dn.first_child as usize];
+                                push_check_row(
+                                    out,
+                                    NODE_VARIABLE_DECLARATION as u64,
+                                    dname.pos as u64,
+                                    dname.end as u64,
+                                    dtag as u64,
+                                );
+                            }
+                            decl = dn.next_sibling;
+                        }
+                    }
+                } else if kind == NODE_BLOCK {
+                    if n.first_child != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = n.first_child;
+                        continue;
+                    }
+                }
+                cur = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Accumulate `(total_rows, checksum)` in AST preorder over checked
+    /// `FunctionDeclaration`, `Parameter`, and `VariableDeclaration` rows.
+    pub fn traverse_checksum(
+        &self,
+        bytes: &[u8],
+        ast: &Ast,
+        bound: &BoundProgram,
+        stack: &mut Vec<u32>,
+        total: &mut u64,
+        checksum: &mut u64,
+    ) -> Result<(), &'static str> {
+        if ast.root == NONE {
+            return Ok(());
+        }
+        stack.clear();
+        let nodes = ast.nodes.as_slice();
+        let decl_symbols = bound.decl_symbols.as_slice();
+        let sym_types = self.sym_types.as_slice();
+        let sym_fn_id = self.sym_fn_id.as_slice();
+        let functions = self.functions.as_slice();
+        let mut t = *total;
+        let mut c = *checksum;
+        stack.push(nodes[ast.root as usize].first_child);
+        while let Some(mut cur) = stack.pop() {
+            while cur != NONE {
+                let n = &nodes[cur as usize];
+                let next = n.next_sibling;
+                let kind = n.kind;
+                if kind == NODE_FUNCTION_DECLARATION {
+                    let sym_id = decl_symbols[cur as usize];
+                    if sym_id == NONE {
+                        return Err("missing symbol for FunctionDeclaration");
+                    }
+                    let sym = &bound.symbols[sym_id as usize];
+                    let name = &bytes[sym.name_start as usize..sym.name_end as usize];
+                    if bound.lookup(bytes, sym.scope_id, name) != Some(sym_id) {
+                        return Err("owner scope table mismatch for FunctionDeclaration");
+                    }
+                    let fn_id = sym_fn_id[sym_id as usize];
+                    if fn_id == NONE {
+                        return Err("missing function info for FunctionDeclaration");
+                    }
+                    let tag = functions[fn_id as usize].ret_ty;
+                    if !is_observable_tag(tag) {
+                        return Err("unsupported function return type projection");
+                    }
+                    let name_node = &nodes[n.first_child as usize];
+                    t = t.wrapping_add(1);
+                    push_field(&mut c, kind as u64);
+                    push_field(&mut c, name_node.pos as u64);
+                    push_field(&mut c, name_node.end as u64);
+                    push_field(&mut c, tag as u64);
+                    let mut child = name_node.next_sibling;
+                    let mut body_first = NONE;
+                    while child != NONE {
+                        let cn = &nodes[child as usize];
+                        if cn.kind == NODE_PARAMETER {
+                            let psym_id = decl_symbols[child as usize];
+                            if psym_id == NONE {
+                                return Err("missing symbol for Parameter");
+                            }
+                            let psym = &bound.symbols[psym_id as usize];
+                            let pname_bytes =
+                                &bytes[psym.name_start as usize..psym.name_end as usize];
+                            if bound.lookup(bytes, psym.scope_id, pname_bytes) != Some(psym_id) {
+                                return Err("owner scope table mismatch for Parameter");
+                            }
+                            let ptag = sym_types[psym_id as usize];
+                            if !is_observable_tag(ptag) {
+                                return Err("unsupported parameter type projection");
+                            }
+                            let pname = &nodes[cn.first_child as usize];
+                            t = t.wrapping_add(1);
+                            push_field(&mut c, NODE_PARAMETER as u64);
+                            push_field(&mut c, pname.pos as u64);
+                            push_field(&mut c, pname.end as u64);
+                            push_field(&mut c, ptag as u64);
+                        } else if cn.kind == NODE_BLOCK {
+                            body_first = cn.first_child;
+                            break;
+                        }
+                        child = cn.next_sibling;
+                    }
+                    if body_first != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = body_first;
+                        continue;
+                    }
+                } else if kind == NODE_VARIABLE_STATEMENT {
+                    let list_id = n.first_child;
+                    if list_id != NONE {
+                        let mut decl = nodes[list_id as usize].first_child;
+                        while decl != NONE {
+                            let dn = &nodes[decl as usize];
+                            if dn.kind == NODE_VARIABLE_DECLARATION {
+                                let dsym_id = decl_symbols[decl as usize];
+                                if dsym_id == NONE {
+                                    return Err("missing symbol for VariableDeclaration");
+                                }
+                                let dsym = &bound.symbols[dsym_id as usize];
+                                let dname_bytes =
+                                    &bytes[dsym.name_start as usize..dsym.name_end as usize];
+                                if bound.lookup(bytes, dsym.scope_id, dname_bytes) != Some(dsym_id)
+                                {
+                                    return Err(
+                                        "owner scope table mismatch for VariableDeclaration",
+                                    );
+                                }
+                                let dtag = sym_types[dsym_id as usize];
+                                if !is_observable_tag(dtag) {
+                                    return Err("unsupported variable type projection");
+                                }
+                                let dname = &nodes[dn.first_child as usize];
+                                t = t.wrapping_add(1);
+                                push_field(&mut c, NODE_VARIABLE_DECLARATION as u64);
+                                push_field(&mut c, dname.pos as u64);
+                                push_field(&mut c, dname.end as u64);
+                                push_field(&mut c, dtag as u64);
+                            }
+                            decl = dn.next_sibling;
+                        }
+                    }
+                } else if kind == NODE_BLOCK {
+                    if n.first_child != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = n.first_child;
+                        continue;
+                    }
+                }
+                cur = next;
+            }
+        }
+        *total = t;
+        *checksum = c;
+        Ok(())
+    }
+}
+
+struct Checker<'a> {
+    bytes: &'a [u8],
+    ast: &'a Ast,
+    bound: &'a BoundProgram,
+    opts: CheckOptions,
+    node_scope: Vec<u32>,
+    sym_types: Vec<u8>,
+    sym_fn_id: Vec<u32>,
+    sym_flags_ext: Vec<u8>,
+    functions: Vec<FnInfo>,
+    params: Vec<ParamInfo>,
+    args_buf: Vec<(u32, u8)>,
+    diagnostics: Vec<CheckDiagnostic>,
+    current_scope: u32,
+    current_fn_id: u32,
+    current_fn_ret_expected: u8,
+    current_fn_inferred_ret: u8,
+    current_fn_saw_return: bool,
+    current_fn_saw_void_return: bool,
+    in_fn_body: bool,
+    direct_self_call: u32,
+    resolving_fns: Vec<u32>,
+}
+
+impl<'a> Checker<'a> {
+    fn new(
+        source: &'a str,
+        ast: &'a Ast,
+        bound: &'a BoundProgram,
+        opts: CheckOptions,
+    ) -> Checker<'a> {
+        let node_count = ast.nodes.len();
+        let sym_count = bound.symbols.len();
+        let scope_count = bound.scopes.len();
+        let mut node_scope = vec![NONE; node_count];
+        let mut si = 0usize;
+        while si < scope_count {
+            let nid = bound.scopes[si].node_id;
+            if nid != NONE && (nid as usize) < node_count {
+                node_scope[nid as usize] = si as u32;
+            }
+            si += 1;
+        }
+        let fn_cap = scope_count;
+        Checker {
+            bytes: source.as_bytes(),
+            ast,
+            bound,
+            opts,
+            node_scope,
+            sym_types: vec![TAG_UNRESOLVED; sym_count],
+            sym_fn_id: vec![NONE; sym_count],
+            sym_flags_ext: vec![0u8; sym_count],
+            functions: Vec::with_capacity(fn_cap),
+            params: Vec::with_capacity(fn_cap * 2),
+            args_buf: Vec::with_capacity(16),
+            diagnostics: Vec::new(),
+            current_scope: if scope_count > 0 { 0 } else { NONE },
+            current_fn_id: NONE,
+            current_fn_ret_expected: TAG_UNRESOLVED,
+            current_fn_inferred_ret: TAG_UNRESOLVED,
+            current_fn_saw_return: false,
+            current_fn_saw_void_return: false,
+            in_fn_body: false,
+            direct_self_call: NONE,
+            resolving_fns: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn error_at(&mut self, pos: u32, code: u32) {
+        self.diagnostics.push(CheckDiagnostic { pos, code });
+    }
+
+    #[inline]
+    fn check_assignable(&mut self, pos: u32, want: u8, got: u8, code: u32) {
+        if !is_assignable(want, got) {
+            self.error_at(pos, code);
+        }
+    }
+
+    #[inline]
+    fn node_bytes(&self, id: u32) -> &'a [u8] {
+        let n = self.ast.node(id);
+        &self.bytes[n.data as usize..n.end as usize]
+    }
+
+    fn disjoint_literal_eq(&self, left_id: u32, right_id: u32) -> bool {
+        let l = unwrap_parens(self.ast, left_id);
+        let r = unwrap_parens(self.ast, right_id);
+        let lk = self.ast.node(l).kind;
+        let rk = self.ast.node(r).kind;
+        if lk == Kind::StringLiteral as u16 && rk == Kind::StringLiteral as u16 {
+            let lb = self.node_bytes(l);
+            let rb = self.node_bytes(r);
+            if lb.len() >= 2 && rb.len() >= 2 {
+                return &lb[1..lb.len() - 1] != &rb[1..rb.len() - 1];
+            }
+            return false;
+        }
+        if (lk == Kind::TrueKeyword as u16 || lk == Kind::FalseKeyword as u16)
+            && (rk == Kind::TrueKeyword as u16 || rk == Kind::FalseKeyword as u16)
+        {
+            return lk != rk;
+        }
+        if lk == Kind::NumericLiteral as u16 && rk == Kind::NumericLiteral as u16 {
+            return !numeric_literals_equal(self.node_bytes(l), self.node_bytes(r));
+        }
+        false
+    }
+
+    fn validate_numeric(&self, id: u32) -> Result<(), CheckError> {
+        let n = self.ast.node(id);
+        let flags = n.flags as u32;
+        if flags & FLAG_UNTERMINATED != 0 {
+            return Err(CheckError {
+                pos: n.data,
+                reason: "unterminated numeric literal",
+            });
+        }
+        if !self.opts.reject_extended_syntax {
+            return Ok(());
+        }
+        if flags & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO) != 0 {
+            return Err(CheckError {
+                pos: n.data,
+                reason: "leading zero",
+            });
+        }
+        let start = n.data as usize;
+        let end = n.end as usize;
+        if flags
+            & (FLAG_HEX_SPECIFIER
+                | FLAG_BINARY_SPECIFIER
+                | FLAG_OCTAL_SPECIFIER
+                | FLAG_CONTAINS_SEPARATOR
+                | FLAG_SCIENTIFIC)
+            != 0
+            || self.bytes[start] == b'.'
+            || self.bytes[end - 1] == b'.'
+        {
+            return Err(CheckError {
+                pos: n.data,
+                reason: "unsupported numeric literal",
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_string(&self, id: u32) -> Result<(), CheckError> {
+        let n = self.ast.node(id);
+        let flags = n.flags as u32;
+        if flags & FLAG_UNTERMINATED != 0 {
+            return Err(CheckError {
+                pos: n.data,
+                reason: "unterminated string",
+            });
+        }
+        if self.opts.reject_extended_syntax
+            && flags & (FLAG_CONTAINS_ESCAPE | FLAG_CONTAINS_CONTROL_IN_STRING) != 0
+        {
+            return Err(CheckError {
+                pos: n.data,
+                reason: "only simple ASCII strings",
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_annotation(&self, id: u32) -> Result<u8, CheckError> {
+        let n = self.ast.node(id);
+        let k = n.kind;
+        if k == Kind::StringKeyword as u16 {
+            return Ok(TAG_STRING);
+        }
+        if k == Kind::NumberKeyword as u16 {
+            return Ok(TAG_NUMBER);
+        }
+        if k == Kind::BooleanKeyword as u16 {
+            return Ok(TAG_BOOLEAN);
+        }
+        if self.opts.allow_extended_types {
+            if k == Kind::VoidKeyword as u16 {
+                return Ok(TAG_VOID);
+            }
+            if k == Kind::AnyKeyword as u16 {
+                return Ok(TAG_ANY);
+            }
+            if k == Kind::UndefinedKeyword as u16 {
+                return Ok(TAG_UNDEFINED);
+            }
+            if k == Kind::NeverKeyword as u16 {
+                return Ok(TAG_NEVER);
+            }
+            if k == Kind::UnknownKeyword as u16 {
+                return Ok(TAG_UNKNOWN);
+            }
+            if k == Kind::NullKeyword as u16 {
+                return Ok(TAG_NULL);
+            }
+        }
+        Err(CheckError {
+            pos: self.ast.first_token_start(id),
+            reason: "type annotation",
+        })
+    }
+
+    fn ingest_bind_diagnostics(&mut self) -> Result<(), CheckError> {
+        let mut i = 0usize;
+        while i < self.bound.diagnostics.len() {
+            let d = self.bound.diagnostics[i];
+            if d.code == DIAG_INVALID_USE_IN_STRICT_MODE && self.opts.reject_strict_mode_names {
+                return Err(CheckError {
+                    pos: d.start,
+                    reason: "strict mode identifier",
+                });
+            }
+            self.error_at(d.start, d.code);
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Collect all `FunctionDeclaration` nodes in scope order (top-level and nested)
+    /// so forward calls and mutual references resolve through binder symbols directly.
+    fn collect_functions_in_list(&mut self, first_stmt: u32) -> Result<(), CheckError> {
+        let mut stmt = first_stmt;
+        while stmt != NONE {
+            let sn = *self.ast.node(stmt);
+            if sn.kind == NODE_FUNCTION_DECLARATION {
+                let name_id = sn.first_child;
+                let name_pos = self.ast.node(name_id).data;
+                let fn_sym = self.bound.decl_symbols[stmt as usize];
+                if fn_sym == NONE {
+                    return Err(CheckError {
+                        pos: name_pos,
+                        reason: "missing function symbol",
+                    });
+                }
+                let is_dup_decl = self.bound.symbols[fn_sym as usize].decl_count > 1;
+                if is_dup_decl && self.opts.reject_duplicate_functions {
+                    return Err(CheckError {
+                        pos: name_pos,
+                        reason: "duplicate function",
+                    });
+                }
+                if is_dup_decl {
+                    self.error_at(name_pos, DIAG_DUPLICATE_FUNCTION);
+                }
+                let fn_scope = self.node_scope[stmt as usize];
+                let param_start = self.params.len() as u32;
+                let mut param_count = 0u32;
+                let mut cur = self.ast.node(name_id).next_sibling;
+                while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
+                    let pname_id = self.ast.node(cur).first_child;
+                    let ppos = self.ast.node(pname_id).data;
+                    let psym = self.bound.decl_symbols[cur as usize];
+                    let ptype_id = self.ast.node(pname_id).next_sibling;
+                    let ty = if ptype_id != NONE {
+                        self.parse_annotation(ptype_id)?
+                    } else {
+                        self.error_at(ppos, DIAG_IMPLICIT_ANY_PARAM);
+                        TAG_ANY
+                    };
+                    if psym != NONE && self.sym_types[psym as usize] == TAG_UNRESOLVED {
+                        self.sym_types[psym as usize] = ty;
+                    }
+                    self.params.push(ParamInfo {
+                        node_id: cur,
+                        name_node: pname_id,
+                        sym_id: psym,
+                        type_node: ptype_id,
+                        ty,
+                    });
+                    param_count += 1;
+                    cur = self.ast.node(cur).next_sibling;
+                }
+                let mut ret_type_node = NONE;
+                let mut ret_ty = TAG_UNRESOLVED;
+                if cur != NONE && self.ast.node(cur).kind != NODE_BLOCK {
+                    ret_type_node = cur;
+                    ret_ty = self.parse_annotation(cur)?;
+                    cur = self.ast.node(cur).next_sibling;
+                }
+                if cur == NONE || self.ast.node(cur).kind != NODE_BLOCK {
+                    return Err(CheckError {
+                        pos: sn.data,
+                        reason: "expected {",
+                    });
+                }
+                let fn_id = self.functions.len() as u32;
+                if self.sym_fn_id[fn_sym as usize] == NONE {
+                    self.sym_fn_id[fn_sym as usize] = fn_id;
+                }
+                self.functions.push(FnInfo {
+                    node_id: stmt,
+                    sym_id: fn_sym,
+                    scope_id: fn_scope,
+                    name_node: name_id,
+                    body_id: cur,
+                    param_start,
+                    param_count,
+                    ret_type_node,
+                    ret_ty,
+                    body_checked: false,
+                    has_circular_diag: false,
+                });
+                // Collect nested functions inside the body (only valid in extended mode).
+                if !self.opts.reject_extended_syntax {
+                    let body_first = self.ast.node(cur).first_child;
+                    if body_first != NONE {
+                        self.collect_functions_in_list(body_first)?;
+                    }
+                }
+            } else if sn.kind == NODE_BLOCK && !self.opts.reject_extended_syntax {
+                let block_first = sn.first_child;
+                if block_first != NONE {
+                    self.collect_functions_in_list(block_first)?;
+                }
+            }
+            stmt = sn.next_sibling;
+        }
+        Ok(())
+    }
+
+    /// Resolve a variable symbol's type lazily if referenced before its declaration
+    /// in source order (e.g. inside a function body declared above a `const`/`let`/`var`).
+    fn resolve_variable_symbol(&mut self, sym_id: u32) -> Result<u8, CheckError> {
+        let cur_ty = self.sym_types[sym_id as usize];
+        if cur_ty != TAG_UNRESOLVED && cur_ty != TAG_RESOLVING {
+            return Ok(cur_ty);
+        }
+        if cur_ty == TAG_RESOLVING {
+            return Ok(TAG_ANY);
+        }
+        let first_decl = self.bound.symbols[sym_id as usize].first_decl;
+        if first_decl == NONE || self.ast.node(first_decl).kind != NODE_VARIABLE_DECLARATION {
+            return Ok(TAG_ANY);
+        }
+        let (name_id, type_id, init_id) = split_var_decl(self.ast, first_decl);
+        let name_pos = self.ast.node(name_id).data;
+        if type_id != NONE {
+            let ann = self.parse_annotation(type_id)?;
+            self.sym_types[sym_id as usize] = ann;
+            if init_id == NONE {
+                self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT;
+            }
+            return Ok(ann);
+        }
+        if init_id == NONE {
+            self.sym_types[sym_id as usize] = TAG_ANY;
+            self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT | EXT_NO_TYPE_ANN;
+            return Ok(TAG_ANY);
+        }
+        // Evaluate initializer in the variable's owning scope with cycle guard.
+        self.sym_types[sym_id as usize] = TAG_RESOLVING;
+        let save_scope = self.current_scope;
+        let save_in_fn = self.in_fn_body;
+        self.current_scope = self.bound.symbols[sym_id as usize].scope_id;
+        self.in_fn_body = self.current_scope != 0;
+        let init_ty = self.check_expr(init_id)?;
+        self.current_scope = save_scope;
+        self.in_fn_body = save_in_fn;
+        let resolved = if init_ty == TAG_RESOLVING {
+            TAG_ANY
+        } else {
+            init_ty
+        };
+        self.sym_types[sym_id as usize] = resolved;
+        self.sym_flags_ext[sym_id as usize] |= EXT_FIRST_DECL_CHECKED;
+        let _ = name_pos;
+        Ok(resolved)
+    }
+
+    fn resolve_identifier(&mut self, name_bytes: &[u8], pos: u32, for_call: bool) -> Result<(u8, u32), CheckError> {
+        let _ = for_call;
+        if self.current_scope != NONE {
+            if let Some(sym_id) = self.bound.resolve(self.bytes, self.current_scope, name_bytes) {
+                let flags = self.bound.symbols[sym_id as usize].flags;
+                if (flags & SYMBOL_FUNCTION) != 0 {
+                    return Ok((TAG_FUNCTION, sym_id));
+                }
+                let ty = self.resolve_variable_symbol(sym_id)?;
+                let ext = self.sym_flags_ext[sym_id as usize];
+                if !for_call
+                    && (ext & EXT_UNINIT) != 0
+                    && (ext & EXT_NO_TYPE_ANN) == 0
+                    && ty != TAG_ANY
+                    && ty != TAG_UNDEFINED
+                    && ty != TAG_VOID
+                {
+                    self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
+                }
+                if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
+                    return Ok((TAG_UNDEFINED, sym_id));
+                }
+                return Ok((ty, sym_id));
+            }
+        }
+        if self.opts.allow_error_is_error && name_bytes == b"Error" {
+            return Ok((TAG_ERROR_CTOR, NONE));
+        }
+        self.error_at(pos, DIAG_CANNOT_FIND_NAME);
+        Ok((TAG_ANY, NONE))
+    }
+
+    /// Resolve and memoize a function's return type (analogous to TSRS
+    /// `get_return_type_of_signature`).
+    fn get_return_type_of_fn(&mut self, fn_id: usize) -> Result<u8, CheckError> {
+        let ret_ty = self.functions[fn_id].ret_ty;
+        if ret_ty != TAG_UNRESOLVED && ret_ty != TAG_RESOLVING {
+            return Ok(ret_ty);
+        }
+        if ret_ty == TAG_RESOLVING {
+            let mut found_idx = self.resolving_fns.len();
+            let mut k = 0usize;
+            while k < self.resolving_fns.len() {
+                if self.resolving_fns[k] == fn_id as u32 {
+                    found_idx = k;
+                    break;
+                }
+                k += 1;
+            }
+            if found_idx < self.resolving_fns.len() {
+                let mut m = found_idx;
+                while m < self.resolving_fns.len() {
+                    let cyc_id = self.resolving_fns[m] as usize;
+                    if !self.functions[cyc_id].has_circular_diag {
+                        self.functions[cyc_id].has_circular_diag = true;
+                        let name_pos = self.ast.node(self.functions[cyc_id].name_node).data;
+                        self.error_at(name_pos, DIAG_IMPLICIT_ANY_RETURN_CIRCULAR);
+                    }
+                    m += 1;
+                }
+            } else if !self.functions[fn_id].has_circular_diag {
+                self.functions[fn_id].has_circular_diag = true;
+                let name_pos = self.ast.node(self.functions[fn_id].name_node).data;
+                self.error_at(name_pos, DIAG_IMPLICIT_ANY_RETURN_CIRCULAR);
+            }
+            return Ok(TAG_ANY);
+        }
+        // Unannotated return type: infer by checking the function body once.
+        self.check_function(fn_id)?;
+        let final_ty = self.functions[fn_id].ret_ty;
+        if final_ty == TAG_UNRESOLVED || final_ty == TAG_RESOLVING {
+            Ok(TAG_ANY)
+        } else {
+            Ok(final_ty)
+        }
+    }
+
+    fn check_call(&mut self, call_id: u32, callee_id: u32, first_arg: u32) -> Result<u8, CheckError> {
+        let is_direct_self = call_id != NONE && call_id == self.direct_self_call;
+        let save_direct_self = self.direct_self_call;
+        self.direct_self_call = NONE;
+        let callee_node = *self.ast.node(callee_id);
+        let (callee_pos, callee_ty, fn_id) = if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            let obj_id = callee_node.first_child;
+            let prop_id = self.ast.node(obj_id).next_sibling;
+            if !self.opts.allow_error_is_error
+                || self.ast.node(obj_id).kind != Kind::Identifier as u16
+                || self.node_bytes(obj_id) != b"Error"
+                || self.node_bytes(prop_id) != b"isError"
+            {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(callee_id),
+                    reason: "property access",
+                });
+            }
+            (self.ast.node(prop_id).data, TAG_IS_ERROR, NONE)
+        } else if callee_node.kind == Kind::Identifier as u16 {
+            let name_bytes = self.node_bytes(callee_id);
+            let pos = callee_node.data;
+            let (ty, sym_id) = self.resolve_identifier(name_bytes, pos, true)?;
+            if ty == TAG_ERROR_CTOR {
+                return Err(CheckError {
+                    pos,
+                    reason: "expected .",
+                });
+            }
+            let fid = if ty == TAG_FUNCTION {
+                self.sym_fn_id[sym_id as usize]
+            } else {
+                if ty == TAG_UNKNOWN {
+                    self.error_at(pos, DIAG_TYPE_UNKNOWN);
+                } else if ty != TAG_ANY {
+                    self.error_at(pos, DIAG_NOT_CALLABLE);
+                }
+                NONE
+            };
+            (pos, ty, fid)
+        } else {
+            return Err(CheckError {
+                pos: self.ast.first_token_start(callee_id),
+                reason: "call target",
+            });
+        };
+
+        let args_start = self.args_buf.len();
+        let mut cur = first_arg;
+        while cur != NONE {
+            let arg_pos = self.ast.first_token_start(cur);
+            let arg_ty = self.check_expr(cur)?;
+            self.args_buf.push((arg_pos, arg_ty));
+            cur = self.ast.node(cur).next_sibling;
+        }
+        let arg_count = self.args_buf.len() - args_start;
+
+        let result = if fn_id != NONE || callee_ty == TAG_IS_ERROR {
+            let expected_count = if fn_id != NONE {
+                self.functions[fn_id as usize].param_count as usize
+            } else {
+                1usize
+            };
+            if arg_count < expected_count {
+                self.error_at(callee_pos, DIAG_WRONG_ARG_COUNT);
+            } else if arg_count > expected_count {
+                let extra_pos = self.args_buf[args_start + expected_count].0;
+                self.error_at(extra_pos, DIAG_WRONG_ARG_COUNT);
+            } else if fn_id != NONE {
+                let pstart = self.functions[fn_id as usize].param_start as usize;
+                let mut j = 0usize;
+                while j < expected_count {
+                    let (pos, arg_ty) = self.args_buf[args_start + j];
+                    let want = self.params[pstart + j].ty;
+                    if !is_assignable(want, arg_ty) {
+                        self.error_at(pos, DIAG_ARG_NOT_ASSIGNABLE);
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            if fn_id == NONE {
+                TAG_BOOLEAN
+            } else if is_direct_self && fn_id == self.current_fn_id {
+                TAG_NEVER
+            } else {
+                self.get_return_type_of_fn(fn_id as usize)?
+            }
+        } else {
+            TAG_ANY
+        };
+        self.direct_self_call = save_direct_self;
+        self.args_buf.truncate(args_start);
+        Ok(result)
+    }
+
+    fn check_expr(&mut self, id: u32) -> Result<u8, CheckError> {
+        let n = *self.ast.node(id);
+        let k = n.kind;
+        if k == NODE_BINARY_EXPRESSION {
+            let left_id = n.first_child;
+            let op_id = self.ast.node(left_id).next_sibling;
+            let right_id = self.ast.node(op_id).next_sibling;
+            let op_kind = self.ast.node(op_id).kind;
+            let op_pos = self.ast.node(op_id).data;
+            let cat = op_category(op_kind);
+            if cat == 0 || (self.opts.reject_extended_syntax && !is_op_supported_in_compiler(op_kind)) {
+                return Err(CheckError {
+                    pos: op_pos,
+                    reason: "binary operator",
+                });
+            }
+            let left_pos = self.ast.first_token_start(left_id);
+            let left = self.check_expr(left_id)?;
+            let right_pos = self.ast.first_token_start(right_id);
+            let right = self.check_expr(right_id)?;
+            if cat == 3 {
+                // `+`: fast path for the common numeric / string cases.
+                if left == TAG_NUMBER && right == TAG_NUMBER {
+                    return Ok(TAG_NUMBER);
+                }
+                if left == TAG_STRING || right == TAG_STRING {
+                    return Ok(TAG_STRING);
+                }
+                if left == TAG_UNKNOWN || right == TAG_UNKNOWN {
+                    if left == TAG_UNKNOWN {
+                        self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
+                    }
+                    if right == TAG_UNKNOWN {
+                        self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
+                    }
+                    return Ok(TAG_ANY);
+                }
+                if left == TAG_NULL || left == TAG_UNDEFINED {
+                    self.error_at(left_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+                    if right == TAG_NULL || right == TAG_UNDEFINED {
+                        self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+                    }
+                    return Ok(TAG_ANY);
+                }
+                if right == TAG_NULL || right == TAG_UNDEFINED {
+                    self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+                    return Ok(TAG_ANY);
+                }
+                if left == TAG_ANY || right == TAG_ANY {
+                    return Ok(TAG_ANY);
+                }
+                self.error_at(left_pos, DIAG_OPERATOR_TYPES);
+                return Ok(TAG_ANY);
+            }
+            if cat == 4 || cat == 5 {
+                // Arithmetic and bitwise operators.
+                if cat == 5 && left == TAG_BOOLEAN && right == TAG_BOOLEAN {
+                    self.error_at(op_pos, DIAG_BITWISE_BOOLEAN);
+                    return Ok(TAG_NUMBER);
+                }
+                if left == TAG_UNKNOWN {
+                    self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
+                } else if left == TAG_NULL || left == TAG_UNDEFINED {
+                    self.error_at(left_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+                } else if left != TAG_NUMBER && left != TAG_ANY && left != TAG_NEVER {
+                    self.error_at(left_pos, DIAG_LHS_ARITHMETIC);
+                }
+                if right == TAG_UNKNOWN {
+                    self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
+                } else if right == TAG_NULL || right == TAG_UNDEFINED {
+                    self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+                } else if right != TAG_NUMBER && right != TAG_ANY && right != TAG_NEVER {
+                    self.error_at(right_pos, DIAG_RHS_ARITHMETIC);
+                }
+                return Ok(TAG_NUMBER);
+            }
+            if cat == 2 {
+                // Relational (< <= > >=).
+                let mut had_null_or_unknown = false;
+                if left == TAG_UNKNOWN {
+                    self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
+                    had_null_or_unknown = true;
+                } else if left == TAG_NULL || left == TAG_UNDEFINED {
+                    self.error_at(left_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+                    had_null_or_unknown = true;
+                }
+                if right == TAG_UNKNOWN {
+                    self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
+                    had_null_or_unknown = true;
+                } else if right == TAG_NULL || right == TAG_UNDEFINED {
+                    self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+                    had_null_or_unknown = true;
+                }
+                if !had_null_or_unknown
+                    && left != TAG_ANY
+                    && right != TAG_ANY
+                    && left != TAG_NEVER
+                    && right != TAG_NEVER
+                    && left != right
+                {
+                    self.error_at(left_pos, DIAG_OPERATOR_TYPES);
+                }
+                return Ok(TAG_BOOLEAN);
+            }
+            if cat == 1 {
+                // Equality (== != === !==).
+                if left != TAG_ANY
+                    && right != TAG_ANY
+                    && left != TAG_UNKNOWN
+                    && right != TAG_UNKNOWN
+                    && left != TAG_NEVER
+                    && right != TAG_NEVER
+                    && left != TAG_NULL
+                    && right != TAG_NULL
+                    && left != TAG_UNDEFINED
+                    && right != TAG_UNDEFINED
+                    && !(left == TAG_VOID && right == TAG_UNDEFINED)
+                    && !(left == TAG_UNDEFINED && right == TAG_VOID)
+                    && (left != right || self.disjoint_literal_eq(left_id, right_id))
+                {
+                    self.error_at(left_pos, DIAG_COMPARISON_UNINTENTIONAL);
+                }
+                return Ok(TAG_BOOLEAN);
+            }
+            // Logical (&& || ??) - only valid when result stays in a single primitive family.
+            if left == right {
+                return Ok(left);
+            }
+            if left == TAG_ANY || right == TAG_ANY {
+                return Ok(TAG_ANY);
+            }
+            return Err(CheckError {
+                pos: op_pos,
+                reason: "logical operator union type",
+            });
+        }
+        if k == Kind::NumericLiteral as u16 {
+            self.validate_numeric(id)?;
+            return Ok(TAG_NUMBER);
+        }
+        if k == Kind::StringLiteral as u16 {
+            self.validate_string(id)?;
+            return Ok(TAG_STRING);
+        }
+        if k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16 {
+            return Ok(TAG_BOOLEAN);
+        }
+        if k == Kind::Identifier as u16 {
+            let name_bytes = self.node_bytes(id);
+            if name_bytes == b"undefined" && !self.opts.reject_extended_syntax {
+                if self.current_scope == NONE
+                    || self.bound.resolve(self.bytes, self.current_scope, name_bytes).is_none()
+                {
+                    return Ok(TAG_UNDEFINED);
+                }
+            }
+            let (ty, _sym_id) = self.resolve_identifier(name_bytes, n.data, false)?;
+            if ty == TAG_ERROR_CTOR {
+                return Err(CheckError {
+                    pos: n.data,
+                    reason: "expected .",
+                });
+            }
+            if ty == TAG_FUNCTION {
+                return Err(CheckError {
+                    pos: n.data,
+                    reason: "function value",
+                });
+            }
+            return Ok(ty);
+        }
+        if k == NODE_CALL_EXPRESSION {
+            let callee = n.first_child;
+            let first_arg = self.ast.node(callee).next_sibling;
+            return self.check_call(id, callee, first_arg);
+        }
+        if k == NODE_PARENTHESIZED_EXPRESSION {
+            return self.check_expr(n.first_child);
+        }
+        if k == NODE_PREFIX_UNARY_EXPRESSION {
+            let op_kind = n.flags;
+            if op_kind != Kind::ExclamationToken as u16
+                && op_kind != Kind::MinusToken as u16
+                && op_kind != Kind::PlusToken as u16
+                && (self.opts.reject_extended_syntax || op_kind != Kind::TildeToken as u16)
+            {
+                return Err(CheckError {
+                    pos: n.data,
+                    reason: "unary operator",
+                });
+            }
+            let operand = n.first_child;
+            let op_pos = self.ast.first_token_start(operand);
+            let operand_ty = self.check_expr(operand)?;
+            if op_kind == Kind::ExclamationToken as u16 {
+                if !self.opts.reject_extended_syntax
+                    && (operand_ty == TAG_NULL || operand_ty == TAG_UNDEFINED)
+                {
+                    self.error_at(op_pos, DIAG_ALWAYS_FALSY);
+                }
+                return Ok(TAG_BOOLEAN);
+            }
+            if operand_ty == TAG_UNKNOWN {
+                self.error_at(op_pos, DIAG_TYPE_UNKNOWN);
+            } else if operand_ty == TAG_NULL || operand_ty == TAG_UNDEFINED {
+                self.error_at(op_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
+            }
+            return Ok(TAG_NUMBER);
+        }
+        if k == Kind::NullKeyword as u16 && !self.opts.reject_extended_syntax {
+            return Ok(TAG_NULL);
+        }
+        if k == NODE_PROPERTY_ACCESS_EXPRESSION {
+            return Err(CheckError {
+                pos: self.ast.first_token_start(id),
+                reason: "property access",
+            });
+        }
+        Err(CheckError {
+            pos: self.ast.first_token_start(id),
+            reason: "expression",
+        })
+    }
+
+    fn check_variable_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
+        let list_id = self.ast.node(stmt_id).first_child;
+        let list_node = *self.ast.node(list_id);
+        let is_const = list_node.flags == NODE_FLAG_CONST;
+        let is_let = list_node.flags == NODE_FLAG_LET;
+        let decl_first = list_node.first_child;
+        if decl_first == NONE {
+            return Err(CheckError {
+                pos: list_node.data,
+                reason: "expected ;",
+            });
+        }
+        if self.opts.reject_extended_syntax && self.ast.node(decl_first).next_sibling != NONE {
+            return Err(CheckError {
+                pos: list_node.data,
+                reason: "expected ;",
+            });
+        }
+        let mut decl_id = decl_first;
+        while decl_id != NONE {
+            let decl_node = *self.ast.node(decl_id);
+            if decl_node.kind != NODE_VARIABLE_DECLARATION {
+                return Err(CheckError {
+                    pos: list_node.data,
+                    reason: "variable declaration",
+                });
+            }
+            let (name_id, type_id, init_id) = split_var_decl(self.ast, decl_id);
+            let name_pos = self.ast.node(name_id).data;
+            let sym_id = self.bound.decl_symbols[decl_id as usize];
+            if sym_id == NONE {
+                return Err(CheckError {
+                    pos: name_pos,
+                    reason: "missing symbol",
+                });
+            }
+            if self.opts.reject_fn_var_conflicts {
+                if self.sym_fn_id[sym_id as usize] != NONE {
+                    return Err(CheckError {
+                        pos: name_pos,
+                        reason: "duplicate declaration",
+                    });
+                }
+                let name_bytes = self.node_bytes(name_id);
+                if let Some(owner_sym) = self.bound.lookup(self.bytes, self.current_scope, name_bytes) {
+                    if (self.bound.symbols[owner_sym as usize].flags & SYMBOL_FUNCTION) != 0 {
+                        return Err(CheckError {
+                            pos: name_pos,
+                            reason: "duplicate declaration",
+                        });
+                    }
+                }
+            }
+            if self.opts.reject_merged_vars && self.bound.symbols[sym_id as usize].decl_count > 1 {
+                return Err(CheckError {
+                    pos: name_pos,
+                    reason: "duplicate declaration",
+                });
+            }
+            if self.opts.reject_extended_syntax && init_id == NONE {
+                let err_pos = if type_id != NONE {
+                    self.ast.node(type_id).end
+                } else {
+                    self.ast.node(name_id).end
+                };
+                return Err(CheckError {
+                    pos: err_pos,
+                    reason: "expected =",
+                });
+            }
+
+            let is_first_decl = self.bound.symbols[sym_id as usize].first_decl == decl_id;
+            if is_first_decl && (self.sym_flags_ext[sym_id as usize] & EXT_FIRST_DECL_CHECKED) != 0 {
+                // Initializer was already checked during forward resolution.
+                self.sym_flags_ext[sym_id as usize] |= EXT_VAR_SEEN_IN_SCOPE;
+                decl_id = decl_node.next_sibling;
+                continue;
+            }
+            if is_first_decl && self.sym_types[sym_id as usize] == TAG_UNRESOLVED {
+                if is_const && init_id == NONE {
+                    self.error_at(name_pos, DIAG_CONST_INIT);
+                }
+                if is_const {
+                    self.sym_flags_ext[sym_id as usize] |= EXT_IS_CONST;
+                }
+                let ann_ty = if type_id != NONE {
+                    Some(self.parse_annotation(type_id)?)
+                } else {
+                    None
+                };
+                if let Some(want) = ann_ty {
+                    self.sym_types[sym_id as usize] = want;
+                    if init_id != NONE {
+                        let value = self.check_expr(init_id)?;
+                        self.check_assignable(name_pos, want, value, DIAG_NOT_ASSIGNABLE);
+                    } else {
+                        self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT;
+                    }
+                } else if init_id != NONE {
+                    let value = self.check_expr(init_id)?;
+                    self.sym_types[sym_id as usize] = value;
+                } else {
+                    self.sym_types[sym_id as usize] = TAG_ANY;
+                    self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT | EXT_NO_TYPE_ANN;
+                }
+                self.sym_flags_ext[sym_id as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
+            } else if is_first_decl {
+                // Type was populated lazily via annotation; now check the initializer once.
+                let want = self.sym_types[sym_id as usize];
+                if is_const && init_id == NONE {
+                    self.error_at(name_pos, DIAG_CONST_INIT);
+                }
+                if init_id != NONE {
+                    let value = self.check_expr(init_id)?;
+                    self.check_assignable(name_pos, want, value, DIAG_NOT_ASSIGNABLE);
+                    self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
+                } else {
+                    self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT;
+                }
+                self.sym_flags_ext[sym_id as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
+            } else {
+                // Merged subsequent declaration (e.g., `var x` after `var x` or `param x`).
+                let existing = self.resolve_variable_symbol(sym_id)?;
+                let ann_ty = if type_id != NONE {
+                    Some(self.parse_annotation(type_id)?)
+                } else {
+                    None
+                };
+                let decl_ty = if let Some(want) = ann_ty {
+                    if init_id != NONE {
+                        let value = self.check_expr(init_id)?;
+                        self.check_assignable(name_pos, want, value, DIAG_NOT_ASSIGNABLE);
+                        self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
+                    }
+                    want
+                } else if init_id != NONE {
+                    let value = self.check_expr(init_id)?;
+                    self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
+                    value
+                } else {
+                    TAG_ANY
+                };
+                if decl_ty != existing {
+                    self.error_at(name_pos, DIAG_SUBSEQUENT_VAR_TYPE);
+                }
+                let _ = is_let;
+            }
+            decl_id = decl_node.next_sibling;
+        }
+        Ok(())
+    }
+
+    fn check_return_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
+        let ret_node = *self.ast.node(stmt_id);
+        let expr_id = ret_node.first_child;
+        if expr_id == NONE {
+            self.current_fn_saw_void_return = true;
+            if self.current_fn_ret_expected != TAG_UNRESOLVED
+                && self.current_fn_ret_expected != TAG_VOID
+                && self.current_fn_ret_expected != TAG_ANY
+                && self.current_fn_ret_expected != TAG_UNKNOWN
+            {
+                self.error_at(ret_node.data, DIAG_NOT_ASSIGNABLE);
+            }
+            return Ok(());
+        }
+        let save_direct_self = self.direct_self_call;
+        if self.current_fn_ret_expected == TAG_UNRESOLVED && self.current_fn_id != NONE {
+            let unwrapped = unwrap_parens(self.ast, expr_id);
+            if self.ast.node(unwrapped).kind == NODE_CALL_EXPRESSION {
+                self.direct_self_call = unwrapped;
+            }
+        }
+        let val_ty = self.check_expr(expr_id)?;
+        self.direct_self_call = save_direct_self;
+        if self.current_fn_ret_expected != TAG_UNRESOLVED {
+            self.check_assignable(ret_node.data, self.current_fn_ret_expected, val_ty, DIAG_NOT_ASSIGNABLE);
+        } else if !self.current_fn_saw_return {
+            self.current_fn_inferred_ret = val_ty;
+            self.current_fn_saw_return = true;
+        } else if self.current_fn_inferred_ret != val_ty {
+            if self.current_fn_inferred_ret == TAG_NEVER {
+                self.current_fn_inferred_ret = val_ty;
+            } else if val_ty != TAG_NEVER {
+                if self.current_fn_inferred_ret == TAG_ANY || val_ty == TAG_ANY {
+                    self.current_fn_inferred_ret = TAG_ANY;
+                } else {
+                    return Err(CheckError {
+                        pos: ret_node.data,
+                        reason: "union return type",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
+        let sn = *self.ast.node(stmt_id);
+        let kind = sn.kind;
+        if kind == NODE_VARIABLE_STATEMENT {
+            return self.check_variable_statement(stmt_id);
+        }
+        if kind == NODE_EXPRESSION_STATEMENT {
+            self.check_expr(sn.first_child)?;
+            return Ok(());
+        }
+        if kind == NODE_FUNCTION_DECLARATION {
+            // Checked in the function pass (already collected).
+            if self.opts.reject_extended_syntax && self.in_fn_body {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(stmt_id),
+                    reason: "nested function",
+                });
+            }
+            return Ok(());
+        }
+        if kind == NODE_RETURN_STATEMENT {
+            if !self.in_fn_body {
+                return Err(CheckError {
+                    pos: sn.data,
+                    reason: "return outside function",
+                });
+            }
+            return self.check_return_statement(stmt_id);
+        }
+        if kind == NODE_BLOCK && !self.opts.reject_extended_syntax {
+            let block_scope = self.node_scope[stmt_id as usize];
+            let save_scope = self.current_scope;
+            if block_scope != NONE {
+                self.current_scope = block_scope;
+            }
+            let mut cur = sn.first_child;
+            while cur != NONE {
+                self.check_statement(cur)?;
+                cur = self.ast.node(cur).next_sibling;
+            }
+            self.current_scope = save_scope;
+            return Ok(());
+        }
+        if kind == NODE_EMPTY_STATEMENT && !self.opts.reject_extended_syntax {
+            return Ok(());
+        }
+        Err(CheckError {
+            pos: self.ast.first_token_start(stmt_id),
+            reason: "expected identifier",
+        })
+    }
+
+    fn check_function(&mut self, fn_id: usize) -> Result<(), CheckError> {
+        if self.functions[fn_id].body_checked {
+            return Ok(());
+        }
+        self.functions[fn_id].body_checked = true;
+        let body_id = self.functions[fn_id].body_id;
+        let fn_scope = self.functions[fn_id].scope_id;
+        let annotated_ret = self.functions[fn_id].ret_ty;
+        let is_inferred = annotated_ret == TAG_UNRESOLVED;
+        if is_inferred {
+            self.functions[fn_id].ret_ty = TAG_RESOLVING;
+            self.resolving_fns.push(fn_id as u32);
+        }
+        let body_node = *self.ast.node(body_id);
+        if self.opts.reject_extended_syntax {
+            let ret_id = body_node.first_child;
+            if ret_id == NONE || self.ast.node(ret_id).kind != NODE_RETURN_STATEMENT {
+                return Err(CheckError {
+                    pos: body_node.data,
+                    reason: "expected return",
+                });
+            }
+            let ret_node = *self.ast.node(ret_id);
+            let expr_id = ret_node.first_child;
+            if expr_id == NONE {
+                return Err(CheckError {
+                    pos: ret_node.data,
+                    reason: "newline after return",
+                });
+            }
+            if has_line_break(
+                self.bytes,
+                ret_node.data as usize,
+                self.ast.first_token_start(expr_id) as usize,
+            ) {
+                return Err(CheckError {
+                    pos: ret_node.data,
+                    reason: "newline after return",
+                });
+            }
+            if ret_node.next_sibling != NONE {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(ret_node.next_sibling),
+                    reason: "expected }",
+                });
+            }
+        }
+        let save_scope = self.current_scope;
+        let save_fn_id = self.current_fn_id;
+        let save_expected = self.current_fn_ret_expected;
+        let save_inferred = self.current_fn_inferred_ret;
+        let save_saw_ret = self.current_fn_saw_return;
+        let save_saw_void = self.current_fn_saw_void_return;
+        let save_in_fn = self.in_fn_body;
+
+        self.current_scope = fn_scope;
+        self.current_fn_id = fn_id as u32;
+        self.current_fn_ret_expected = if is_inferred {
+            TAG_UNRESOLVED
+        } else {
+            annotated_ret
+        };
+        self.current_fn_inferred_ret = TAG_UNRESOLVED;
+        self.current_fn_saw_return = false;
+        self.current_fn_saw_void_return = false;
+        self.in_fn_body = true;
+
+        let mut cur = body_node.first_child;
+        while cur != NONE {
+            self.check_statement(cur)?;
+            cur = self.ast.node(cur).next_sibling;
+        }
+
+        let saw_ret = self.current_fn_saw_return;
+        let saw_void = self.current_fn_saw_void_return;
+        let inferred_ty = self.current_fn_inferred_ret;
+
+        self.current_scope = save_scope;
+        self.current_fn_id = save_fn_id;
+        self.current_fn_ret_expected = save_expected;
+        self.current_fn_inferred_ret = save_inferred;
+        self.current_fn_saw_return = save_saw_ret;
+        self.current_fn_saw_void_return = save_saw_void;
+        self.in_fn_body = save_in_fn;
+
+        if is_inferred {
+            self.resolving_fns.pop();
+            if self.functions[fn_id].has_circular_diag {
+                self.functions[fn_id].ret_ty = TAG_ANY;
+            } else if saw_ret && saw_void {
+                return Err(CheckError {
+                    pos: body_node.data,
+                    reason: "union return type",
+                });
+            } else if saw_ret {
+                self.functions[fn_id].ret_ty = inferred_ty;
+            } else {
+                self.functions[fn_id].ret_ty = TAG_VOID;
+            }
+        }
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<CheckedProgram, CheckError> {
+        self.ingest_bind_diagnostics()?;
+        if self.ast.root == NONE {
+            return Ok(CheckedProgram {
+                sym_types: self.sym_types,
+                sym_fn_id: self.sym_fn_id,
+                functions: self.functions,
+                params: self.params,
+                diagnostics: self.diagnostics,
+            });
+        }
+        let first_stmt = self.ast.node(self.ast.root).first_child;
+        self.collect_functions_in_list(first_stmt)?;
+
+        // Check top-level statements in source order.
+        let mut stmt = first_stmt;
+        let mut fn_id = 0usize;
+        while stmt != NONE {
+            let kind = self.ast.node(stmt).kind;
+            if kind == Kind::EndOfFile as u16 {
+                break;
+            }
+            if kind == NODE_FUNCTION_DECLARATION {
+                // In compiler mode, functions are strictly top-level in source order.
+                if self.opts.reject_extended_syntax {
+                    self.check_function(fn_id)?;
+                    fn_id += 1;
+                }
+            } else {
+                self.check_statement(stmt)?;
+            }
+            stmt = self.ast.node(stmt).next_sibling;
+        }
+        // In extended mode, ensure every collected function (including nested/block functions)
+        // is checked at least once.
+        if !self.opts.reject_extended_syntax {
+            let total_fns = self.functions.len();
+            let mut fi = 0usize;
+            while fi < total_fns {
+                self.check_function(fi)?;
+                fi += 1;
+            }
+        }
+        Ok(CheckedProgram {
+            sym_types: self.sym_types,
+            sym_fn_id: self.sym_fn_id,
+            functions: self.functions,
+            params: self.params,
+            diagnostics: self.diagnostics,
+        })
+    }
+}
+
+pub fn has_line_break(bytes: &[u8], start: usize, end: usize) -> bool {
+    let limit = if end < bytes.len() { end } else { bytes.len() };
+    let mut i = start;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return true;
+        }
+        if b == 0xE2
+            && i + 2 < limit
+            && bytes[i + 1] == 0x80
+            && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Check a parsed and bound program, returning either typed symbols/diagnostics
+/// or an explicit `CheckError` for syntax/constructs outside the checked subset.
+pub fn check(
+    source: &str,
+    ast: &Ast,
+    bound: &BoundProgram,
+    opts: CheckOptions,
+) -> Result<CheckedProgram, CheckError> {
+    Checker::new(source, ast, bound, opts).run()
+}

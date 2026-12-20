@@ -1,259 +1,48 @@
 #![dialect(Rust)]
 
 mod binder;
+mod checker;
 mod parser;
 mod scanner;
 
-use binder::{
-    BoundProgram, DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE, DIAG_DUPLICATE_IDENTIFIER,
-    DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_FUNCTION,
-};
-
+use checker::{split_var_decl, CheckOptions};
 use parser::{
     Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EXPRESSION_STATEMENT,
     NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_PARAMETER,
     NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION,
-    NODE_RETURN_STATEMENT, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+    NODE_RETURN_STATEMENT, NODE_VARIABLE_DECLARATION, NONE,
 };
-use scanner::{
-    Kind, Scanner, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING,
-    FLAG_CONTAINS_ESCAPE, FLAG_CONTAINS_LEADING_ZERO, FLAG_CONTAINS_SEPARATOR,
-    FLAG_HEX_SPECIFIER, FLAG_OCTAL, FLAG_OCTAL_SPECIFIER, FLAG_SCIENTIFIC,
-    FLAG_UNTERMINATED,
-};
+use scanner::{Kind, Scanner};
 use std::process::ExitCode;
 use std::time::Instant;
+
+const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time] FILE.ts [REPEATS]";
 
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
     std::process::exit(1)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Type {
-    Number,
-    String,
-    Boolean,
-    Any,
-    Function,
-    ErrorConstructor,
-    IsError,
-}
-
-struct Binding<'a> {
-    name: &'a str,
-    ty: Type,
-}
-
-struct Function<'a> {
-    name: &'a str,
-    params: Vec<Binding<'a>>,
-    result: Option<Type>,
-    body: u32,
-    scope_id: u32,
-}
-
-struct Compiler<'a> {
+struct Emitter<'a> {
     source: &'a str,
     bytes: &'a [u8],
-    ast: Ast,
-    bound: BoundProgram,
-    sym_types: Vec<Option<Type>>,
-    sym_fn_id: Vec<u32>,
-    functions: Vec<Function<'a>>,
-    scope: Option<usize>,
-    errors: Vec<(usize, usize, u32)>,
+    ast: &'a Ast,
     js: String,
 }
 
-fn op_precedence(kind: u16) -> u8 {
-    if kind == Kind::EqualsEqualsToken as u16
-        || kind == Kind::ExclamationEqualsToken as u16
-        || kind == Kind::EqualsEqualsEqualsToken as u16
-        || kind == Kind::ExclamationEqualsEqualsToken as u16
-    {
-        1
-    } else if kind == Kind::LessThanToken as u16
-        || kind == Kind::GreaterThanToken as u16
-        || kind == Kind::LessThanEqualsToken as u16
-        || kind == Kind::GreaterThanEqualsToken as u16
-    {
-        2
-    } else if kind == Kind::PlusToken as u16 || kind == Kind::MinusToken as u16 {
-        3
-    } else if kind == Kind::AsteriskToken as u16
-        || kind == Kind::SlashToken as u16
-        || kind == Kind::PercentToken as u16
-    {
-        4
-    } else {
-        0
-    }
-}
-
-fn has_line_break(bytes: &[u8], start: usize, end: usize) -> bool {
-    let limit = if end < bytes.len() { end } else { bytes.len() };
-    let mut i = start;
-    while i < limit {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            return true;
-        }
-        if b == 0xE2
-            && i + 2 < limit
-            && bytes[i + 1] == 0x80
-            && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-impl<'a> Compiler<'a> {
-    fn unsupported_at(&self, pos: u32, reason: &str) -> ! {
-        let (line, col) = scanner::line_and_column(self.bytes, pos as usize);
-        unsupported(line, col, reason)
-    }
-
-    fn error_at(&mut self, pos: u32, code: u32) {
-        let (line, col) = scanner::line_and_column(self.bytes, pos as usize);
-        self.errors.push((line, col, code));
-    }
-
-    fn check(&mut self, pos: u32, want: Type, got: Type, code: u32) {
-        if want != got && want != Type::Any && got != Type::Any {
-            self.error_at(pos, code);
-        }
-    }
-
+impl<'a> Emitter<'a> {
     fn node_text(&self, id: u32) -> &'a str {
         self.ast.text(self.source, id)
     }
 
-    fn validate_numeric(&self, id: u32) {
-        let n = self.ast.node(id);
-        let flags = n.flags as u32;
-        if flags & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO) != 0 {
-            self.unsupported_at(n.data, "leading zero");
-        }
-        let start = n.data as usize;
-        let end = n.end as usize;
-        if flags
-            & (FLAG_HEX_SPECIFIER
-                | FLAG_BINARY_SPECIFIER
-                | FLAG_OCTAL_SPECIFIER
-                | FLAG_CONTAINS_SEPARATOR
-                | FLAG_SCIENTIFIC)
-            != 0
-            || self.bytes[start] == b'.'
-            || self.bytes[end - 1] == b'.'
-        {
-            self.unsupported_at(n.data, "unsupported numeric literal");
-        }
-    }
-
-    fn validate_string(&self, id: u32) {
-        let n = self.ast.node(id);
-        let flags = n.flags as u32;
-        if flags & (FLAG_CONTAINS_ESCAPE | FLAG_CONTAINS_CONTROL_IN_STRING) != 0 {
-            self.unsupported_at(n.data, "only simple ASCII strings");
-        }
-        if flags & FLAG_UNTERMINATED != 0 {
-            self.unsupported_at(n.data, "unterminated string");
-        }
-    }
-
-    fn parse_annotation(&self, id: u32) -> Type {
-        let n = self.ast.node(id);
-        if n.kind == Kind::StringKeyword as u16 {
-            Type::String
-        } else if n.kind == Kind::NumberKeyword as u16 {
-            Type::Number
-        } else if n.kind == Kind::BooleanKeyword as u16 {
-            Type::Boolean
-        } else {
-            self.unsupported_at(self.ast.first_token_start(id), "type annotation")
-        }
-    }
-
-    fn function_id(&self, name: &str) -> Option<usize> {
-        let sym_id = self.bound.lookup(self.bytes, 0, name.as_bytes())?;
-        let id = self.sym_fn_id[sym_id as usize];
-        if id == NONE {
-            None
-        } else {
-            Some(id as usize)
-        }
-    }
-
-    fn lookup(&mut self, name: &str, pos: u32) -> Type {
-        let name_bytes = name.as_bytes();
-        if let Some(id) = self.scope {
-            let fn_scope = self.functions[id].scope_id;
-            if fn_scope != NONE {
-                if let Some(sym_id) = self.bound.lookup(self.bytes, fn_scope, name_bytes) {
-                    if let Some(ty) = self.sym_types[sym_id as usize] {
-                        return ty;
-                    }
-                }
-            }
-        }
-        if !self.bound.scopes.is_empty() {
-            if let Some(sym_id) = self.bound.lookup(self.bytes, 0, name_bytes) {
-                if (self.bound.symbols[sym_id as usize].flags & SYMBOL_FUNCTION) != 0 {
-                    return Type::Function;
-                }
-                if let Some(ty) = self.sym_types[sym_id as usize] {
-                    return ty;
-                }
-            }
-        }
-        if name == "Error" {
-            return Type::ErrorConstructor;
-        }
-        self.error_at(pos, 2304);
-        Type::Any
-    }
-
-    fn emit_call(&mut self, callee_id: u32, first_arg: u32) -> Type {
+    fn emit_call(&mut self, callee_id: u32, first_arg: u32) {
         let callee_node = self.ast.node(callee_id);
-        let (callee_name, callee_pos, ty, id) = if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            let obj_id = callee_node.first_child;
-            let prop_id = self.ast.node(obj_id).next_sibling;
-            if self.ast.node(obj_id).kind != Kind::Identifier as u16
-                || self.node_text(obj_id) != "Error"
-                || self.node_text(prop_id) != "isError"
-            {
-                self.unsupported_at(self.ast.first_token_start(callee_id), "property access");
-            }
+        if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             self.js.push_str("Error.isError");
-            ("isError", self.ast.node(prop_id).data, Type::IsError, None)
-        } else if callee_node.kind == Kind::Identifier as u16 {
-            let name = self.node_text(callee_id);
-            let pos = callee_node.data;
-            let ty = self.lookup(name, pos);
-            if ty == Type::ErrorConstructor {
-                self.unsupported_at(pos, "expected .");
-            }
-            self.js.push_str(name);
-            let id = if ty == Type::Function {
-                self.function_id(name)
-            } else {
-                if ty != Type::Any {
-                    self.error_at(pos, 2349);
-                }
-                None
-            };
-            (name, pos, ty, id)
         } else {
-            self.unsupported_at(self.ast.first_token_start(callee_id), "call target");
-        };
-        let _ = callee_name;
-
+            self.js.push_str(self.node_text(callee_id));
+        }
         self.js.push('(');
-        let mut args: Vec<(u32, Type)> = Vec::new();
         let mut cur = first_arg;
         let mut first = true;
         while cur != NONE {
@@ -261,51 +50,19 @@ impl<'a> Compiler<'a> {
                 self.js.push_str(", ");
             }
             first = false;
-            let arg_pos = self.ast.first_token_start(cur);
-            let arg_ty = self.emit_expr(cur);
-            args.push((arg_pos, arg_ty));
+            self.emit_expr(cur);
             cur = self.ast.node(cur).next_sibling;
         }
         self.js.push(')');
-
-        if id.is_some() || ty == Type::IsError {
-            // ES2026 Error.isError accepts one unknown value and returns boolean.
-            let count = match id {
-                Some(i) => self.functions[i].params.len(),
-                None => 1,
-            };
-            if args.len() < count {
-                self.error_at(callee_pos, 2554);
-            } else if args.len() > count {
-                self.error_at(args[count].0, 2554);
-            } else if let Some(i) = id {
-                for (j, &(pos, arg)) in args.iter().enumerate() {
-                    let want = self.functions[i].params[j].ty;
-                    self.check(pos, want, arg, 2345);
-                }
-            }
-            let Some(i) = id else {
-                return Type::Boolean;
-            };
-            match self.functions[i].result {
-                Some(result) => result,
-                None => self.unsupported_at(
-                    callee_pos,
-                    "forward or recursive call needs a return type",
-                ),
-            }
-        } else {
-            Type::Any
-        }
     }
 
-    fn emit_expr(&mut self, id: u32) -> Type {
+    fn emit_expr(&mut self, id: u32) {
         let n = *self.ast.node(id);
         if n.kind == NODE_PARENTHESIZED_EXPRESSION {
             self.js.push('(');
-            let ty = self.emit_expr(n.first_child);
+            self.emit_expr(n.first_child);
             self.js.push(')');
-            return ty;
+            return;
         }
         if n.kind == NODE_PREFIX_UNARY_EXPRESSION {
             let op_kind = n.flags;
@@ -313,10 +70,8 @@ impl<'a> Compiler<'a> {
                 "!"
             } else if op_kind == Kind::MinusToken as u16 {
                 "-"
-            } else if op_kind == Kind::PlusToken as u16 {
-                "+"
             } else {
-                self.unsupported_at(n.data, "unary operator")
+                "+"
             };
             self.js.push_str(op_text);
             let operand = n.first_child;
@@ -328,211 +83,76 @@ impl<'a> Compiler<'a> {
                 self.js.push(' ');
             }
             self.emit_expr(operand);
-            return if op_kind == Kind::ExclamationToken as u16 {
-                Type::Boolean
-            } else {
-                Type::Number
-            };
+            return;
         }
-        if n.kind == Kind::TrueKeyword as u16 || n.kind == Kind::FalseKeyword as u16 {
+        if n.kind == Kind::TrueKeyword as u16
+            || n.kind == Kind::FalseKeyword as u16
+            || n.kind == Kind::StringLiteral as u16
+            || n.kind == Kind::NumericLiteral as u16
+            || n.kind == Kind::Identifier as u16
+        {
             self.js.push_str(self.node_text(id));
-            return Type::Boolean;
-        }
-        if n.kind == Kind::StringLiteral as u16 {
-            self.validate_string(id);
-            self.js.push_str(self.node_text(id));
-            return Type::String;
-        }
-        if n.kind == Kind::NumericLiteral as u16 {
-            self.validate_numeric(id);
-            self.js.push_str(self.node_text(id));
-            return Type::Number;
-        }
-        if n.kind == Kind::Identifier as u16 {
-            let name = self.node_text(id);
-            self.js.push_str(name);
-            let ty = self.lookup(name, n.data);
-            if ty == Type::ErrorConstructor {
-                self.unsupported_at(n.data, "expected .");
-            }
-            if ty == Type::Function {
-                self.unsupported_at(n.data, "function value");
-            }
-            return ty;
-        }
-        if n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            self.unsupported_at(self.ast.first_token_start(id), "property access");
+            return;
         }
         if n.kind == NODE_CALL_EXPRESSION {
             let callee = n.first_child;
             let first_arg = self.ast.node(callee).next_sibling;
-            return self.emit_call(callee, first_arg);
+            self.emit_call(callee, first_arg);
+            return;
         }
         if n.kind == NODE_BINARY_EXPRESSION {
             let left_id = n.first_child;
             let op_id = self.ast.node(left_id).next_sibling;
             let right_id = self.ast.node(op_id).next_sibling;
-            let op_kind = self.ast.node(op_id).kind;
-            let prec = op_precedence(op_kind);
-            if prec == 0 {
-                self.unsupported_at(self.ast.node(op_id).data, "binary operator");
-            }
-            let start_pos = self.ast.first_token_start(left_id);
-            let left = self.emit_expr(left_id);
-            let op_text = self.node_text(op_id);
+            self.emit_expr(left_id);
             self.js.push(' ');
-            self.js.push_str(op_text);
+            self.js.push_str(self.node_text(op_id));
             self.js.push(' ');
-            let rhs_pos = self.ast.first_token_start(right_id);
-            let right = self.emit_expr(right_id);
-            let unknown = left == Type::Any || right == Type::Any;
-            if prec <= 2 {
-                if !unknown && left != right {
-                    self.error_at(start_pos, if prec == 1 { 2367 } else { 2365 });
-                }
-                return Type::Boolean;
-            }
-            if op_kind == Kind::PlusToken as u16 {
-                if left == Type::String || right == Type::String {
-                    return Type::String;
-                }
-                if unknown {
-                    return Type::Any;
-                }
-                if left != Type::Number || right != Type::Number {
-                    self.error_at(start_pos, 2365);
-                    return Type::Any;
-                }
-                return Type::Number;
-            }
-            self.check(start_pos, Type::Number, left, 2362);
-            self.check(rhs_pos, Type::Number, right, 2363);
-            return Type::Number;
-        }
-        self.unsupported_at(self.ast.first_token_start(id), "expression")
-    }
-
-    // Collect signatures from parsed FunctionDeclaration AST nodes before checking expressions
-    // so annotated calls may precede definitions.
-    fn collect_signatures(&mut self) {
-        let root = self.ast.root;
-        let mut stmt = self.ast.node(root).first_child;
-        let mut scope_cursor = 1usize;
-        while stmt != NONE {
-            let sn = *self.ast.node(stmt);
-            if sn.kind == NODE_FUNCTION_DECLARATION {
-                let name_id = sn.first_child;
-                let name = self.node_text(name_id);
-                let name_pos = self.ast.node(name_id).data;
-                let fn_sym = self.bound.decl_symbols[stmt as usize];
-                if self.bound.symbols[fn_sym as usize].decl_count > 1
-                    || self.sym_fn_id[fn_sym as usize] != NONE
-                {
-                    self.unsupported_at(name_pos, "duplicate function");
-                }
-                let mut fn_scope = NONE;
-                while scope_cursor < self.bound.scopes.len() {
-                    if self.bound.scopes[scope_cursor].node_id == stmt {
-                        fn_scope = scope_cursor as u32;
-                        scope_cursor += 1;
-                        break;
-                    }
-                    scope_cursor += 1;
-                }
-                let mut cur = self.ast.node(name_id).next_sibling;
-                let mut params: Vec<Binding<'a>> = Vec::new();
-                while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
-                    let pname_id = self.ast.node(cur).first_child;
-                    let pname = self.node_text(pname_id);
-                    let ppos = self.ast.node(pname_id).data;
-                    let psym = self.bound.decl_symbols[cur as usize];
-                    let ptype_id = self.ast.node(pname_id).next_sibling;
-                    let ty = if ptype_id != NONE {
-                        self.parse_annotation(ptype_id)
-                    } else {
-                        self.error_at(ppos, 7006);
-                        Type::Any
-                    };
-                    if self.sym_types[psym as usize].is_none() {
-                        self.sym_types[psym as usize] = Some(ty);
-                    }
-                    params.push(Binding { name: pname, ty });
-                    cur = self.ast.node(cur).next_sibling;
-                }
-                let mut result: Option<Type> = None;
-                if cur != NONE && self.ast.node(cur).kind != NODE_BLOCK {
-                    result = Some(self.parse_annotation(cur));
-                    cur = self.ast.node(cur).next_sibling;
-                }
-                if cur == NONE || self.ast.node(cur).kind != NODE_BLOCK {
-                    self.unsupported_at(sn.data, "expected {");
-                }
-                let fn_id = self.functions.len() as u32;
-                self.sym_fn_id[fn_sym as usize] = fn_id;
-                self.functions.push(Function {
-                    name,
-                    params,
-                    result,
-                    body: cur,
-                    scope_id: fn_scope,
-                });
-            }
-            stmt = sn.next_sibling;
+            self.emit_expr(right_id);
         }
     }
 
-    fn emit_function(&mut self, id: usize) {
-        let name = self.functions[id].name;
-        let body_id = self.functions[id].body;
-        let param_count = self.functions[id].params.len();
+    fn emit_function(&mut self, fn_id: u32) {
+        let fn_node = *self.ast.node(fn_id);
+        let name_id = fn_node.first_child;
+        let name = self.node_text(name_id);
         self.js.push_str("function ");
         self.js.push_str(name);
         self.js.push('(');
-        let mut i = 0usize;
-        while i < param_count {
-            if i != 0 {
+        let mut cur = self.ast.node(name_id).next_sibling;
+        let mut first = true;
+        while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
+            if !first {
                 self.js.push_str(", ");
             }
-            let pname = self.functions[id].params[i].name;
-            self.js.push_str(pname);
-            i += 1;
+            first = false;
+            let pname_id = self.ast.node(cur).first_child;
+            self.js.push_str(self.node_text(pname_id));
+            cur = self.ast.node(cur).next_sibling;
         }
-        let body_node = *self.ast.node(body_id);
-        let multiline = has_line_break(self.bytes, body_node.data as usize, body_node.end as usize);
+        while cur != NONE && self.ast.node(cur).kind != NODE_BLOCK {
+            cur = self.ast.node(cur).next_sibling;
+        }
+        let body_node = *self.ast.node(cur);
+        let multiline =
+            checker::has_line_break(self.bytes, body_node.data as usize, body_node.end as usize);
         self.js.push_str(if multiline {
             ") {\n    return "
         } else {
             ") { return "
         });
         let ret_id = body_node.first_child;
-        if ret_id == NONE || self.ast.node(ret_id).kind != NODE_RETURN_STATEMENT {
-            self.unsupported_at(body_node.data, "expected return");
-        }
         let ret_node = *self.ast.node(ret_id);
         let expr_id = ret_node.first_child;
-        if expr_id == NONE {
-            self.unsupported_at(ret_node.data, "newline after return");
+        if ret_node.kind == NODE_RETURN_STATEMENT && expr_id != NONE {
+            self.emit_expr(expr_id);
         }
-        if has_line_break(self.bytes, ret_node.data as usize, self.ast.first_token_start(expr_id) as usize) {
-            self.unsupported_at(ret_node.data, "newline after return");
-        }
-        if ret_node.next_sibling != NONE {
-            self.unsupported_at(self.ast.first_token_start(ret_node.next_sibling), "expected }");
-        }
-        self.scope = Some(id);
-        let value = self.emit_expr(expr_id);
-        self.scope = None;
         self.js.push_str(if multiline { ";\n}\n" } else { "; }\n" });
-        if let Some(want) = self.functions[id].result {
-            self.check(ret_node.data, want, value, 2322);
-        } else {
-            self.functions[id].result = Some(value);
-        }
     }
 
     fn emit_statement(&mut self, stmt_id: u32) {
         let sn = *self.ast.node(stmt_id);
-        if sn.kind == NODE_VARIABLE_STATEMENT {
+        if sn.kind == parser::NODE_VARIABLE_STATEMENT {
             let list_id = sn.first_child;
             let list_node = *self.ast.node(list_id);
             let keyword = if list_node.flags == NODE_FLAG_LET {
@@ -543,112 +163,40 @@ impl<'a> Compiler<'a> {
                 "var"
             };
             let decl_id = list_node.first_child;
-            if decl_id == NONE || self.ast.node(decl_id).next_sibling != NONE {
-                self.unsupported_at(list_node.data, "expected ;");
-            }
-            let decl_node = *self.ast.node(decl_id);
-            if decl_node.kind != NODE_VARIABLE_DECLARATION {
-                self.unsupported_at(list_node.data, "variable declaration");
-            }
-            let name_id = decl_node.first_child;
-            let name = self.node_text(name_id);
-            let name_pos = self.ast.node(name_id).data;
-            let sym_id = self.bound.decl_symbols[decl_id as usize];
-            if sym_id == NONE
-                || self.sym_types[sym_id as usize].is_some()
-                || self.sym_fn_id[sym_id as usize] != NONE
-                || self.bound.symbols[sym_id as usize].decl_count > 1
-            {
-                self.unsupported_at(name_pos, "duplicate declaration");
-            }
-            if let Some(owner_sym) = self.bound.lookup(self.bytes, 0, name.as_bytes()) {
-                if (self.bound.symbols[owner_sym as usize].flags & SYMBOL_FUNCTION) != 0 {
-                    self.unsupported_at(name_pos, "duplicate declaration");
+            if decl_id != NONE && self.ast.node(decl_id).kind == NODE_VARIABLE_DECLARATION {
+                let (name_id, _type_id, init_id) = split_var_decl(self.ast, decl_id);
+                let name = self.node_text(name_id);
+                self.js.push_str(keyword);
+                self.js.push(' ');
+                self.js.push_str(name);
+                self.js.push_str(" = ");
+                if init_id != NONE {
+                    self.emit_expr(init_id);
                 }
+                self.js.push_str(";\n");
             }
-            let mut cur = self.ast.node(name_id).next_sibling;
-            let mut declared: Option<Type> = None;
-            if cur != NONE {
-                // Distinguish optional type annotation from initializer:
-                // VariableDeclaration stores children in order: name, [type], [init].
-                // If there are two remaining children, first is type and second is init.
-                // If there is one remaining child, it's an initializer (only `=` parses after `: type`
-                // so missing initializer is rejected below).
-                let next = self.ast.node(cur).next_sibling;
-                if next != NONE {
-                    declared = Some(self.parse_annotation(cur));
-                    cur = next;
-                } else {
-                    // Check if single remaining child is a type annotation (no initializer).
-                    let ck = self.ast.node(cur).kind;
-                    if ck == parser::NODE_TYPE_REFERENCE
-                        || ck == Kind::StringKeyword as u16
-                        || ck == Kind::NumberKeyword as u16
-                        || ck == Kind::BooleanKeyword as u16
-                        || ck == Kind::AnyKeyword as u16
-                        || ck == Kind::VoidKeyword as u16
-                        || ck == Kind::UnknownKeyword as u16
-                        || ck == Kind::NeverKeyword as u16
-                        || ck == Kind::UndefinedKeyword as u16
-                        || ck == Kind::ObjectKeyword as u16
-                        || ck == Kind::SymbolKeyword as u16
-                        || ck == Kind::BigIntKeyword as u16
-                    {
-                        self.unsupported_at(self.ast.node(cur).end, "expected =");
-                    }
-                }
-            }
-            if cur == NONE {
-                self.unsupported_at(self.ast.node(name_id).end, "expected =");
-            }
-            self.js.push_str(keyword);
-            self.js.push(' ');
-            self.js.push_str(name);
-            self.js.push_str(" = ");
-            let value = self.emit_expr(cur);
-            let ty = declared.unwrap_or(value);
-            self.check(name_pos, ty, value, 2322);
-            self.sym_types[sym_id as usize] = Some(ty);
-            self.js.push_str(";\n");
             return;
         }
         if sn.kind == NODE_EXPRESSION_STATEMENT {
             self.emit_expr(sn.first_child);
             self.js.push_str(";\n");
-            return;
         }
-        self.unsupported_at(self.ast.first_token_start(stmt_id), "expected identifier")
     }
 
-    fn compile(&mut self) -> ExitCode {
-        self.collect_signatures();
+    fn emit_source_file(&mut self) {
         let mut stmt = self.ast.node(self.ast.root).first_child;
-        let mut fn_id = 0usize;
         while stmt != NONE {
             let kind = self.ast.node(stmt).kind;
             if kind == Kind::EndOfFile as u16 {
                 break;
             }
             if kind == NODE_FUNCTION_DECLARATION {
-                self.emit_function(fn_id);
-                fn_id += 1;
+                self.emit_function(stmt);
             } else {
                 self.emit_statement(stmt);
             }
             stmt = self.ast.node(stmt).next_sibling;
         }
-        print!("{}", self.js);
-        self.errors.sort();
-        let mut prev: Option<(usize, usize, u32)> = None;
-        for &(line, column, code) in &self.errors {
-            let entry = (line, column, code);
-            if prev == Some(entry) {
-                continue;
-            }
-            prev = Some(entry);
-            eprintln!("{}:{} TS{}", line, column, code);
-        }
-        ExitCode::from(if self.errors.is_empty() { 0u8 } else { 2u8 })
     }
 }
 
@@ -870,11 +418,189 @@ fn bind_time_bench(source: &str, repeats: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn check_bench(source: &str, repeats: u64) -> ExitCode {
+    let bytes = source.as_bytes();
+    let opts = CheckOptions::check_cli();
+    if repeats == 0 {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bound = binder::bind(source, &ast);
+        let checked = match checker::check(source, &ast, &bound, opts) {
+            Ok(checked) => checked,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        if checked.has_errors() {
+            let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+            checked.format_diagnostics(bytes, true, &mut err_out);
+            eprint!("{}", err_out);
+            return ExitCode::from(2u8);
+        }
+        let mut out = String::with_capacity(bound.symbols.len() * 24);
+        if let Err(msg) = checked.dump(bytes, &ast, &bound, &mut out) {
+            eprintln!("checker error: {}", msg);
+            return ExitCode::FAILURE;
+        }
+        print!("{}", out);
+        return ExitCode::SUCCESS;
+    }
+    let mut total = 0u64;
+    let mut checksum = 0u64;
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    let mut iter = 0u64;
+    while iter < repeats {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bound = binder::bind(source, &ast);
+        let checked = match checker::check(source, &ast, &bound, opts) {
+            Ok(checked) => checked,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        if checked.has_errors() {
+            let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+            checked.format_diagnostics(bytes, true, &mut err_out);
+            eprint!("{}", err_out);
+            return ExitCode::from(2u8);
+        }
+        if let Err(msg) =
+            checked.traverse_checksum(bytes, &ast, &bound, &mut stack, &mut total, &mut checksum)
+        {
+            eprintln!("checker error: {}", msg);
+            return ExitCode::FAILURE;
+        }
+        iter += 1;
+    }
+    println!("{} {}", total, checksum);
+    ExitCode::SUCCESS
+}
+
+fn check_time_bench(source: &str, repeats: u64) -> ExitCode {
+    let bytes = source.as_bytes();
+    let opts = CheckOptions::check_cli();
+    let mut total = 0u64;
+    let mut checksum = 0u64;
+    let mut total_check_ns = 0u64;
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    let mut iter = 0u64;
+    while iter < repeats {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bound = binder::bind(source, &ast);
+        let t0 = Instant::now();
+        let checked_res = checker::check(source, &ast, &bound, opts);
+        let has_diags = match &checked_res {
+            Ok(c) => c.has_errors(),
+            Err(_) => false,
+        };
+        let d = Instant::now().duration_since(t0);
+        let Some(secs_ns) = d.as_secs().checked_mul(1_000_000_000) else {
+            eprintln!("check_ns overflow");
+            return ExitCode::FAILURE;
+        };
+        let Some(iter_ns) = secs_ns.checked_add(d.subsec_nanos() as u64) else {
+            eprintln!("check_ns overflow");
+            return ExitCode::FAILURE;
+        };
+        total_check_ns = match total_check_ns.checked_add(iter_ns) {
+            Some(v) => v,
+            None => {
+                eprintln!("check_ns overflow");
+                return ExitCode::FAILURE;
+            }
+        };
+        let checked = match checked_res {
+            Ok(checked) => checked,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        if has_diags {
+            let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+            checked.format_diagnostics(bytes, true, &mut err_out);
+            eprint!("{}", err_out);
+            return ExitCode::from(2u8);
+        }
+        if let Err(msg) =
+            checked.traverse_checksum(bytes, &ast, &bound, &mut stack, &mut total, &mut checksum)
+        {
+            eprintln!("checker error: {}", msg);
+            return ExitCode::FAILURE;
+        }
+        iter += 1;
+    }
+    if total_check_ns == 0 {
+        eprintln!("check_ns measured 0");
+        return ExitCode::FAILURE;
+    }
+    println!("{} {}", total, checksum);
+    eprintln!("check_ns {}", total_check_ns);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1].as_str() == "--check-time" {
+        let Some(repeats) = parse_repeats(args[3].as_str()) else {
+            eprintln!("{}", USAGE);
+            return ExitCode::FAILURE;
+        };
+        if repeats == 0 {
+            eprintln!("--check-time requires REPEATS >= 1");
+            return ExitCode::FAILURE;
+        }
+        let source = match std::fs::read_to_string(args[2].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return check_time_bench(&source, repeats);
+    }
+    if args.len() == 4 && args[1].as_str() == "--check" {
+        let Some(repeats) = parse_repeats(args[3].as_str()) else {
+            eprintln!("{}", USAGE);
+            return ExitCode::FAILURE;
+        };
+        let source = match std::fs::read_to_string(args[2].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return check_bench(&source, repeats);
+    }
     if args.len() == 4 && args[1].as_str() == "--bind-time" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
-            eprintln!("usage: rts [--parse|--bind|--bind-time] FILE.ts [REPEATS]");
+            eprintln!("{}", USAGE);
             return ExitCode::FAILURE;
         };
         if repeats == 0 {
@@ -892,7 +618,7 @@ fn main() -> ExitCode {
     }
     if args.len() == 4 && args[1].as_str() == "--bind" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
-            eprintln!("usage: rts [--parse|--bind|--bind-time] FILE.ts [REPEATS]");
+            eprintln!("{}", USAGE);
             return ExitCode::FAILURE;
         };
         let source = match std::fs::read_to_string(args[2].as_str()) {
@@ -906,7 +632,7 @@ fn main() -> ExitCode {
     }
     if args.len() == 4 && args[1].as_str() == "--parse" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
-            eprintln!("usage: rts [--parse|--bind|--bind-time] FILE.ts [REPEATS]");
+            eprintln!("{}", USAGE);
             return ExitCode::FAILURE;
         };
         let source = match std::fs::read_to_string(args[2].as_str()) {
@@ -920,7 +646,7 @@ fn main() -> ExitCode {
     }
     if args.len() == 3 {
         let Some(repeats) = parse_repeats(args[2].as_str()) else {
-            eprintln!("usage: rts [--parse|--bind|--bind-time] FILE.ts [REPEATS]");
+            eprintln!("{}", USAGE);
             return ExitCode::FAILURE;
         };
         let source = match std::fs::read_to_string(args[1].as_str()) {
@@ -933,7 +659,7 @@ fn main() -> ExitCode {
         return scan_bench(&source, repeats);
     }
     if args.len() != 2 || !args[1].ends_with(".ts") {
-        eprintln!("usage: rts [--parse|--bind|--bind-time] FILE.ts [REPEATS]");
+        eprintln!("{}", USAGE);
         return ExitCode::FAILURE;
     }
     let source = match std::fs::read_to_string(args[1].as_str()) {
@@ -952,37 +678,26 @@ fn main() -> ExitCode {
         }
     };
     let bound = binder::bind(&source, &ast);
-    let mut errors: Vec<(usize, usize, u32)> = Vec::new();
-    let mut di = 0usize;
-    while di < bound.diagnostics.len() {
-        let d = bound.diagnostics[di];
-        let (line, column) = scanner::line_and_column(bytes, d.start as usize);
-        if d.code == DIAG_DUPLICATE_IDENTIFIER
-            || d.code == DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE
-        {
-            errors.push((line, column, d.code));
-        } else {
-            let reason = if d.code == DIAG_INVALID_USE_IN_STRICT_MODE {
-                "strict mode identifier"
-            } else {
-                "duplicate declaration"
-            };
-            unsupported(line, column, reason);
+    let checked = match checker::check(&source, &ast, &bound, CheckOptions::compiler()) {
+        Ok(checked) => checked,
+        Err(err) => {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            unsupported(line, column, err.reason);
         }
-        di += 1;
-    }
-    let sym_count = bound.symbols.len();
-    let mut compiler = Compiler {
+    };
+    let mut emitter = Emitter {
         source: &source,
         bytes,
-        ast,
-        bound,
-        sym_types: vec![None; sym_count],
-        sym_fn_id: vec![NONE; sym_count],
-        functions: Vec::new(),
-        scope: None,
-        errors,
+        ast: &ast,
         js: String::from("\"use strict\";\n"),
     };
-    compiler.compile()
+    emitter.emit_source_file();
+    print!("{}", emitter.js);
+    if checked.has_errors() {
+        let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+        checked.format_diagnostics(bytes, false, &mut err_out);
+        eprint!("{}", err_out);
+        return ExitCode::from(2u8);
+    }
+    ExitCode::SUCCESS
 }
