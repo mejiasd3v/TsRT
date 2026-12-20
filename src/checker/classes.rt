@@ -337,6 +337,7 @@ impl<'a> Checker<'a> {
             self.collect_callable_parameters(first, None, false)?;
         let mut annotation = NONE;
         let mut result = TY_VOID;
+        let mut predicate = None;
         if current != NONE && self.ast.node(current).kind != NODE_BLOCK {
             if matches!(self.ast.node(current).kind, k if
                 k == Kind::QuestionToken as u16 || k == Kind::ExclamationToken as u16)
@@ -344,7 +345,7 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos: self.ast.node(current).data, reason: "class method modifier" });
             }
             annotation = current;
-            result = self.parse_annotation(current)?;
+            (result, predicate) = self.callable_return_annotation(current, first, param_start)?;
             current = self.ast.node(current).next_sibling;
         }
         if current == NONE {
@@ -368,6 +369,7 @@ impl<'a> Checker<'a> {
             signature_flags,
             ret_type_node: annotation,
             ret_ty: result,
+            predicate,
             body_checked: false,
             has_circular_diag: false,
             default_state: 0,

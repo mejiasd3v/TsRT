@@ -915,6 +915,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_or_predicate(&mut self) -> u32 {
+        if self.token == Kind::AssertsKeyword {
+            let next = self.peek_token_on_same_line();
+            if next == Kind::ThisKeyword || is_binding_identifier_kind(next) && next != Kind::IsKeyword {
+                let pos = self.node_pos();
+                let start = self.token_start();
+                self.require_type_semantics(start, "assertion signature");
+                let modifier = self.parse_token_node();
+                let parameter = self.parse_predicate_parameter();
+                if self.error.is_some() {
+                    return NONE;
+                }
+                self.nodes[modifier as usize].next_sibling = parameter;
+                if self.parse_optional(Kind::IsKeyword) {
+                    let tested_type = self.parse_type();
+                    if self.error.is_some() {
+                        return NONE;
+                    }
+                    self.nodes[parameter as usize].next_sibling = tested_type;
+                }
+                return self.alloc_node(NODE_TYPE_PREDICATE, 0, pos, self.node_pos(), modifier, start);
+            }
+        }
         if (self.token != Kind::ThisKeyword && !is_binding_identifier_kind(self.token))
             || self.peek_token_on_same_line() != Kind::IsKeyword
         {
@@ -922,16 +944,13 @@ impl<'a> Parser<'a> {
         }
         let pos = self.node_pos();
         let start = self.token_start();
-        let parameter = if self.token == Kind::ThisKeyword {
-            self.next_token();
-            self.alloc_node(NODE_THIS_TYPE, 0, pos, self.node_pos(), NONE, start)
-        } else {
-            self.parse_binding_identifier()
-        };
+        let parameter = self.parse_predicate_parameter();
         if self.error.is_some() {
             return NONE;
         }
-        self.require_type_semantics(start, "type predicate");
+        if self.nodes[parameter as usize].kind == NODE_THIS_TYPE {
+            self.require_type_semantics(start, "type predicate");
+        }
         self.next_token(); // is
         let tested_type = self.parse_type();
         if self.error.is_some() {
@@ -939,6 +958,17 @@ impl<'a> Parser<'a> {
         }
         self.nodes[parameter as usize].next_sibling = tested_type;
         self.alloc_node(NODE_TYPE_PREDICATE, 0, pos, self.node_pos(), parameter, start)
+    }
+
+    fn parse_predicate_parameter(&mut self) -> u32 {
+        if self.token == Kind::ThisKeyword {
+            let pos = self.node_pos();
+            let start = self.token_start();
+            self.next_token();
+            self.alloc_node(NODE_THIS_TYPE, 0, pos, self.node_pos(), NONE, start)
+        } else {
+            self.parse_binding_identifier()
+        }
     }
 
     fn parse_type(&mut self) -> u32 {
