@@ -658,6 +658,9 @@ impl<'a> Parser<'a> {
                 if !self.parse_expected(Kind::CommaToken, "expected ,") {
                     return NONE;
                 }
+                if self.parse_optional(Kind::CloseParenToken) {
+                    break;
+                }
             }
         }
 
@@ -804,6 +807,12 @@ impl<'a> Parser<'a> {
                 if self.error.is_some() {
                     return NONE;
                 }
+                if self.token == Kind::AsteriskAsteriskToken {
+                    return self.set_error(
+                        op_start,
+                        "unary expression not allowed on left of **",
+                    );
+                }
                 let end = self.node_pos();
                 self.alloc_node(
                     NODE_PREFIX_UNARY_EXPRESSION,
@@ -857,6 +866,9 @@ impl<'a> Parser<'a> {
                         }
                         if !self.parse_expected(Kind::CommaToken, "expected ,") {
                             return NONE;
+                        }
+                        if self.parse_optional(Kind::CloseParenToken) {
+                            break;
                         }
                     }
                 }
