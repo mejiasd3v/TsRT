@@ -2,14 +2,97 @@
 
 Comparison of the plain skip-trivia TypeScript scanner (`kind`, `start`, `end`
 byte spans; no rescans) across upstream `tsrs`, host `rustc -O`, and native
-Rattle builds. The current confirmed run (`824a006`) is directly below; the
-`b399fc0` packed-keyword run, the `b8b3bc3` span run, the `043e783` dispatch
-run, and Sections 1–3 are preserved as **historical runs** (Sections 1–3 predate
+Rattle builds. The current confirmed run (`58aec19`) is directly below; the
+superseded buggy `824a006` SWAR run (see `*+/` borrow note), the `b399fc0`
+packed-keyword run, the `b8b3bc3` span run, the `043e783` dispatch run, and
+Sections 1–3 are preserved as **historical runs** (Sections 1–3 predate
 `bench/corpus/dispatch_boundaries.ts`, added in `043e783`).
 
 ---
 
-## Current Confirmation — Bounded SWAR Comment Scanning (`824a006`, 64 MiB × 6 workloads)
+## Current Confirmation — Borrow-Free SWAR Comment Scanning (`58aec19`, 64 MiB × 6 workloads)
+
+Supersedes the buggy `824a006` run below. Fixes the confirmed `*+/`
+false-positive block-comment close in `find_block_close` caused by Mycroft
+zero-byte borrowing from `'*'` (`0x2A`) into `'+'` (`0x2B`) in the old
+`swar_eq_mask`.
+
+- **Repo commit**: `58aec19b6d2ded4a1e4f93352fed193169ca5e97` (atop `53c2b3a` / `824a006`; Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `--unproved -O3 --whole-program --no-fallback --threads 2`, `o3_declined_note=none`, `elapsed_s=1.490`)
+- **Fix diff**: `src/scanner.rt` `+8 -3` (exact borrow-free `swar_eq_mask` across all byte-equality and `*/` pair masks; drops unused `SWAR_LO`) and `tests/test_comments.py` `+52` (focused `*+/`, `*++/`, `**+/`, consecutive chain, CRLF/U+2028/U+2029, same-word real `*/`, and unterminated regressions across 8/16-byte alignments).
+- **Benchmark JSON**: `build/bench-comments-fixed.json` (local untracked artifact, `ok=True`, exit status `0`, 64 MiB/run, 2 warmups, 9 trials, **pinned CPU `7`**, `rss_source=c_wait4_shim`, unmodified `bench/bench.py`)
+- **Wall time**: `55.353 s` total benchmark command wall time (`exit_status=0`); sum of timed trials = **`39.649 s`** (6 workloads × 4 engines × 9 trials); `loadavg` `3.24 2.27 2.29` before → `2.09 2.11 2.23` after.
+- **Environment**: `Linux-7.3.6-17-omarchy-x86_64-with-glibc2.44`, `Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz` (z440).
+- **Engines & SHA-256** (prior `b399fc0` builds preserved as `build/rts-o3-pre-comments`, `build/rts-o3-pre-comments.meta`, `build/rts-host-pre-comments`):
+  - **`tsrs`**: `build/tsrs-scan` (`48a83065416f1ab9ec51bdf9fecf3f34e6026e45cb0f7f0d8098cfd5a66722d4`)
+  - **`pre-o3`**: `build/rts-o3-pre-comments` (`5e75c9e361515d811b7e6c801ff9589a9ae76cc26b17209b16daf460fa4aac02`)
+  - **`host`**: `build/rts-host` (`0b4d472702419b18e0643ae956ba3d2c43e5610a86c3ba353b414acc5de131e4`)
+  - **`rts-o3`**: `build/rts-o3` (`8fcc23e87388922ed4ab181f555abad45f4004f8d11c76098d4bfb2496a8d005`)
+
+### Commands
+
+```sh
+./scripts/test-host.sh
+THREADS=2 ./scripts/build-o3.sh
+python3 tests/differential.py --compiler build/rts-o3
+python3 tests/test_comments.py --engine build/rts-o3 --error-ref build/rts-o3-pre-comments
+python3 tests/test_comments.py --engine build/rts-host --error-ref build/rts-host-pre-comments
+python3 tests/test_keywords.py --engine build/rts-o3 --error-ref build/rts-o3-pre-comments
+python3 tests/test_keywords.py --engine build/rts-host --error-ref build/rts-host-pre-comments
+python3 bench/bench.py \
+  --engine tsrs="$PWD/build/tsrs-scan" \
+  --engine pre-o3="$PWD/build/rts-o3-pre-comments" \
+  --engine host="$PWD/build/rts-host" \
+  --engine rts-o3="$PWD/build/rts-o3" \
+  --reference tsrs \
+  --arena-check \
+  --workloads small,medium,large,comment_heavy,identifier_keyword,crlf \
+  --target-mib 64 \
+  --warmups 2 \
+  --trials 9 \
+  --cpu 7 \
+  --json build/bench-comments-fixed.json
+```
+
+### 64 MiB 4-engine results (2 warmups + 9 trials, rotated order, CPU `7`)
+
+| Workload | `tsrs` MiB/s (wall ms) | `pre-o3` MiB/s (wall ms) | `host` MiB/s (wall ms) | **`rts-o3` MiB/s (IQR, wall ms)** | vs `pre-o3` | vs `host` | vs `tsrs` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `small` | 209.9 (304.98) | 355.5 (180.05) | 313.7 (204.06) | **361.3 (1.1, 177.17)** | **1.02x** | **1.15x** | **1.72x** |
+| `medium` | 213.2 (300.27) | 359.9 (177.87) | 317.4 (201.67) | **366.0 (1.4, 174.87)** | **1.02x** | **1.15x** | **1.72x** |
+| `large` | 211.9 (302.05) | 353.0 (181.30) | 313.1 (204.45) | **358.0 (3.0, 178.79)** | **1.01x** | **1.14x** | **1.69x** |
+| `comment_heavy` | 724.8 (88.29) | 713.1 (89.75) | 1781.8 (35.92) | **1993.2 (55.7, 32.11)** | **2.80x** | **1.12x** | **2.75x** |
+| `identifier_keyword` | 257.9 (248.19) | 430.6 (148.67) | 361.1 (177.28) | **430.4 (1.4, 148.73)** | **1.00x** | **1.19x** | **1.67x** |
+| `crlf` | 217.2 (294.71) | 362.4 (176.62) | 321.0 (199.38) | **368.6 (1.2, 173.67)** | **1.02x** | **1.15x** | **1.70x** |
+
+Peak RSS (`rts-o3` vs `host` vs `tsrs`): `small` `0.50 / 2.16 / 2.64` MiB, `medium` `0.88 / 3.25 / 3.77` MiB, `large` `7.88 / 10.25 / 10.71` MiB, `comment_heavy` `1.97 / 3.93 / 4.64` MiB, `identifier_keyword` `1.97 / 3.98 / 4.61` MiB, `crlf` `1.97 / 3.96 / 4.64` MiB.
+
+### Correctness, differential probes & limitations
+
+- `./scripts/test-host.sh` and `python3 tests/differential.py --compiler build/rts-o3`: `Checked 3 unsupported inputs`, `13 fixtures, 0 failures`.
+- 4-way scanner differential (`bench/bench.py`): **PASS (20/20)**.
+- `tests/test_comments.py` (with `--error-ref` against `*-pre-comments`): **PASS (40 checks)** on both `build/rts-o3` and `build/rts-host` (reproduced `*+/` failure on buggy `824a006` before fix: `combined` dump length `164,246` vs TSRS `132,999`).
+- `tests/test_keywords.py` (with `--error-ref` against `*-pre-comments`): **PASS (1,846 cases)** on both `build/rts-o3` and `build/rts-host`.
+- Full-state differential probes vs `b399fc0` (`kind`, `start`, `end`, `full_start`, `flags`, `text`/`error`, post-EOF/error idempotency, `re_scan_greater_than_token`):
+  - `rustc -O`: **PASS (118,059 / 118,059)** — `18,059` explicit adversarial (`*+/`, `*++/`, borrow neighbors across all ASCII `0..=127` and alignments `0..=24`, same-word real `*/`, CRLF/U+2028/U+2029, JSDoc, star runs) + `50,000` fuzz with `*+/` + `50,000` fuzz without `+`.
+  - Native Rattle `-O3`: **PASS (1,734 / 1,734)** — `734` explicit + `1,000` seeded random streams including `*+/`.
+- Arena check (`bench/corpus/arena_alloc.ts`, `r=1 → 100 → 1000`): `tsrs` `2,676 → 2,744 → 2,696 KiB (+20 KiB)`, `pre-o3` `492 → 516 → 516 KiB (+24 KiB)`, `host` `2,236 → 2,188 → 2,268 KiB (+32 KiB)`, `rts-o3` `516 → 516 → 496 KiB (-20 KiB)`.
+- **Scope & limits**:
+  - Borrow-free `swar_eq_mask` adds 1 ALU op per mask; `comment_heavy` shows `IQR = 55.7 MiB/s` on a shared host (`loadavg` `3.24` before → `2.09` after, `schedutil`), still `2.75x` TSRS (`1993.2` vs `724.8` MiB/s) and `2.80x` `pre-o3` (`713.1` MiB/s).
+  - Rattle `-O3` reports `note: rts::scanner::find_block_close stays a call in rts::scanner::impl-Scanner-a::scan_slash_trivia (the MIR optimizer: it recurses, or is too large for this call)`.
+  - `swar_line_hit` stops on `0x0B`/`0x0C` (VT/FF) as harmless false positives; `src/main.rt`'s `advance_line_col` only counts ASCII LF/CR for `token.line`.
+  - Native Rattle build is `--unproved`; `large` skips Python `REPEATS=0` dump re-parse (still checked via `REPEATS=1` and cumulative checksums).
+
+---
+
+## Historical Confirmation — Bounded SWAR Comment Scanning (`824a006`, **SUPERSEDED — `*+/` borrow bug**, 64 MiB × 6 workloads)
+
+> **Known bug (fixed in `58aec19`)**: `824a006`'s Mycroft `swar_eq_mask`
+> borrowed from `'*'` (`0x2A`) into `'+'` (`0x2B`), causing `find_block_close`
+> to falsely treat `*+/` inside a single 8-byte word after a line break as
+> `*/` (reproduced on `/*\n *+/ */z`, `/*\r\n**+/*/x`, `//a\n/* *+/ y */z`;
+> `1,166 / 18,059` explicit and `374 / 50,000` fuzz failures vs `b399fc0`).
+> Measurements below are preserved only as historical context and are
+> superseded by `58aec19` above.
 
 - **Repo commit**: `824a006601a517e28d50bc7e057ea2e87826e842` (atop `3d682e3` / `b399fc0`; Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `--unproved -O3 --whole-program --no-fallback --threads 2`, `o3_declined_note=none`, `elapsed_s=1.507`)
 - **Scanner diff**: `src/scanner.rt` `+321 -33` (`net +288` LOC; zero `unsafe`, bounded `pos <= len - 8` / `pos <= len - 16` word reads, scalar tail for `< 8` bytes).
