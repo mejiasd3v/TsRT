@@ -44,9 +44,12 @@
 //!   - `VariableDeclaration` / `Parameter`: `checker.get_type_of_symbol_exported(symbol)`.
 //!   - `FunctionDeclaration`: return type of the single call signature of the symbol's type.
 //!   Literal types are normalized to their primitive family for observation only:
-//!     1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null.
-//!   Any other type (unions other than `boolean`, objects, enums, symbols, bigints, error
-//!   types, overloaded/zero-signature functions, etc.) fails clearly with exit 1.
+//!     1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null,
+//!     10=object (supported non-generic interfaces/record types/object literals with no call,
+//!     construct, or index signatures), 11=array (`Array<T>` via `is_array_type_exported`).
+//!   Any other type (unions other than `boolean`, intersections, tuples, mapped/class/generic
+//!   objects, functions/constructors, index-signature types, `object` keyword, enums, symbols,
+//!   bigints, error types, overloaded/zero-signature functions, etc.) fails clearly with exit 1.
 //!
 //! Arena safety:
 //!   Each iteration creates a fresh unregistered `Region::new_scratch` entered with
@@ -70,7 +73,7 @@ use rustc_hash::FxHashMap;
 use tsrs_ast::{
     Diagnostic, Kind, Node, SourceFile, SourceFileMetaData, SourceFileParseOptions,
 };
-use tsrs_checker::{Checker, Program, SignatureKind, Type, TypeFlags};
+use tsrs_checker::{Checker, ObjectFlags, Program, SignatureKind, Type, TypeFlags};
 use tsrs_core::arena::Region;
 use tsrs_core::context::Context;
 use tsrs_core::tspath::{ExtensionRewrite, Path};
@@ -101,7 +104,10 @@ interface Boolean {}
 interface Number {}
 interface RegExp {}
 interface IArguments {}
-interface Array<T> {}
+interface Array<T> {
+    length: number;
+    [n: number]: T;
+}
 interface Error {}
 interface ErrorConstructor {
     isError(error: unknown): error is Error;
@@ -501,7 +507,7 @@ fn format_semantic_diagnostics(
     Ok(Some(out))
 }
 
-fn project_type_tag(checker: &Checker, ty: P<Type>) -> Result<u8, String> {
+fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
     let flags = ty.flags();
     if flags.intersects(TypeFlags::Enum | TypeFlags::EnumLiteral) {
         return Err(format!("unsupported enum type projection for {flags:?}"));
@@ -538,6 +544,44 @@ fn project_type_tag(checker: &Checker, ty: P<Type>) -> Result<u8, String> {
     }
     if flags.intersects(TypeFlags::Null) {
         return Ok(9);
+    }
+    if flags == TypeFlags::Object {
+        if checker.is_array_type_exported(ty) {
+            return Ok(11);
+        }
+        let obj_flags = ty.object_flags();
+        let supported_kind = obj_flags.intersects(ObjectFlags::Interface | ObjectFlags::Anonymous);
+        let forbidden = ObjectFlags::Class
+            | ObjectFlags::Reference
+            | ObjectFlags::Tuple
+            | ObjectFlags::Mapped
+            | ObjectFlags::Instantiated
+            | ObjectFlags::EvolvingArray
+            | ObjectFlags::ObjectLiteralPatternWithComputedProperties
+            | ObjectFlags::ReverseMapped
+            | ObjectFlags::JsxAttributes
+            | ObjectFlags::JSLiteral
+            | ObjectFlags::ArrayLiteral
+            | ObjectFlags::ContainsSpread
+            | ObjectFlags::ObjectRestType
+            | ObjectFlags::InstantiationExpressionType
+            | ObjectFlags::SingleSignatureType
+            | ObjectFlags::IsClassInstanceClone;
+        if supported_kind && !obj_flags.intersects(forbidden) {
+            let call_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Call);
+            let ctor_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Construct);
+            let index_infos = checker.get_index_infos_of_type(ty);
+            if call_sigs.is_empty() && ctor_sigs.is_empty() && index_infos.is_empty() {
+                let is_generic_iface = obj_flags.intersects(ObjectFlags::Interface)
+                    && !ty.as_interface_type().type_parameters().is_empty();
+                if !is_generic_iface {
+                    return Ok(10);
+                }
+            }
+        }
+        return Err(format!(
+            "unsupported object type projection for {flags:?} ({obj_flags:?})"
+        ));
     }
     if flags.intersects(TypeFlags::Union) && !flags.intersects(TypeFlags::Intersection) {
         if ty == checker.boolean_type {

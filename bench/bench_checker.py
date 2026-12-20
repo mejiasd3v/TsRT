@@ -42,12 +42,16 @@ if str(BENCH_DIR) not in sys.path:
 import bench as sb  # noqa: E402
 import bench_binder as bb  # noqa: E402
 import bench_parser as bp  # noqa: E402
+import structural_workloads as sw  # noqa: E402
 
 CHECKER_CORPUS_DIR = BENCH_DIR / "checker-corpus"
 VALID_CORPUS_DIR = CHECKER_CORPUS_DIR / "valid"
 ERRORS_CORPUS_DIR = CHECKER_CORPUS_DIR / "errors"
 MANIFEST_PATH = CHECKER_CORPUS_DIR / "manifest.json"
 DEFAULT_WORKLOAD_DIR = sb.REPO_ROOT / "build" / "checker-harness" / "workloads"
+DEFAULT_STRUCTURAL_WORKLOAD_DIR = (
+    sb.REPO_ROOT / "build" / "checker-harness" / "structural-workloads"
+)
 
 ALL_WORKLOADS = (
     "typed_decls",
@@ -61,7 +65,7 @@ NUM_FIELDS = 4
 VALID_DECL_KINDS = frozenset(
     (bb.KIND_PARAMETER, bb.KIND_VARIABLE_DECLARATION, bb.KIND_FUNCTION_DECLARATION)
 )
-VALID_TYPE_TAGS = frozenset(range(1, 10))
+VALID_TYPE_TAGS = frozenset(range(1, 12))
 TYPE_TAG_NAMES = {
     1: "number",
     2: "string",
@@ -72,6 +76,8 @@ TYPE_TAG_NAMES = {
     7: "never",
     8: "unknown",
     9: "null",
+    10: "object",
+    11: "array",
 }
 
 CHECK_DIAG_RE = re.compile(r"^TS([0-9]+) ([1-9][0-9]*) ([1-9][0-9]*)$")
@@ -165,7 +171,7 @@ def parse_check_dump(
             )
         if type_tag not in VALID_TYPE_TAGS:
             raise ValueError(
-                f"check dump line {lineno}: invalid type_tag {type_tag} (expected 1..9)"
+                f"check dump line {lineno}: invalid type_tag {type_tag} (expected 1..11)"
             )
         ident = bb.strip_leading_trivia(src_bytes, name_pos, name_end)
         if not ident:
@@ -432,11 +438,16 @@ def generate_workload_bytes(profile: str) -> bytes:
     return b"".join(chunks)
 
 
-def ensure_workloads(workload_dir: Path, names: list[str]) -> list[tuple[str, Path, int, str]]:
+def ensure_workloads(
+    workload_dir: Path, names: list[str], suite: str = "legacy"
+) -> list[tuple[str, Path, int, str]]:
     workload_dir.mkdir(parents=True, exist_ok=True)
     result: list[tuple[str, Path, int, str]] = []
     for name in names:
-        data = generate_workload_bytes(name)
+        if suite == "structural":
+            data = sw.generate_structural_workload_bytes(name)
+        else:
+            data = generate_workload_bytes(name)
         path = workload_dir / f"{name}.ts"
         digest = hashlib.sha256(data).hexdigest()
         if not path.is_file() or sb.sha256_file(path) != digest:
@@ -1527,7 +1538,7 @@ def run_self_test() -> int:
         (b"261 -5 7 1\n", False),  # negative
         (b"999 5 7 1\n", False),  # bad decl kind
         (b"261 5 7 0\n", False),  # tag 0
-        (b"261 5 7 10\n", False),  # tag 10
+        (b"261 5 7 12\n", False),  # tag 12 (outside 1..11)
         (b"261 8 7 1\n", False),  # inverted span
         (b"261 5 999 1\n", False),  # OOB span
     ]
@@ -1538,6 +1549,10 @@ def run_self_test() -> int:
         except ValueError:
             pass
     assert parse_check_dump(b"", b"", allow_empty=True) == []
+    assert parse_check_dump(b"261 5 7 10\n261 5 7 11\n", src) == [
+        (261, 5, 7, 10),
+        (261, 5, 7, 11),
+    ]
 
     # 3. --check-time stderr parser.
     assert parse_check_ns(b"check_ns 12345\n", 20000) == 12345
@@ -1594,17 +1609,23 @@ def run_self_test() -> int:
         assert p.is_file(), f"missing manifest fixture file: {p}"
         parse_check_dump(format_rows(exp_rows), p.read_bytes())
 
-    # 6. Workload generators deterministic, ASCII, LF-only, >= 256 KiB.
+    # 6. Workload generators deterministic, ASCII, LF-only, expected sizes.
     for name in ALL_WORKLOADS:
         w1 = generate_workload_bytes(name)
         w2 = generate_workload_bytes(name)
         assert w1 == w2 and len(w1) >= 256 * 1024
         assert b"\r" not in w1
         w1.decode("ascii")
+    for name in sw.STRUCTURAL_WORKLOADS:
+        w1 = sw.generate_structural_workload_bytes(name)
+        w2 = sw.generate_structural_workload_bytes(name)
+        assert w1 == w2 and len(w1) >= sw.STRUCTURAL_SIZES[name]
+        assert b"\r" not in w1
+        w1.decode("ascii")
 
     print(
-        f"Self-test PASS ({len(ALL_WORKLOADS)} workload generators, "
-        f"manifest rows, validators, checksums, --check-time parser)"
+        f"Self-test PASS ({len(ALL_WORKLOADS)} legacy + {len(sw.STRUCTURAL_WORKLOADS)} structural "
+        f"workload generators, manifest rows, validators, checksums, --check-time parser)"
     )
     return 0
 
@@ -1656,11 +1677,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-mutations", action="store_true", help="Skip negative mutation checks")
     p.add_argument("--extra-corpus", action="append", default=[], help="Extra valid .ts file for diff check")
     p.add_argument(
-        "--workloads",
-        default=",".join(ALL_WORKLOADS),
-        help=f"Comma-separated workload profiles (default: {','.join(ALL_WORKLOADS)})",
+        "--suite",
+        choices=("legacy", "structural"),
+        default="legacy",
+        help="Workload suite: 'legacy' (default, unchanged) or 'structural' (interfaces/aliases/objects/arrays/indexing)",
     )
-    p.add_argument("--workload-dir", default=str(DEFAULT_WORKLOAD_DIR), help="Directory for generated workloads")
+    p.add_argument(
+        "--workloads",
+        default=None,
+        help=(
+            f"Comma-separated workload profiles "
+            f"(default: {','.join(ALL_WORKLOADS)} for legacy, "
+            f"{','.join(sw.STRUCTURAL_WORKLOADS)} for structural)"
+        ),
+    )
+    p.add_argument(
+        "--workload-dir",
+        default=None,
+        help="Directory for generated workloads (default depends on --suite)",
+    )
     p.add_argument(
         "--target-mib",
         type=float,
@@ -1729,14 +1764,22 @@ def main() -> int:
     if args.target_mib <= 0 or args.verify_dump_max_mib < 0 or args.min_wall_ms <= 0:
         raise SystemExit("error: --target-mib and --min-wall-ms must be > 0 and --verify-dump-max-mib >= 0")
 
-    workload_names = [w.strip() for w in args.workloads.split(",") if w.strip()]
-    unknown = [w for w in workload_names if w not in ALL_WORKLOADS]
+    suite_workloads = sw.STRUCTURAL_WORKLOADS if args.suite == "structural" else ALL_WORKLOADS
+    default_workload_dir = (
+        DEFAULT_STRUCTURAL_WORKLOAD_DIR if args.suite == "structural" else DEFAULT_WORKLOAD_DIR
+    )
+    raw_workloads = ",".join(suite_workloads) if args.workloads is None else args.workloads
+    workload_names = [w.strip() for w in raw_workloads.split(",") if w.strip()]
+    unknown = [w for w in workload_names if w not in suite_workloads]
     if unknown:
-        raise SystemExit(f"error: unknown workload(s): {unknown}; valid: {list(ALL_WORKLOADS)}")
+        raise SystemExit(
+            f"error: unknown workload(s) for suite {args.suite!r}: {unknown}; valid: {list(suite_workloads)}"
+        )
 
     manifest = load_manifest()
     overall_ok = True
     json_data: dict[str, Any] = {
+        "suite": args.suite,
         "mode": "check_time" if args.check_time else "check",
         "env": {
             "platform": platform.platform(),
@@ -1750,7 +1793,12 @@ def main() -> int:
 
     workloads: list[tuple[str, Path, int, str]] = []
     if not args.diff_only or args.verify_tsc or args.tsc_only or not args.skip_mutations:
-        workloads = ensure_workloads(Path(args.workload_dir).expanduser(), workload_names)
+        wl_dir = (
+            Path(args.workload_dir).expanduser()
+            if args.workload_dir is not None
+            else default_workload_dir
+        )
+        workloads = ensure_workloads(wl_dir, workload_names, suite=args.suite)
 
     if args.verify_tsc or args.tsc_only:
         tsc_items = _collect_tsc_items(args, manifest, workloads)
