@@ -13,7 +13,8 @@
     "10": "object",
     "11": "array",
     "12": "union",
-    "13": "type parameter"
+    "13": "type parameter",
+    "14": "tuple"
   },
   "valid": {
     "annotations_and_inference.ts": {
@@ -120,6 +121,23 @@
         [261, 234, 238, 1]
       ]
     },
+    "members_observations.ts": {
+      "suite": "members",
+      "note": "specialized inherited method, inferred tuple result, positional reads, and empty tuple length",
+      "expected_rows": [
+        [263, 175, 180, 14],
+        [170, 181, 187, 10],
+        [261, 217, 223, 14],
+        [261, 262, 268, 2],
+        [261, 301, 307, 1],
+        [263, 357, 365, 2],
+        [170, 366, 372, 10],
+        [261, 405, 411, 14],
+        [261, 437, 445, 2],
+        [261, 485, 491, 14],
+        [261, 507, 519, 1]
+      ]
+    },
     "recursion_and_forward_chain.ts": {
       "note": "bare direct self-call infers never (tag 7), downstream never propagation, forward unannotated call with 2-hop inference chain",
       "expected_rows": [
@@ -203,6 +221,11 @@
     "interface_extends.errors.ts": {
       "tsc_diags": ["TS2430 5 11", "TS2741 14 7", "TS2310 15 11", "TS2304 18 31", "TS2312 22 30", "TS2339 25 34"],
       "note": "incompatible property override (TS2430), missing inherited forward property (TS2741), self base cycle (TS2310), unknown base (TS2304), non-object base (TS2312), and missing member read (TS2339)"
+    },
+    "members_observations.errors.ts": {
+      "suite": "members",
+      "tsc_diags": ["TS2322 4 27", "TS2322 5 7", "TS2345 7 34", "TS2322 9 11", "TS2493 10 25", "TS2322 11 11", "TS2322 12 5"],
+      "note": "wrong tuple element and length, wrong inherited method argument, out-of-bounds index, and wrong assignments and return using specialized types"
     },
     "missing_names_and_params.errors.ts": {
       "tsc_diags": ["TS2304 1 11", "TS2304 2 11", "TS2304 3 45", "TS7006 4 18", "TS2349 6 1"],

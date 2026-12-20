@@ -16,8 +16,8 @@
 //! `tsrs_binder::bind_source_file`, with no type checker.
 //!
 //! Covered declarations: named `FunctionDeclaration`, `Parameter`, and `VariableDeclaration`
-//! nodes in AST preorder (`Node::for_each_child_static`). Declarations with binding-pattern names
-//! (`ObjectBindingPattern` / `ArrayBindingPattern`) or missing names are skipped.
+//! nodes in AST preorder (`Node::for_each_child_static`). Method signature parameters, declarations
+//! with binding-pattern names (`ObjectBindingPattern` / `ArrayBindingPattern`), and missing names are skipped.
 //!
 //! Arena safety: each iteration runs inside a fresh unregistered `Region::new_scratch` entered
 //! with `Region::enter()` (NOT `enter_scratch()`, matching `bench/tsrs_parse.rs` so the
@@ -231,6 +231,10 @@ fn extract_row(
     let decl_kind = node.kind();
     let owner = match decl_kind {
         Kind::FunctionDeclaration => block_scope_container,
+        // Signature parameters bind only within the type member.
+        Kind::Parameter if container.is_some_and(|owner| owner.kind() == Kind::MethodSignature) => {
+            return Ok(None);
+        }
         Kind::Parameter => container,
         Kind::VariableDeclaration => {
             if tsrs_ast::is_block_or_catch_scoped(node) {

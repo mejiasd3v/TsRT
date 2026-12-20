@@ -43,6 +43,7 @@ import bench as sb  # noqa: E402
 import bench_binder as bb  # noqa: E402
 import bench_parser as bp  # noqa: E402
 import combined_workloads as cw  # noqa: E402
+import members_workloads as mw  # noqa: E402
 import structural_workloads as sw  # noqa: E402
 
 CHECKER_CORPUS_DIR = BENCH_DIR / "checker-corpus"
@@ -54,6 +55,7 @@ DEFAULT_STRUCTURAL_WORKLOAD_DIR = (
     sb.REPO_ROOT / "build" / "checker-harness" / "structural-workloads"
 )
 DEFAULT_COMBINED_WORKLOAD_DIR = DEFAULT_WORKLOAD_DIR.parent / "combined-workloads"
+DEFAULT_MEMBERS_WORKLOAD_DIR = DEFAULT_WORKLOAD_DIR.parent / "members-workloads"
 
 ALL_WORKLOADS = (
     "typed_decls",
@@ -81,6 +83,7 @@ TYPE_TAG_NAMES = {
     11: "array",
     12: "union",
     13: "type parameter",
+    14: "tuple",
 }
 
 CHECK_DIAG_RE = re.compile(r"^TS([0-9]+) ([1-9][0-9]*) ([1-9][0-9]*)$")
@@ -451,6 +454,8 @@ def ensure_workloads(
             data = sw.generate_structural_workload_bytes(name)
         elif suite == "combined":
             data = cw.generate_workload_bytes(name)
+        elif suite == "members":
+            data = mw.generate_workload_bytes(name)
         else:
             data = generate_workload_bytes(name)
         path = workload_dir / f"{name}.ts"
@@ -781,13 +786,16 @@ def run_mutations(
         # 3. Tail-of-file mutation on each generated workload (defeats early-stop/skipping).
         for wname, wpath, _wsize, _wsha in workloads:
             base = wpath.read_bytes()
-            if suite == "combined":
+            tail_col = 7
+            if suite == "members":
+                mutated, tail_line, tail_col = mw.mutate_tail(wname, base)
+            elif suite == "combined":
                 mutated, tail_line = cw.mutate_tail(base)
             else:
                 sep = b"" if base.endswith(b"\n") else b"\n"
                 mutated = base + sep + b'const _mut_tail_bad: number = "tail";\n'
                 tail_line = mutated.count(b"\n")
-            want_diags = [f"TS2322 {tail_line} 7"]
+            want_diags = [f"TS2322 {tail_line} {tail_col}"]
             p = tmp / f"mut_tail_{wname}.ts"
             p.write_bytes(mutated)
             case_ok = True
@@ -1551,7 +1559,7 @@ def run_self_test() -> int:
         (b"261 -5 7 1\n", False),  # negative
         (b"999 5 7 1\n", False),  # bad decl kind
         (b"261 5 7 0\n", False),  # tag 0
-        (b"261 5 7 14\n", False),  # unknown tag
+        (b"261 5 7 15\n", False),  # unknown tag
         (b"261 8 7 1\n", False),  # inverted span
         (b"261 5 999 1\n", False),  # OOB span
     ]
@@ -1562,11 +1570,12 @@ def run_self_test() -> int:
         except ValueError:
             pass
     assert parse_check_dump(b"", b"", allow_empty=True) == []
-    assert parse_check_dump(b"261 5 7 10\n261 5 7 11\n261 5 7 12\n261 5 7 13\n", src) == [
+    assert parse_check_dump(b"261 5 7 10\n261 5 7 11\n261 5 7 12\n261 5 7 13\n261 5 7 14\n", src) == [
         (261, 5, 7, 10),
         (261, 5, 7, 11),
         (261, 5, 7, 12),
         (261, 5, 7, 13),
+        (261, 5, 7, 14),
     ]
 
     # 3. --check-time stderr parser.
@@ -1694,9 +1703,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--extra-corpus", action="append", default=[], help="Extra valid .ts file for diff check")
     p.add_argument(
         "--suite",
-        choices=("legacy", "structural", "combined"),
+        choices=("legacy", "structural", "combined", "members"),
         default="legacy",
-        help="Workload suite (combined covers unions, optional members, narrowing, and generics)",
+        help="Workload suite (members covers tuples, methods, and generic interface bases)",
     )
     p.add_argument(
         "--workloads",
@@ -1705,7 +1714,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"Comma-separated workload profiles "
             f"(default: {','.join(ALL_WORKLOADS)} for legacy, "
             f"{','.join(sw.STRUCTURAL_WORKLOADS)} for structural, "
-            f"{','.join(cw.COMBINED_WORKLOADS)} for combined)"
+            f"{','.join(cw.COMBINED_WORKLOADS)} for combined, "
+            f"{','.join(mw.MEMBERS_WORKLOADS)} for members)"
         ),
     )
     p.add_argument(
@@ -1787,8 +1797,10 @@ def main() -> int:
         "legacy": (ALL_WORKLOADS, DEFAULT_WORKLOAD_DIR),
         "structural": (sw.STRUCTURAL_WORKLOADS, DEFAULT_STRUCTURAL_WORKLOAD_DIR),
         "combined": (cw.COMBINED_WORKLOADS, DEFAULT_COMBINED_WORKLOAD_DIR),
+        "members": (mw.MEMBERS_WORKLOADS, DEFAULT_MEMBERS_WORKLOAD_DIR),
     }[args.suite]
-    args.verify_tsc = args.verify_tsc or args.suite == "combined"
+    gate_workloads = args.suite in ("combined", "members")
+    args.verify_tsc = args.verify_tsc or gate_workloads
     raw_workloads = ",".join(suite_workloads) if args.workloads is None else args.workloads
     workload_names = [w.strip() for w in raw_workloads.split(",") if w.strip()]
     unknown = [w for w in workload_names if w not in suite_workloads]
@@ -1864,7 +1876,7 @@ def main() -> int:
 
         if not args.bench_only:
             valid_entries = collect_valid_entries(args, manifest)
-            if args.suite == "combined":
+            if gate_workloads:
                 valid_entries.extend((path, "workload", False, None) for _, path, _, _ in workloads)
             error_entries = collect_error_entries(args, manifest)
             invalid_files = (
@@ -1897,7 +1909,7 @@ def main() -> int:
                 overall_ok = overall_ok and mut_ok
                 json_data["mutations"] = mut_report
 
-        if not args.diff_only and (args.suite != "combined" or overall_ok):
+        if not args.diff_only and (not gate_workloads or overall_ok):
             bench_ok, bench_report = run_benchmarks(
                 launcher, engines, ref_engine, workloads, args
             )

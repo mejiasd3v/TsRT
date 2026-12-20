@@ -70,6 +70,7 @@ import bench_binder as bb  # noqa: E402
 import bench_checker as bc  # noqa: E402
 import bench_parser as bp  # noqa: E402
 import combined_workloads as cw  # noqa: E402
+import members_workloads as mw  # noqa: E402
 import structural_workloads as sw  # noqa: E402
 
 EMITTER_CORPUS_DIR = BENCH_DIR / "emitter-corpus"
@@ -81,6 +82,7 @@ DEFAULT_STRUCTURAL_WORKLOAD_DIR = (
     sb.REPO_ROOT / "build" / "emitter-harness" / "structural-workloads"
 )
 DEFAULT_COMBINED_WORKLOAD_DIR = DEFAULT_WORKLOAD_DIR.parent / "combined-workloads"
+DEFAULT_MEMBERS_WORKLOAD_DIR = DEFAULT_WORKLOAD_DIR.parent / "members-workloads"
 
 # Exact strict flags matching tests/differential.py (bb.TSC_FLAGS without --noEmit).
 TSC_EMIT_FLAGS: tuple[str, ...] = tuple(f for f in bb.TSC_FLAGS if f != "--noEmit")
@@ -430,6 +432,8 @@ def ensure_workloads(
             data = sw.generate_structural_workload_bytes(name)
         elif suite == "combined":
             data = cw.generate_workload_bytes(name)
+        elif suite == "members":
+            data = mw.generate_workload_bytes(name)
         else:
             data = generate_workload_bytes(name)
         path = workload_dir / f"{name}.ts"
@@ -1574,9 +1578,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--extra-corpus", action="append", default=[], help="Extra valid .ts file for diff check")
     p.add_argument(
         "--suite",
-        choices=("legacy", "structural", "combined"),
+        choices=("legacy", "structural", "combined", "members"),
         default="legacy",
-        help="Workload suite (combined covers unions, optional members, narrowing, and generics)",
+        help="Workload suite (members covers tuples, methods, and generic interface bases)",
     )
     p.add_argument(
         "--workloads",
@@ -1585,7 +1589,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"Comma-separated workload profiles "
             f"(default: {','.join(ALL_WORKLOADS)} for legacy, "
             f"{','.join(sw.STRUCTURAL_WORKLOADS)} for structural, "
-            f"{','.join(cw.COMBINED_WORKLOADS)} for combined)"
+            f"{','.join(cw.COMBINED_WORKLOADS)} for combined, "
+            f"{','.join(mw.MEMBERS_WORKLOADS)} for members)"
         ),
     )
     p.add_argument(
@@ -1630,7 +1635,9 @@ def main() -> int:
         "legacy": (ALL_WORKLOADS, DEFAULT_WORKLOAD_DIR),
         "structural": (sw.STRUCTURAL_WORKLOADS, DEFAULT_STRUCTURAL_WORKLOAD_DIR),
         "combined": (cw.COMBINED_WORKLOADS, DEFAULT_COMBINED_WORKLOAD_DIR),
+        "members": (mw.MEMBERS_WORKLOADS, DEFAULT_MEMBERS_WORKLOAD_DIR),
     }[args.suite]
+    gate_workloads = args.suite in ("combined", "members")
     raw_workloads = ",".join(suite_workloads) if args.workloads is None else args.workloads
     workload_names = [w.strip() for w in raw_workloads.split(",") if w.strip()]
     unknown = [w for w in workload_names if w not in suite_workloads]
@@ -1664,7 +1671,7 @@ def main() -> int:
     valid_entries = collect_valid_entries(args, manifest)
     error_entries = collect_error_entries(args, manifest)
     workloads: list[tuple[str, Path, int, str]] = []
-    if args.tsc_only or not args.diff_only or args.suite == "combined":
+    if args.tsc_only or not args.diff_only or gate_workloads:
         wl_dir = (
             Path(args.workload_dir).expanduser()
             if args.workload_dir is not None
@@ -1721,13 +1728,18 @@ def main() -> int:
             )
 
         if not args.bench_only:
-            if args.suite == "combined":
+            if gate_workloads:
                 for name, path, _, _ in workloads:
-                    valid_entries.append((path, "workload", "combined"))
-                    mutated, line = cw.mutate_tail(path.read_bytes())
+                    valid_entries.append((path, "workload", args.suite))
+                    source = path.read_bytes()
+                    if args.suite == "members":
+                        mutated, line, col = mw.mutate_tail(name, source)
+                    else:
+                        mutated, line = cw.mutate_tail(source)
+                        col = 7
                     tail = Path(tmp_s) / f"tail_{name}.ts"
                     tail.write_bytes(mutated)
-                    error_entries.append((tail, "workload_error", "combined", [f"{line}:7 TS2322"], None))
+                    error_entries.append((tail, "workload_error", args.suite, [f"{line}:{col} TS2322"], None))
             invalid_files = (
                 []
                 if args.skip_invalid or not bp.INVALID_CORPUS_DIR.is_dir()
@@ -1744,7 +1756,7 @@ def main() -> int:
             overall_ok = overall_ok and diff_ok
             json_data["differential"] = diff_report
 
-        if not args.diff_only and (args.suite != "combined" or overall_ok):
+        if not args.diff_only and (not gate_workloads or overall_ok):
             if bench_mode in ("wall", "both"):
                 w_ok, w_rep = run_benchmark_wall_oneshot(launcher, engines, ref_engine, workloads, args)
                 overall_ok = overall_ok and w_ok

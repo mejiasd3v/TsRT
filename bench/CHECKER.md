@@ -38,8 +38,9 @@ build/rts-host --check FILE.ts REPEATS
     normalized to their primitive family:
     `1=number`, `2=string`, `3=boolean`, `4=void`, `5=any`, `6=undefined`,
     `7=never`, `8=unknown`, `9=null`, `10=object`, `11=array`, `12=union`,
-    `13=type parameter`. Boolean remains tag `3`. Instantiated interface
-    records use tag `10`.
+    `13=type parameter`, `14=fixed mutable tuple`. Boolean remains tag `3`.
+    Instantiated interface records and objects with methods use tag `10`.
+    Type-only method signature parameters have no declaration rows.
 - Positive `REPEATS` reads `FILE.ts` once; each iteration performs an
   independent fresh parse + bind + full-source check + observe/verify/checksum
   + drop. Checksum starts at `0u64` once and applies wrapping

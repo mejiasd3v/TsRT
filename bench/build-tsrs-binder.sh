@@ -3,6 +3,8 @@
 # Generates an isolated standalone crate under gitignored build/binder-ref/ so .tools/tsrs
 # is never written to, while linking the exact pinned tsrs_core/tsrs_ast/tsrs_parser/tsrs_binder
 # crates plus mimalloc-safe with the same release profile as upstream .tools/tsrs/Cargo.toml.
+# Seeds Cargo.lock from the pinned checkout. Override TSRS_BIND_REF_DIR and
+# TSRS_BIND_OUT_BIN to stage a private build before installing a verified driver.
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -10,9 +12,9 @@ export PATH="$HOME/.cargo/bin:$PATH"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TSRS_DIR="$REPO_ROOT/.tools/tsrs"
 TSRS_PIN="9551cbe0ec390411cd563b46068ea008ab336dfb"
-REF_DIR="$REPO_ROOT/build/binder-ref"
+REF_DIR="${TSRS_BIND_REF_DIR:-$REPO_ROOT/build/binder-ref}"
 TARGET_DIR="$REF_DIR/target"
-OUT_BIN="$REPO_ROOT/build/tsrs-bind"
+OUT_BIN="${TSRS_BIND_OUT_BIN:-$REPO_ROOT/build/tsrs-bind}"
 
 if [[ ! -d "$TSRS_DIR/.git" ]]; then
     echo "error: missing upstream clone at $TSRS_DIR" >&2
@@ -57,6 +59,7 @@ panic = "unwind"
 EOF
 
 cp "$REPO_ROOT/bench/tsrs_bind.rs" "$REF_DIR/src/main.rs"
+cp "$TSRS_DIR/Cargo.lock" "$REF_DIR/Cargo.lock"
 
 cargo build \
     --release \

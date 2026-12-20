@@ -40,15 +40,16 @@
 //!
 //! Type observation (normal mode & checksum):
 //!   Covers named `FunctionDeclaration`, `Parameter`, and `VariableDeclaration` nodes in AST
-//!   preorder (`Node::for_each_child_static`), skipping binding-pattern or missing names.
+//!   preorder (`Node::for_each_child_static`), skipping method signature parameters,
+//!   binding-pattern names, and missing names.
 //!   - `VariableDeclaration` / `Parameter`: `checker.get_type_of_symbol_exported(symbol)`.
 //!   - `FunctionDeclaration`: return type of the single call signature of the symbol's type.
 //!   Literal types are normalized to their primitive family for observation only:
 //!     1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null,
 //!     10=object (record types, including instantiated interfaces, with no call, construct,
 //!     or index signatures), 11=array (`Array<T>` via `is_array_type_exported`),
-//!     12=union (other than `boolean`), 13=type parameter.
-//!   Any other type (intersections, tuples, mapped/class types, functions/constructors,
+//!     12=union (other than `boolean`), 13=type parameter, 14=fixed mutable tuple.
+//!   Any other type (intersections, optional/rest/readonly tuples, mapped/class types, functions/constructors,
 //!   index-signature types, `object` keyword, enums, symbols,
 //!   bigints, error types, overloaded/zero-signature functions, etc.) fails clearly with exit 1.
 //!
@@ -74,7 +75,7 @@ use rustc_hash::FxHashMap;
 use tsrs_ast::{
     Diagnostic, Kind, Node, SourceFile, SourceFileMetaData, SourceFileParseOptions,
 };
-use tsrs_checker::{Checker, ObjectFlags, Program, SignatureKind, Type, TypeFlags};
+use tsrs_checker::{Checker, ElementFlags, ObjectFlags, Program, SignatureKind, Type, TypeFlags};
 use tsrs_core::arena::Region;
 use tsrs_core::context::Context;
 use tsrs_core::tspath::{ExtensionRewrite, Path};
@@ -555,6 +556,13 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
         return Ok(13);
     }
     if flags == TypeFlags::Object {
+        if ty.is_tuple_type() {
+            let tuple = ty.target().unwrap().as_tuple_type();
+            if tuple.is_readonly() || tuple.combined_flags().intersects(ElementFlags::NonRequired) {
+                return Err("unsupported readonly or variable-length tuple projection".to_string());
+            }
+            return Ok(14);
+        }
         if checker.is_array_type_exported(ty) {
             return Ok(11);
         }
@@ -565,7 +573,11 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
                     && target.object_flags().contains(ObjectFlags::Interface)
                     && !target.object_flags().intersects(ObjectFlags::Class | ObjectFlags::Tuple)
             });
-        let is_record = obj_flags.intersects(ObjectFlags::Interface | ObjectFlags::Anonymous)
+        // A nongeneric interface extending a generic base can be its own
+        // reference target. Its synthesized `this` is not a type argument.
+        let is_nongeneric_interface = obj_flags.contains(ObjectFlags::Interface)
+            && ty.as_interface_type().type_parameters().is_empty();
+        let is_record = obj_flags.contains(ObjectFlags::Anonymous)
             && !obj_flags.contains(ObjectFlags::Reference);
         let forbidden = ObjectFlags::Class
             | ObjectFlags::Tuple
@@ -582,16 +594,14 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
             | ObjectFlags::InstantiationExpressionType
             | ObjectFlags::SingleSignatureType
             | ObjectFlags::IsClassInstanceClone;
-        if (is_interface_instance || is_record) && !obj_flags.intersects(forbidden) {
+        if (is_interface_instance || is_nongeneric_interface || is_record)
+            && !obj_flags.intersects(forbidden)
+        {
             let call_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Call);
             let ctor_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Construct);
             let index_infos = checker.get_index_infos_of_type(ty);
             if call_sigs.is_empty() && ctor_sigs.is_empty() && index_infos.is_empty() {
-                let is_generic_iface = obj_flags.intersects(ObjectFlags::Interface)
-                    && !ty.as_interface_type().type_parameters().is_empty();
-                if !is_generic_iface {
-                    return Ok(10);
-                }
+                return Ok(10);
             }
         }
         return Err(format!(
@@ -625,6 +635,11 @@ fn extract_row(checker: &mut Checker, node: P<Node>) -> Result<Option<CheckRow>,
     match decl_kind {
         Kind::FunctionDeclaration | Kind::Parameter | Kind::VariableDeclaration => {}
         _ => return Ok(None),
+    }
+    if decl_kind == Kind::Parameter
+        && node.parent().is_some_and(|parent| parent.kind() == Kind::MethodSignature)
+    {
+        return Ok(None);
     }
 
     let Some(name_node) = node.name() else {
