@@ -2,202 +2,20 @@
 
 mod binder;
 mod checker;
+mod emitter;
 mod parser;
 mod scanner;
 
-use checker::{split_var_decl, CheckOptions};
-use parser::{
-    Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EXPRESSION_STATEMENT,
-    NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_PARAMETER,
-    NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION,
-    NODE_RETURN_STATEMENT, NODE_VARIABLE_DECLARATION, NONE,
-};
+use checker::CheckOptions;
 use scanner::{Kind, Scanner};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time] FILE.ts [REPEATS]";
+const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time|--emit|--emit-time] FILE.ts [REPEATS]";
 
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
     std::process::exit(1)
-}
-
-struct Emitter<'a> {
-    source: &'a str,
-    bytes: &'a [u8],
-    ast: &'a Ast,
-    js: String,
-}
-
-impl<'a> Emitter<'a> {
-    fn node_text(&self, id: u32) -> &'a str {
-        self.ast.text(self.source, id)
-    }
-
-    fn emit_call(&mut self, callee_id: u32, first_arg: u32) {
-        let callee_node = self.ast.node(callee_id);
-        if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            self.js.push_str("Error.isError");
-        } else {
-            self.js.push_str(self.node_text(callee_id));
-        }
-        self.js.push('(');
-        let mut cur = first_arg;
-        let mut first = true;
-        while cur != NONE {
-            if !first {
-                self.js.push_str(", ");
-            }
-            first = false;
-            self.emit_expr(cur);
-            cur = self.ast.node(cur).next_sibling;
-        }
-        self.js.push(')');
-    }
-
-    fn emit_expr(&mut self, id: u32) {
-        let n = *self.ast.node(id);
-        if n.kind == NODE_PARENTHESIZED_EXPRESSION {
-            self.js.push('(');
-            self.emit_expr(n.first_child);
-            self.js.push(')');
-            return;
-        }
-        if n.kind == NODE_PREFIX_UNARY_EXPRESSION {
-            let op_kind = n.flags;
-            let op_text = if op_kind == Kind::ExclamationToken as u16 {
-                "!"
-            } else if op_kind == Kind::MinusToken as u16 {
-                "-"
-            } else {
-                "+"
-            };
-            self.js.push_str(op_text);
-            let operand = n.first_child;
-            let operand_node = self.ast.node(operand);
-            if (op_kind == Kind::MinusToken as u16 || op_kind == Kind::PlusToken as u16)
-                && operand_node.kind == NODE_PREFIX_UNARY_EXPRESSION
-                && operand_node.flags == op_kind
-            {
-                self.js.push(' ');
-            }
-            self.emit_expr(operand);
-            return;
-        }
-        if n.kind == Kind::TrueKeyword as u16
-            || n.kind == Kind::FalseKeyword as u16
-            || n.kind == Kind::StringLiteral as u16
-            || n.kind == Kind::NumericLiteral as u16
-            || n.kind == Kind::Identifier as u16
-        {
-            self.js.push_str(self.node_text(id));
-            return;
-        }
-        if n.kind == NODE_CALL_EXPRESSION {
-            let callee = n.first_child;
-            let first_arg = self.ast.node(callee).next_sibling;
-            self.emit_call(callee, first_arg);
-            return;
-        }
-        if n.kind == NODE_BINARY_EXPRESSION {
-            let left_id = n.first_child;
-            let op_id = self.ast.node(left_id).next_sibling;
-            let right_id = self.ast.node(op_id).next_sibling;
-            self.emit_expr(left_id);
-            self.js.push(' ');
-            self.js.push_str(self.node_text(op_id));
-            self.js.push(' ');
-            self.emit_expr(right_id);
-        }
-    }
-
-    fn emit_function(&mut self, fn_id: u32) {
-        let fn_node = *self.ast.node(fn_id);
-        let name_id = fn_node.first_child;
-        let name = self.node_text(name_id);
-        self.js.push_str("function ");
-        self.js.push_str(name);
-        self.js.push('(');
-        let mut cur = self.ast.node(name_id).next_sibling;
-        let mut first = true;
-        while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
-            if !first {
-                self.js.push_str(", ");
-            }
-            first = false;
-            let pname_id = self.ast.node(cur).first_child;
-            self.js.push_str(self.node_text(pname_id));
-            cur = self.ast.node(cur).next_sibling;
-        }
-        while cur != NONE && self.ast.node(cur).kind != NODE_BLOCK {
-            cur = self.ast.node(cur).next_sibling;
-        }
-        let body_node = *self.ast.node(cur);
-        let multiline =
-            checker::has_line_break(self.bytes, body_node.data as usize, body_node.end as usize);
-        self.js.push_str(if multiline {
-            ") {\n    return "
-        } else {
-            ") { return "
-        });
-        let ret_id = body_node.first_child;
-        let ret_node = *self.ast.node(ret_id);
-        let expr_id = ret_node.first_child;
-        if ret_node.kind == NODE_RETURN_STATEMENT && expr_id != NONE {
-            self.emit_expr(expr_id);
-        }
-        self.js.push_str(if multiline { ";\n}\n" } else { "; }\n" });
-    }
-
-    fn emit_statement(&mut self, stmt_id: u32) {
-        let sn = *self.ast.node(stmt_id);
-        if sn.kind == parser::NODE_VARIABLE_STATEMENT {
-            let list_id = sn.first_child;
-            let list_node = *self.ast.node(list_id);
-            let keyword = if list_node.flags == NODE_FLAG_LET {
-                "let"
-            } else if list_node.flags == NODE_FLAG_CONST {
-                "const"
-            } else {
-                "var"
-            };
-            let decl_id = list_node.first_child;
-            if decl_id != NONE && self.ast.node(decl_id).kind == NODE_VARIABLE_DECLARATION {
-                let (name_id, _type_id, init_id) = split_var_decl(self.ast, decl_id);
-                let name = self.node_text(name_id);
-                self.js.push_str(keyword);
-                self.js.push(' ');
-                self.js.push_str(name);
-                self.js.push_str(" = ");
-                if init_id != NONE {
-                    self.emit_expr(init_id);
-                }
-                self.js.push_str(";\n");
-            }
-            return;
-        }
-        if sn.kind == NODE_EXPRESSION_STATEMENT {
-            self.emit_expr(sn.first_child);
-            self.js.push_str(";\n");
-        }
-    }
-
-    fn emit_source_file(&mut self) {
-        let mut stmt = self.ast.node(self.ast.root).first_child;
-        while stmt != NONE {
-            let kind = self.ast.node(stmt).kind;
-            if kind == Kind::EndOfFile as u16 {
-                break;
-            }
-            if kind == NODE_FUNCTION_DECLARATION {
-                self.emit_function(stmt);
-            } else {
-                self.emit_statement(stmt);
-            }
-            stmt = self.ast.node(stmt).next_sibling;
-        }
-    }
 }
 
 fn parse_repeats(text: &str) -> Option<u64> {
@@ -564,8 +382,203 @@ fn check_time_bench(source: &str, repeats: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn compile_emit_once(source: &str) -> ExitCode {
+    let bytes = source.as_bytes();
+    let ast = match parser::parse(source) {
+        Ok(ast) => ast,
+        Err(err) => {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            unsupported(line, column, err.reason);
+        }
+    };
+    let bound = binder::bind(source, &ast);
+    let checked = match checker::check(source, &ast, &bound, CheckOptions::compiler()) {
+        Ok(checked) => checked,
+        Err(err) => {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            unsupported(line, column, err.reason);
+        }
+    };
+    let js = match emitter::emit(source, &ast) {
+        Ok(js) => js,
+        Err(err) => {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            unsupported(line, column, err.reason);
+        }
+    };
+    print!("{}", js);
+    if checked.has_errors() {
+        let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+        checked.format_diagnostics(bytes, false, &mut err_out);
+        eprint!("{}", err_out);
+        return ExitCode::from(2u8);
+    }
+    ExitCode::SUCCESS
+}
+
+fn emit_bench(source: &str, repeats: u64) -> ExitCode {
+    let bytes = source.as_bytes();
+    if repeats == 0 {
+        return compile_emit_once(source);
+    }
+    let opts = CheckOptions::compiler();
+    let mut total_bytes = 0u64;
+    let mut checksum = 0u64;
+    let mut iter = 0u64;
+    while iter < repeats {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bound = binder::bind(source, &ast);
+        let checked = match checker::check(source, &ast, &bound, opts) {
+            Ok(checked) => checked,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        if checked.has_errors() {
+            let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+            checked.format_diagnostics(bytes, false, &mut err_out);
+            eprint!("{}", err_out);
+            return ExitCode::from(2u8);
+        }
+        let js = match emitter::emit(source, &ast) {
+            Ok(js) => js,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let js_bytes = js.as_bytes();
+        total_bytes = total_bytes.wrapping_add(js_bytes.len() as u64);
+        let mut bi = 0usize;
+        while bi < js_bytes.len() {
+            checksum = checksum.wrapping_mul(31).wrapping_add(js_bytes[bi] as u64);
+            bi += 1;
+        }
+        iter += 1;
+    }
+    println!("{} {}", total_bytes, checksum);
+    ExitCode::SUCCESS
+}
+
+fn emit_time_bench(source: &str, repeats: u64) -> ExitCode {
+    let bytes = source.as_bytes();
+    let opts = CheckOptions::compiler();
+    let mut total_bytes = 0u64;
+    let mut checksum = 0u64;
+    let mut total_emit_ns = 0u64;
+    let mut iter = 0u64;
+    while iter < repeats {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bound = binder::bind(source, &ast);
+        let checked = match checker::check(source, &ast, &bound, opts) {
+            Ok(checked) => checked,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        if checked.has_errors() {
+            let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
+            checked.format_diagnostics(bytes, false, &mut err_out);
+            eprint!("{}", err_out);
+            return ExitCode::from(2u8);
+        }
+        let t0 = Instant::now();
+        let js_res = emitter::emit(source, &ast);
+        let d = Instant::now().duration_since(t0);
+        let Some(secs_ns) = d.as_secs().checked_mul(1_000_000_000) else {
+            eprintln!("emit_ns overflow");
+            return ExitCode::FAILURE;
+        };
+        let Some(iter_ns) = secs_ns.checked_add(d.subsec_nanos() as u64) else {
+            eprintln!("emit_ns overflow");
+            return ExitCode::FAILURE;
+        };
+        total_emit_ns = match total_emit_ns.checked_add(iter_ns) {
+            Some(v) => v,
+            None => {
+                eprintln!("emit_ns overflow");
+                return ExitCode::FAILURE;
+            }
+        };
+        let js = match js_res {
+            Ok(js) => js,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let js_bytes = js.as_bytes();
+        total_bytes = total_bytes.wrapping_add(js_bytes.len() as u64);
+        let mut bi = 0usize;
+        while bi < js_bytes.len() {
+            checksum = checksum.wrapping_mul(31).wrapping_add(js_bytes[bi] as u64);
+            bi += 1;
+        }
+        iter += 1;
+    }
+    if total_emit_ns == 0 {
+        eprintln!("emit_ns measured 0");
+        return ExitCode::FAILURE;
+    }
+    println!("{} {}", total_bytes, checksum);
+    eprintln!("emit_ns {}", total_emit_ns);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1].as_str() == "--emit-time" {
+        let Some(repeats) = parse_repeats(args[3].as_str()) else {
+            eprintln!("{}", USAGE);
+            return ExitCode::FAILURE;
+        };
+        if repeats == 0 {
+            eprintln!("--emit-time requires REPEATS >= 1");
+            return ExitCode::FAILURE;
+        }
+        let source = match std::fs::read_to_string(args[2].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return emit_time_bench(&source, repeats);
+    }
+    if args.len() == 4 && args[1].as_str() == "--emit" {
+        let Some(repeats) = parse_repeats(args[3].as_str()) else {
+            eprintln!("{}", USAGE);
+            return ExitCode::FAILURE;
+        };
+        let source = match std::fs::read_to_string(args[2].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return emit_bench(&source, repeats);
+    }
     if args.len() == 4 && args[1].as_str() == "--check-time" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
             eprintln!("{}", USAGE);
@@ -669,35 +682,5 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let bytes = source.as_bytes();
-    let ast = match parser::parse(&source) {
-        Ok(ast) => ast,
-        Err(err) => {
-            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
-            unsupported(line, column, err.reason);
-        }
-    };
-    let bound = binder::bind(&source, &ast);
-    let checked = match checker::check(&source, &ast, &bound, CheckOptions::compiler()) {
-        Ok(checked) => checked,
-        Err(err) => {
-            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
-            unsupported(line, column, err.reason);
-        }
-    };
-    let mut emitter = Emitter {
-        source: &source,
-        bytes,
-        ast: &ast,
-        js: String::from("\"use strict\";\n"),
-    };
-    emitter.emit_source_file();
-    print!("{}", emitter.js);
-    if checked.has_errors() {
-        let mut err_out = String::with_capacity(checked.diagnostics.len() * 20);
-        checked.format_diagnostics(bytes, false, &mut err_out);
-        eprint!("{}", err_out);
-        return ExitCode::from(2u8);
-    }
-    ExitCode::SUCCESS
+    compile_emit_once(&source)
 }

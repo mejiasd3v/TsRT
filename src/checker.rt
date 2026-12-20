@@ -97,7 +97,7 @@ impl CheckOptions {
             reject_duplicate_functions: true,
             reject_merged_vars: true,
             reject_fn_var_conflicts: true,
-            reject_extended_syntax: true,
+            reject_extended_syntax: false,
             allow_extended_types: false,
         }
     }
