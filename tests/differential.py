@@ -54,9 +54,12 @@ def main():
     sources = sorted((TESTS / "fixtures").glob("*.ts"))
     if not sources:
         parser.error("No fixtures found")
+    coverage_dir = TESTS / "coverage"
+    coverage_sources = sorted(coverage_dir.glob("*.ts")) if coverage_dir.is_dir() else []
+    all_sources = sources + coverage_sources
     failures = 0
     with tempfile.TemporaryDirectory() as output:
-        for source in sources:
+        for source in all_sources:
             expected = reference(source, Path(output))
             if args.reference_only:
                 print(source.name, expected[2].decode().strip() or "OK")
@@ -71,9 +74,22 @@ def main():
                     if want != got:
                         print(f"{source.name} {field}\n  expected {want!r}\n  received {got!r}")
         if not args.reference_only:
+            # Verify previously unsupported simple array syntax is now supported.
+            supported = Path(output) / "supported_array.ts"
+            supported.write_text("const xs = [1];\n")
+            expected = reference(supported, Path(output))
+            result = subprocess.run([args.compiler.resolve(), supported], capture_output=True)
+            actual = result.returncode, result.stdout, result.stderr
+            if actual != expected:
+                failures += 1
+                for field, want, got in zip(("exit", "JS", "diagnostics"), expected, actual):
+                    if want != got:
+                        print(f"supported_array.ts {field}\n  expected {want!r}\n  received {got!r}")
+            else:
+                print("Checked 1 supported array input")
             # Outside the supported grammar, require an explicit failure and no partial JS.
             source = Path(output) / "unsupported.ts"
-            for snippet in ("const xs = [1];", "function f() { return 1;", "let n: Date = 2;"):
+            for snippet in ("const xs = [1, ...a];", "function f() { return 1;", "let n: Date = 2;"):
                 source.write_text("const ok = 0;\n" + snippet)
                 result = subprocess.run([args.compiler.resolve(), source], capture_output=True)
                 if (result.returncode != 1 or result.stdout
@@ -81,7 +97,7 @@ def main():
                     print(f"Expected rejection of {snippet!r}, received {result}")
                     failures += 1
             print("Checked 3 unsupported inputs")
-    print(f"{len(sources)} fixtures, {failures} failures")
+    print(f"{len(all_sources)} fixtures, {failures} failures")
     return int(bool(failures))
 
 
