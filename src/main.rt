@@ -7,7 +7,7 @@ mod parser;
 mod scanner;
 
 use checker::CheckOptions;
-use scanner::{Kind, Scanner};
+use scanner::{Kind, Scanner, UTF8_BOM};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -16,6 +16,20 @@ const USAGE: &str = "usage: rts [--parse|--bind|--bind-time|--check|--check-time
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
     std::process::exit(1)
+}
+
+// Compiler modes follow tsc's decoded source positions. Raw scanner and
+// AST protocols still count the file's BOM in their byte offsets.
+fn compiler_source(source: &str) -> &str {
+    if source.as_bytes().starts_with(UTF8_BOM) {
+        let text = &source[UTF8_BOM.len()..];
+        if text.as_bytes().starts_with(UTF8_BOM) {
+            unsupported(1, 1, "multiple UTF-8 byte order marks");
+        }
+        text
+    } else {
+        source
+    }
 }
 
 fn parse_repeats(text: &str) -> Option<u64> {
@@ -563,7 +577,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        return emit_time_bench(&source, repeats);
+        return emit_time_bench(compiler_source(&source), repeats);
     }
     if args.len() == 4 && args[1].as_str() == "--emit" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
@@ -577,7 +591,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        return emit_bench(&source, repeats);
+        return emit_bench(compiler_source(&source), repeats);
     }
     if args.len() == 4 && args[1].as_str() == "--check-time" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
@@ -682,5 +696,5 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    compile_emit_once(&source)
+    compile_emit_once(compiler_source(&source))
 }

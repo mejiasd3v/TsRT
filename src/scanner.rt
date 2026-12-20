@@ -874,6 +874,8 @@ fn is_line_separator_utf8(bytes: &[u8], pos: usize) -> bool {
         && (bytes[pos + 2] == 0xA8 || bytes[pos + 2] == 0xA9)
 }
 
+pub const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
 pub fn line_and_column(bytes: &[u8], pos: usize) -> (usize, usize) {
     let limit = if pos < bytes.len() { pos } else { bytes.len() };
     let mut line = 1usize;
@@ -1104,7 +1106,7 @@ impl<'a> Scanner<'a> {
     }
 
     // Handles everything outside lowercase-start identifiers and unconditional single-char tokens.
-    // Returns Kind::Unknown with self.error == None to signal skipped slash trivia or shebang.
+    // Returns Kind::Unknown with self.error == None to signal skipped trivia.
     #[inline(never)]
     fn scan_non_fast(&mut self, byte: u8) -> Kind {
         let pos = self.pos;
@@ -1311,6 +1313,10 @@ impl<'a> Scanner<'a> {
             },
             b'`' => self.set_error(pos, "template literals not supported"),
             b'\\' => self.set_error(pos, "unicode identifier escapes not supported"),
+            0xef if pos == 0 && self.bytes.starts_with(UTF8_BOM) => {
+                self.pos = UTF8_BOM.len();
+                Kind::Unknown
+            }
             _ => {
                 if byte >= 0x80 {
                     self.set_error(pos, "non-ASCII input not supported")
