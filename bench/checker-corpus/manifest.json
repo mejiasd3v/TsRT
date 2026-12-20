@@ -1,5 +1,5 @@
 {
-  "notes": "Checker differential corpus metadata. Normalized primitive type tags: 1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null. Diagnostic lines are sorted and deduplicated by (line, column, code) as 'TS<code> <line> <column>'.",
+  "notes": "Checker differential corpus metadata. Normalized type tags: 1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null, 10=object, 11=array. Diagnostic lines are sorted and deduplicated by (line, column, code) as 'TS<code> <line> <column>'.",
   "type_tags": {
     "1": "number",
     "2": "string",
@@ -9,7 +9,9 @@
     "6": "undefined",
     "7": "never",
     "8": "unknown",
-    "9": "null"
+    "9": "null",
+    "10": "object",
+    "11": "array"
   },
   "valid": {
     "annotations_and_inference.ts": {
@@ -104,6 +106,19 @@
         [263, 170, 175, 2],
         [170, 176, 177, 1]
       ]
+    },
+    "structural_objects_arrays.ts": {
+      "note": "typed array of named objects passed to function returning indexed object, property reads and .length prove non-any inference",
+      "expected_rows": [
+        [263, 76, 81, 10],
+        [170, 82, 87, 11],
+        [170, 98, 102, 1],
+        [261, 150, 156, 10],
+        [261, 191, 196, 11],
+        [261, 223, 230, 10],
+        [261, 253, 256, 1],
+        [261, 289, 295, 2]
+      ]
     }
   },
   "errors": {
@@ -165,6 +180,10 @@
     "return_annotation.errors.ts": {
       "tsc_diags": ["TS2322 1 38", "TS2322 2 40", "TS2322 3 39", "TS2322 5 7"],
       "note": "bad explicit return annotations and inferred return propagation error"
+    },
+    "structural_objects_arrays.errors.ts": {
+      "tsc_diags": ["TS2322 3 46", "TS2339 4 25", "TS2322 5 7", "TS2322 6 7"],
+      "note": "string element mismatch in typed array, missing property access, and number-to-string mismatches proving non-any typing"
     }
   },
   "fixtures_expected_rows": {

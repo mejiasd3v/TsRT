@@ -784,28 +784,33 @@ fn run_one_iteration(
 }
 
 fn dump_check(env: &SharedEnv, opts: SourceFileParseOptions, text: &'static str) -> Result<(), RunError> {
-    let stdout = std::io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    let mut buf = String::new();
     let _ = run_one_iteration(
         env,
         opts,
         text,
         |checker, file| {
             walk_and_observe(checker, file.as_node(), &mut |row| {
-                writeln!(
-                    out,
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    buf,
                     "{} {} {} {}",
                     row.decl_kind as i16,
                     row.name_pos,
                     row.name_end,
                     row.type_tag,
-                )
-                .map_err(|err| format!("stdout write failed: {err}"))
-            })?;
-            out.flush().map_err(|err| format!("stdout write failed: {err}"))
+                );
+                Ok(())
+            })
         },
         false,
     )?;
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    out.write_all(buf.as_bytes())
+        .map_err(|err| format!("stdout write failed: {err}"))?;
+    out.flush()
+        .map_err(|err| format!("stdout write failed: {err}"))?;
     Ok(())
 }
 
