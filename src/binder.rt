@@ -17,8 +17,8 @@
 //   isolation and reused directly by the checker.
 
 use crate::parser::{
-    Ast, NODE_BLOCK, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
-    NODE_INTERFACE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
+    Ast, NODE_BLOCK, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
+    NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
@@ -35,6 +35,7 @@ pub const SYMBOL_INTERFACE: u32 = 1 << 6;
 pub const SYMBOL_CONST_ENUM: u32 = 1 << 7;
 pub const SYMBOL_REGULAR_ENUM: u32 = 1 << 8;
 pub const SYMBOL_VALUE_MODULE: u32 = 1 << 9;
+pub const SYMBOL_NAMESPACE_MODULE: u32 = 1 << 10;
 pub const SYMBOL_OBJECT_LITERAL: u32 = 1 << 12;
 pub const SYMBOL_METHOD: u32 = 1 << 13;
 pub const SYMBOL_GET_ACCESSOR: u32 = 1 << 15;
@@ -57,6 +58,7 @@ pub const SYMBOL_VALUE: u32 = SYMBOL_FUNCTION_SCOPED_VARIABLE
     | SYMBOL_SET_ACCESSOR;
 
 pub const SYMBOL_TYPE: u32 = SYMBOL_INTERFACE | SYMBOL_TYPE_ALIAS | SYMBOL_TYPE_PARAMETER;
+pub const SYMBOL_NAMESPACE: u32 = SYMBOL_VALUE_MODULE | SYMBOL_NAMESPACE_MODULE;
 
 pub const SYMBOL_FUNCTION_SCOPED_VARIABLE_EXCLUDES: u32 =
     SYMBOL_VALUE & !SYMBOL_FUNCTION_SCOPED_VARIABLE;
@@ -70,11 +72,14 @@ pub const SYMBOL_TYPE_ALIAS_EXCLUDES: u32 = SYMBOL_TYPE;
 // TSRS bind diagnostic codes (`crates/tsrs_diagnostics/src/generated.rs`).
 pub const DIAG_INVALID_USE_IN_STRICT_MODE: u32 = 1100;
 pub const DIAG_DUPLICATE_IDENTIFIER: u32 = 2300;
+const DIAG_MERGE_EXPORT_VISIBILITY: u32 = 2395;
+const DIAG_DUPLICATE_FUNCTION_IMPL: u32 = 2393;
 pub const DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE: u32 = 2451;
 
 const INITIAL_LOCAL_TABLE_CAP: usize = 8;
 const INITIAL_ROOT_TABLE_MIN: usize = 16;
 const INITIAL_ROOT_TABLE_MAX: usize = 16384;
+const MAX_NAMESPACE_DEPTH: u32 = 64;
 
 pub struct Scope {
     pub node_id: u32,
@@ -131,17 +136,24 @@ pub struct BoundProgram {
     pub decl_symbols: Vec<u32>,
     // Symbols whose first value declaration is an ambient variable.
     pub ambient_vars: Vec<u32>,
+    // Namespace export tables are shared by all declarations of the namespace symbol.
+    namespace_exports: Vec<u32>,
+    // A lexical body owns private names and consults its shared export table before its parent.
+    scope_exports: Vec<u32>,
+    exported_decl_scopes: Vec<u32>,
+    pub namespace_depth_error: Option<u32>,
     pub diagnostics: Vec<BindDiagnostic>,
 }
 
 #[inline]
 pub fn declaration_head(ast: &Ast, id: u32) -> u32 {
-    let first = ast.node(id).first_child;
-    if first != NONE && ast.node(first).kind == Kind::DeclareKeyword as u16 {
-        ast.node(first).next_sibling
-    } else {
-        first
-    }
+    ast.declaration_child(ast.node(id))
+}
+
+#[inline]
+pub fn ambient_declaration(ast: &Ast, id: u32) -> bool {
+    let node = ast.node(id);
+    node.flags & NODE_FLAG_AMBIENT_CONTEXT != 0 || ast.has_declaration_modifier(node, Kind::DeclareKeyword)
 }
 
 #[inline]
@@ -289,12 +301,29 @@ impl BoundProgram {
     }
 
     #[inline]
-    pub fn resolve(&self, bytes: &[u8], mut scope_id: u32, name: &[u8]) -> Option<u32> {
+    pub fn resolve(&self, bytes: &[u8], scope_id: u32, name: &[u8]) -> Option<u32> {
+        self.resolve_space(bytes, scope_id, name, SYMBOL_VALUE)
+    }
+
+    #[inline]
+    pub fn resolve_type(&self, bytes: &[u8], scope_id: u32, name: &[u8]) -> Option<u32> {
+        self.resolve_space(bytes, scope_id, name, SYMBOL_TYPE)
+    }
+
+    #[inline]
+    pub fn resolve_space(&self, bytes: &[u8], mut scope_id: u32, name: &[u8], meaning: u32) -> Option<u32> {
         let hash = hash_bytes(name);
         while scope_id != NONE {
             if let Some(sym_id) = self.lookup_with_hash(bytes, scope_id, name, hash) {
-                if (self.symbols[sym_id as usize].flags & SYMBOL_VALUE) != 0 {
+                if (self.symbols[sym_id as usize].flags & meaning) != 0 {
                     return Some(sym_id);
+                }
+            }
+            if let Some(exports) = self.exports_of_scope(scope_id) {
+                if let Some(sym_id) = self.lookup_with_hash(bytes, exports, name, hash) {
+                    if self.symbols[sym_id as usize].flags & meaning != 0 {
+                        return Some(sym_id);
+                    }
                 }
             }
             scope_id = self.scopes[scope_id as usize].parent;
@@ -303,17 +332,25 @@ impl BoundProgram {
     }
 
     #[inline]
-    pub fn resolve_type(&self, bytes: &[u8], mut scope_id: u32, name: &[u8]) -> Option<u32> {
-        let hash = hash_bytes(name);
-        while scope_id != NONE {
-            if let Some(sym_id) = self.lookup_with_hash(bytes, scope_id, name, hash) {
-                if (self.symbols[sym_id as usize].flags & SYMBOL_TYPE) != 0 {
-                    return Some(sym_id);
-                }
-            }
-            scope_id = self.scopes[scope_id as usize].parent;
-        }
-        None
+    pub fn exports_of_scope(&self, scope: u32) -> Option<u32> {
+        let id = self.scope_exports.get(scope as usize).copied().unwrap_or(NONE);
+        if id == NONE { None } else { Some(id) }
+    }
+
+    pub fn lookup_export(&self, bytes: &[u8], namespace: u32, name: &[u8]) -> Option<u32> {
+        let scope = self.namespace_exports.get(namespace as usize).copied().unwrap_or(NONE);
+        if scope == NONE { None } else { self.lookup(bytes, scope, name) }
+    }
+
+    #[inline]
+    pub fn has_namespaces(&self) -> bool {
+        !self.namespace_exports.is_empty()
+    }
+
+    #[inline]
+    pub fn declaration_scope(&self, declaration: u32, default: u32) -> u32 {
+        let scope = self.exported_decl_scopes.get(declaration as usize).copied().unwrap_or(NONE);
+        if scope == NONE { default } else { scope }
     }
 
     #[inline]
@@ -329,7 +366,7 @@ impl BoundProgram {
         let name_node = ast.node(declaration_head(ast, decl_id));
         let sym_id = self.decl_symbols[decl_id as usize];
         let sym = &self.symbols[sym_id as usize];
-        let scope = &self.scopes[sym.scope_id as usize];
+        let scope = &self.scopes[self.declaration_scope(decl_id, sym.scope_id) as usize];
         [
             decl_node.kind as u64,
             name_node.pos as u64,
@@ -362,6 +399,9 @@ impl BoundProgram {
     /// `VariableDeclaration` rows (9 space-delimited unsigned decimal fields).
     /// Verifies each declaration's symbol via its owner scope table lookup.
     pub fn dump(&self, bytes: &[u8], ast: &Ast, out: &mut String) -> Result<(), &'static str> {
+        if self.namespace_depth_error.is_some() {
+            return Err("namespace binding depth exceeded");
+        }
         if ast.root == NONE {
             return Ok(());
         }
@@ -423,7 +463,13 @@ impl BoundProgram {
                     }
                     cur = ast.node(n.first_child).next_sibling;
                     continue;
-                } else if n.kind == NODE_BLOCK {
+                } else if n.kind == NODE_MODULE_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if n.kind == NODE_BLOCK || n.kind == NODE_MODULE_BLOCK {
                     if n.first_child != NONE {
                         if next != NONE {
                             stack.push(next);
@@ -449,6 +495,9 @@ impl BoundProgram {
         total: &mut u64,
         checksum: &mut u64,
     ) -> Result<(), &'static str> {
+        if self.namespace_depth_error.is_some() {
+            return Err("namespace binding depth exceeded");
+        }
         if ast.root == NONE {
             return Ok(());
         }
@@ -472,7 +521,7 @@ impl BoundProgram {
                     }
                     let name_node = &nodes[declaration_head(ast, cur) as usize];
                     let sym = &symbols[sym_id as usize];
-                    let scope = &scopes[sym.scope_id as usize];
+                    let scope = &scopes[self.declaration_scope(cur, sym.scope_id) as usize];
                     t = t.wrapping_add(1);
                     push_field(&mut c, kind as u64);
                     push_field(&mut c, name_node.pos as u64);
@@ -534,7 +583,7 @@ impl BoundProgram {
                                 }
                                 let dname = &nodes[dn.first_child as usize];
                                 let dsym = &symbols[dsym_id as usize];
-                                let dscope = &scopes[dsym.scope_id as usize];
+                                let dscope = &scopes[self.declaration_scope(decl, dsym.scope_id) as usize];
                                 t = t.wrapping_add(1);
                                 push_field(&mut c, NODE_VARIABLE_DECLARATION as u64);
                                 push_field(&mut c, dname.pos as u64);
@@ -555,7 +604,13 @@ impl BoundProgram {
                     }
                     cur = nodes[n.first_child as usize].next_sibling;
                     continue;
-                } else if kind == NODE_BLOCK {
+                } else if kind == NODE_MODULE_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if kind == NODE_BLOCK || kind == NODE_MODULE_BLOCK {
                     if n.first_child != NONE {
                         if next != NONE {
                             stack.push(next);
@@ -582,6 +637,12 @@ struct Binder<'a> {
     extra_decls: Vec<DeclLink>,
     decl_symbols: Vec<u32>,
     ambient_vars: Vec<u32>,
+    namespace_exports: Vec<u32>,
+    scope_exports: Vec<u32>,
+    exported_decl_scopes: Vec<u32>,
+    namespace_depth_error: Option<u32>,
+    namespace_depth: u32,
+    namespace_ambient: bool,
     diagnostics: Vec<BindDiagnostic>,
     // Stack-disciplined scratch buffer for pass-2 statements in `bind_each_statement_functions_first`.
     deferred_stmts: Vec<u32>,
@@ -610,6 +671,12 @@ impl<'a> Binder<'a> {
             extra_decls: Vec::new(),
             decl_symbols: vec![NONE; node_count],
             ambient_vars: Vec::new(),
+            namespace_exports: Vec::new(),
+            scope_exports: Vec::new(),
+            exported_decl_scopes: Vec::new(),
+            namespace_depth_error: None,
+            namespace_depth: 0,
+            namespace_ambient: false,
             diagnostics: Vec::new(),
             deferred_stmts: Vec::with_capacity(64),
             container: NONE,
@@ -803,7 +870,7 @@ impl<'a> Binder<'a> {
         self.new_symbol(scope_id, hash, name_start, name_end, name_pos)
     }
 
-    fn declare_symbol(&mut self, scope_id: u32, decl_id: u32, includes: u32, excludes: u32) {
+    fn declare_symbol(&mut self, scope_id: u32, decl_id: u32, includes: u32, excludes: u32) -> u32 {
         let name_node = self.ast.node(declaration_head(self.ast, decl_id));
         let name_start = name_node.data;
         let name_end = name_node.end;
@@ -858,6 +925,176 @@ impl<'a> Binder<'a> {
             existing
         };
         self.add_declaration_to_symbol(target_sym, decl_id, includes);
+        target_sym
+    }
+
+    fn namespace_target(&self, statement: u32, default: u32) -> u32 {
+        let scope = self.block_scope_container;
+        if let Some(&exports) = self.scope_exports.get(scope as usize) {
+            if exports != NONE && (self.namespace_ambient
+                || self.ast.has_declaration_modifier(self.ast.node(statement), Kind::ExportKeyword))
+            {
+                return exports;
+            }
+        }
+        default
+    }
+
+    fn record_export_scope(&mut self, declaration: u32, target: u32, default: u32) {
+        if target != default {
+            let i = declaration as usize;
+            if i >= self.exported_decl_scopes.len() {
+                self.exported_decl_scopes.resize(i + 1, NONE);
+            }
+            self.exported_decl_scopes[i] = self.block_scope_container;
+        }
+    }
+
+    fn namespace_has_value(&self, id: u32, depth: u32) -> bool {
+        if depth >= MAX_NAMESPACE_DEPTH {
+            return true;
+        }
+        let name = declaration_head(self.ast, id);
+        let body = self.ast.node(name).next_sibling;
+        if self.ast.node(body).kind == NODE_MODULE_DECLARATION {
+            return self.namespace_has_value(body, depth + 1);
+        }
+        let mut cur = self.ast.node(body).first_child;
+        while cur != NONE {
+            let node = self.ast.node(cur);
+            match node.kind {
+                NODE_INTERFACE_DECLARATION | NODE_TYPE_ALIAS_DECLARATION => {}
+                NODE_MODULE_DECLARATION => {
+                    if self.namespace_has_value(cur, depth + 1) {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+            cur = node.next_sibling;
+        }
+        false
+    }
+
+    fn bind_namespace_declaration(&mut self, id: u32) {
+        if self.namespace_depth >= MAX_NAMESPACE_DEPTH {
+            if self.namespace_depth_error.is_none() {
+                self.namespace_depth_error = Some(self.ast.node(id).data);
+            }
+            return;
+        }
+        let local = self.block_scope_container;
+        let target = self.namespace_target(id, local);
+        let has_value = self.namespace_has_value(id, self.namespace_depth);
+        let includes = if has_value { SYMBOL_VALUE_MODULE } else { SYMBOL_NAMESPACE_MODULE };
+        let excludes = if has_value { SYMBOL_VALUE & !(SYMBOL_VALUE_MODULE | SYMBOL_FUNCTION) } else { 0 };
+        let symbol = self.declare_symbol(target, id, includes, excludes);
+        self.record_export_scope(id, target, local);
+        let i = symbol as usize;
+        if i >= self.namespace_exports.len() {
+            self.namespace_exports.resize(i + 1, NONE);
+        }
+        let mut exports = self.namespace_exports[i];
+        if exports == NONE {
+            exports = self.push_scope(id, NONE);
+            self.scopes[exports as usize].node_id = NONE;
+            self.namespace_exports[i] = exports;
+        }
+        let lexical_scope = self.push_scope(id, local);
+        if lexical_scope as usize >= self.scope_exports.len() {
+            self.scope_exports.resize(lexical_scope as usize + 1, NONE);
+        }
+        self.scope_exports[lexical_scope as usize] = exports;
+        let saved_container = self.container;
+        let saved_ambient = self.namespace_ambient;
+        self.container = lexical_scope;
+        self.block_scope_container = lexical_scope;
+        self.namespace_ambient = ambient_declaration(self.ast, id);
+        self.namespace_depth += 1;
+        let body = self.ast.node(declaration_head(self.ast, id)).next_sibling;
+        if self.ast.node(body).kind == NODE_MODULE_BLOCK {
+            self.bind_each_statement_functions_first(self.ast.node(body).first_child);
+        } else {
+            self.bind_namespace_declaration(body);
+        }
+        self.check_namespace_visibility(lexical_scope, exports);
+        self.namespace_depth -= 1;
+        self.namespace_ambient = saved_ambient;
+        self.block_scope_container = local;
+        self.container = saved_container;
+    }
+
+    fn check_namespace_visibility(&mut self, lexical: u32, exports: u32) {
+        let export_scope = &self.scopes[exports as usize];
+        let mask = export_scope.table_mask as usize;
+        let offset = export_scope.table_offset as usize;
+        if mask == 0 {
+            return;
+        }
+        let mut local = self.scopes[lexical as usize].first_symbol;
+        while local != NONE {
+            let sym = &self.symbols[local as usize];
+            let local_name = &self.bytes[sym.name_start as usize..sym.name_end as usize];
+            let local_flags = sym.flags;
+            let mut slot = sym.hash as usize & mask;
+            let mut exported = self.slot_pool[offset + slot];
+            while exported != NONE {
+                let sym = &self.symbols[exported as usize];
+                if &self.bytes[sym.name_start as usize..sym.name_end as usize] == local_name {
+                    break;
+                }
+                slot = (slot + 1) & mask;
+                exported = self.slot_pool[offset + slot];
+            }
+            if exported != NONE {
+                let export_flags = self.symbols[exported as usize].flags;
+                if (local_flags & SYMBOL_VALUE != 0 && export_flags & SYMBOL_VALUE != 0)
+                    || (local_flags & SYMBOL_TYPE != 0 && export_flags & SYMBOL_TYPE != 0)
+                    || (local_flags & SYMBOL_NAMESPACE != 0 && export_flags & SYMBOL_NAMESPACE != 0)
+                {
+                    let code = if local_flags & export_flags & SYMBOL_FUNCTION != 0 {
+                        DIAG_DUPLICATE_FUNCTION_IMPL
+                    } else {
+                        DIAG_MERGE_EXPORT_VISIBILITY
+                    };
+                    let mut decl = self.symbols[exported as usize].first_decl;
+                    let mut link = self.symbols[exported as usize].extra_head;
+                    let mut conflict = false;
+                    while decl != NONE {
+                        if self.exported_decl_scopes.get(decl as usize).copied() == Some(lexical) {
+                            self.namespace_conflict_at(decl, code);
+                            conflict = true;
+                        }
+                        if link == NONE {
+                            break;
+                        }
+                        let extra = self.extra_decls[link as usize];
+                        decl = extra.node_id;
+                        link = extra.next;
+                    }
+                    if conflict {
+                        let sym = &self.symbols[local as usize];
+                        let mut decl = sym.first_decl;
+                        let mut link = sym.extra_head;
+                        while decl != NONE {
+                            self.namespace_conflict_at(decl, code);
+                            if link == NONE {
+                                break;
+                            }
+                            let extra = self.extra_decls[link as usize];
+                            decl = extra.node_id;
+                            link = extra.next;
+                        }
+                    }
+                }
+            }
+            local = self.symbols[local as usize].next_in_scope;
+        }
+    }
+
+    fn namespace_conflict_at(&mut self, decl: u32, code: u32) {
+        let name = self.ast.node(declaration_head(self.ast, decl));
+        self.diagnostics.push(BindDiagnostic { code, start: name.data, length: name.end - name.data });
     }
 
     fn bind_function_declaration(&mut self, fn_id: u32) {
@@ -866,12 +1103,10 @@ impl<'a> Binder<'a> {
             self.check_strict_mode_eval_or_arguments(name_node.data, name_node.end);
         }
         // `bind_function_declaration` calls `bind_block_scoped_declaration`.
-        self.declare_symbol(
-            self.block_scope_container,
-            fn_id,
-            SYMBOL_FUNCTION,
-            SYMBOL_FUNCTION_EXCLUDES,
-        );
+        let local = self.block_scope_container;
+        let target = self.namespace_target(fn_id, local);
+        self.declare_symbol(target, fn_id, SYMBOL_FUNCTION, SYMBOL_FUNCTION_EXCLUDES);
+        self.record_export_scope(fn_id, target, local);
 
         let save_container = self.container;
         let save_block = self.block_scope_container;
@@ -914,18 +1149,19 @@ impl<'a> Binder<'a> {
 
     fn bind_variable_statement(&mut self, stmt_id: u32) {
         let list_id = declaration_head(self.ast, stmt_id);
-        let ambient = list_id != self.ast.node(stmt_id).first_child;
+        let ambient = ambient_declaration(self.ast, stmt_id);
         if list_id == NONE {
             return;
         }
         let list_node = self.ast.node(list_id);
         let list_flags = list_node.flags;
         let is_block_scoped = list_flags == NODE_FLAG_LET || list_flags == NODE_FLAG_CONST;
-        let target_scope = if is_block_scoped {
+        let local = if is_block_scoped {
             self.block_scope_container
         } else {
             self.container
         };
+        let target_scope = self.namespace_target(stmt_id, local);
         let (includes, excludes) = if is_block_scoped {
             (
                 SYMBOL_BLOCK_SCOPED_VARIABLE,
@@ -945,9 +1181,9 @@ impl<'a> Binder<'a> {
                 if dname.end - dname.data == 4 || dname.end - dname.data == 9 {
                     self.check_strict_mode_eval_or_arguments(dname.data, dname.end);
                 }
-                self.declare_symbol(target_scope, decl, includes, excludes);
+                let symbol = self.declare_symbol(target_scope, decl, includes, excludes);
+                self.record_export_scope(decl, target_scope, local);
                 if ambient {
-                    let symbol = self.decl_symbols[decl as usize];
                     if self.symbols[symbol as usize].value_decl == decl {
                         self.ambient_vars.push(symbol);
                     }
@@ -983,6 +1219,7 @@ impl<'a> Binder<'a> {
                 || kind == NODE_IF_STATEMENT
                 || kind == NODE_INTERFACE_DECLARATION
                 || kind == NODE_TYPE_ALIAS_DECLARATION
+                || kind == NODE_MODULE_DECLARATION
             {
                 self.deferred_stmts.push(cur);
             }
@@ -1002,22 +1239,19 @@ impl<'a> Binder<'a> {
         let n = self.ast.node(stmt_id);
         if n.kind == NODE_VARIABLE_STATEMENT {
             self.bind_variable_statement(stmt_id);
-        } else if n.kind == NODE_INTERFACE_DECLARATION {
-            self.declare_symbol(
-                self.block_scope_container,
-                stmt_id,
-                SYMBOL_INTERFACE,
-                SYMBOL_INTERFACE_EXCLUDES,
-            );
+        } else if n.kind == NODE_INTERFACE_DECLARATION || n.kind == NODE_TYPE_ALIAS_DECLARATION {
+            let (flags, excludes) = if n.kind == NODE_INTERFACE_DECLARATION {
+                (SYMBOL_INTERFACE, SYMBOL_INTERFACE_EXCLUDES)
+            } else {
+                (SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_ALIAS_EXCLUDES)
+            };
+            let local = self.block_scope_container;
+            let target = self.namespace_target(stmt_id, local);
+            self.declare_symbol(target, stmt_id, flags, excludes);
+            self.record_export_scope(stmt_id, target, local);
             self.bind_type_parameters(stmt_id);
-        } else if n.kind == NODE_TYPE_ALIAS_DECLARATION {
-            self.declare_symbol(
-                self.block_scope_container,
-                stmt_id,
-                SYMBOL_TYPE_ALIAS,
-                SYMBOL_TYPE_ALIAS_EXCLUDES,
-            );
-            self.bind_type_parameters(stmt_id);
+        } else if n.kind == NODE_MODULE_DECLARATION {
+            self.bind_namespace_declaration(stmt_id);
         } else if n.kind == NODE_BLOCK {
             self.bind_nested_block(stmt_id);
         } else if n.kind == NODE_IF_STATEMENT {
@@ -1059,6 +1293,10 @@ impl<'a> Binder<'a> {
             extra_decls: self.extra_decls,
             decl_symbols: self.decl_symbols,
             ambient_vars: self.ambient_vars,
+            namespace_exports: self.namespace_exports,
+            scope_exports: self.scope_exports,
+            exported_decl_scopes: self.exported_decl_scopes,
+            namespace_depth_error: self.namespace_depth_error,
             diagnostics: self.diagnostics,
         }
     }

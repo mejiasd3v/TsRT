@@ -16,16 +16,16 @@
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
 use crate::binder::{
-    declaration_head, hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER, DIAG_INVALID_USE_IN_STRICT_MODE,
-    SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_FUNCTION, SYMBOL_INTERFACE, SYMBOL_TYPE_ALIAS,
-    SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE,
+    ambient_declaration, declaration_head, hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER,
+    DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_FUNCTION, SYMBOL_INTERFACE,
+    SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
 };
 use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION,
     NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INTERFACE_DECLARATION, NODE_LITERAL_TYPE,
-    NODE_METHOD_SIGNATURE,
+    NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
     NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
@@ -170,12 +170,18 @@ pub const DIAG_NO_COMMON_PROPERTIES: u32 = 2559;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
 pub const DIAG_WRONG_TYPE_ARG_COUNT: u32 = 2558;
 pub const DIAG_NO_OVERLOAD_ARG_COUNT: u32 = 2575;
+pub const DIAG_CANNOT_FIND_NAMESPACE: u32 = 2503;
 pub const DIAG_ASSIGN_CONST: u32 = 2588;
 pub const DIAG_ASSIGN_FUNCTION: u32 = 2630;
+pub const DIAG_ASSIGN_NAMESPACE: u32 = 2631;
 pub const DIAG_PROP_MODIFIERS: u32 = 2687;
 pub const DIAG_VOID_TRUTHINESS: u32 = 1345;
 pub const DIAG_OBJECT_UNKNOWN: u32 = 2571;
 pub const DIAG_TYPE_ONLY_VALUE: u32 = 2693;
+pub const DIAG_MISSING_NAMESPACE_EXPORT: u32 = 2694;
+pub const DIAG_TYPE_AS_NAMESPACE: u32 = 2702;
+pub const DIAG_NAMESPACE_AS_VALUE: u32 = 2708;
+pub const DIAG_NAMESPACE_AS_TYPE: u32 = 2709;
 pub const DIAG_SUBSEQUENT_PROP_TYPE: u32 = 2717;
 pub const DIAG_CALL_POSSIBLY_UNDEFINED: u32 = 2722;
 pub const DIAG_CALL_POSSIBLY_NULL: u32 = 2721;
@@ -953,7 +959,13 @@ impl CheckedProgram {
                     }
                     cur = nodes[n.first_child as usize].next_sibling;
                     continue;
-                } else if kind == NODE_BLOCK {
+                } else if kind == NODE_MODULE_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if kind == NODE_BLOCK || kind == NODE_MODULE_BLOCK {
                     if n.first_child != NONE {
                         if next != NONE {
                             stack.push(next);
@@ -1098,7 +1110,13 @@ impl CheckedProgram {
                     }
                     cur = nodes[n.first_child as usize].next_sibling;
                     continue;
-                } else if kind == NODE_BLOCK {
+                } else if kind == NODE_MODULE_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if kind == NODE_BLOCK || kind == NODE_MODULE_BLOCK {
                     if n.first_child != NONE {
                         if next != NONE {
                             stack.push(next);
@@ -1580,6 +1598,21 @@ impl<'a> Checker<'a> {
     fn flow_key(&self, expr: u32) -> Option<FlowKey> {
         let id = unwrap_parens(self.ast, expr);
         let n = self.ast.node(id);
+        if self.bound.has_namespaces()
+            && (n.kind == NODE_PROPERTY_ACCESS_EXPRESSION || n.kind == NODE_ELEMENT_ACCESS_EXPRESSION)
+        {
+            if let Some(namespace) = self.namespace_receiver(n.first_child, 0) {
+                let name = self.ast.node(n.first_child).next_sibling;
+                let key = self.namespace_member_name(name, n.kind == NODE_ELEMENT_ACCESS_EXPRESSION)?;
+                let symbol = self.bound.lookup_export(self.bytes, namespace, key)?;
+                let flags = self.bound.symbols[symbol as usize].flags;
+                return if flags & SYMBOL_VALUE != 0 && flags & (SYMBOL_FUNCTION | SYMBOL_VALUE_MODULE) == 0 {
+                    Some(FlowKey { symbol, property: NONE })
+                } else {
+                    None
+                };
+            }
+        }
         let (base, property) = if n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             (unwrap_parens(self.ast, n.first_child), self.ast.node(n.first_child).next_sibling)
         } else if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
@@ -1708,8 +1741,13 @@ impl<'a> Checker<'a> {
         } else {
             let sym = &self.bound.symbols[key.symbol as usize];
             let flags = self.sym_flags_ext[key.symbol as usize];
+            let same_scope = if self.bound.has_namespaces() {
+                self.variable_execution_scope(key.symbol)
+            } else {
+                self.is_same_function_scope(self.current_scope, sym.scope_id)
+            };
             if flags & EXT_AMBIENT_VAR == 0 && (flags & EXT_UNINIT != 0 || pos < sym.name_start)
-                && self.is_same_function_scope(self.current_scope, sym.scope_id)
+                && same_scope
             {
                 self.union_of(declared, TY_UNDEFINED)
             } else {
@@ -3850,6 +3888,50 @@ impl<'a> Checker<'a> {
         Ok(TY_ERROR)
     }
 
+    fn resolve_qualified_name(
+        &mut self, name: u32, meaning: u32, depth: u32, emit_diags: bool,
+    ) -> Result<Option<u32>, CheckError> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: self.ast.first_token_start(name), reason: "qualified name depth exceeded" });
+        }
+        let node = *self.ast.node(name);
+        if node.kind == Kind::Identifier as u16 {
+            let bytes = self.node_bytes(name);
+            if let Some(symbol) = self.bound.resolve_space(self.bytes, self.current_scope, bytes, meaning) {
+                return Ok(Some(symbol));
+            }
+            if emit_diags {
+                let code = if self.bound.resolve_type(self.bytes, self.current_scope, bytes).is_some() {
+                    DIAG_TYPE_AS_NAMESPACE
+                } else {
+                    DIAG_CANNOT_FIND_NAMESPACE
+                };
+                self.error_at(node.data, code);
+            }
+            return Ok(None);
+        }
+        let left = node.first_child;
+        if let Some(namespace) = self.resolve_qualified_name(left, SYMBOL_NAMESPACE, depth + 1, emit_diags)? {
+            let right = self.ast.node(left).next_sibling;
+            if let Some(symbol) = self.bound.lookup_export(self.bytes, namespace, self.node_bytes(right)) {
+                let flags = self.bound.symbols[symbol as usize].flags;
+                if flags & meaning != 0 {
+                    return Ok(Some(symbol));
+                }
+                if meaning == SYMBOL_TYPE && flags & SYMBOL_VALUE != 0 && flags & SYMBOL_NAMESPACE == 0 {
+                    if emit_diags {
+                        self.error_at(self.ast.first_token_start(name), DIAG_VALUE_AS_TYPE);
+                    }
+                    return Ok(None);
+                }
+            }
+            if emit_diags {
+                self.error_at(self.ast.node(right).data, DIAG_MISSING_NAMESPACE_EXPORT);
+            }
+        }
+        Ok(None)
+    }
+
     fn resolve_type_node(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
@@ -3918,6 +4000,13 @@ impl<'a> Checker<'a> {
                 });
             }
             let name_node = *self.ast.node(name_id);
+            if name_node.kind == NODE_QUALIFIED_NAME {
+                let pos = self.ast.first_token_start(name_id);
+                if let Some(symbol) = self.resolve_qualified_name(name_id, SYMBOL_TYPE, 0, true)? {
+                    return self.resolve_type_reference(symbol, name_node.next_sibling, pos);
+                }
+                return self.check_invalid_type_arguments(name_node.next_sibling, pos);
+            }
             let name_bytes = &self.bytes[name_node.data as usize..name_node.end as usize];
             let mut i = self.method_params.len();
             while i > self.method_param_floor {
@@ -3936,6 +4025,12 @@ impl<'a> Checker<'a> {
                     self.bound.resolve_type(self.bytes, self.current_scope, name_bytes)
                 {
                     return self.resolve_type_reference(sym_id, name_node.next_sibling, name_node.data);
+                }
+                if self.bound.has_namespaces() && self.bound.resolve_space(
+                    self.bytes, self.current_scope, name_bytes, SYMBOL_NAMESPACE,
+                ).is_some() {
+                    self.error_at(name_node.data, DIAG_NAMESPACE_AS_TYPE);
+                    return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
                 }
                 if self
                     .bound
@@ -4417,7 +4512,7 @@ impl<'a> Checker<'a> {
             if type_decl == NONE {
                 return Ok(TY_ERROR);
             }
-            let alias_name = self.ast.node(type_decl).first_child;
+            let alias_name = declaration_head(self.ast, type_decl);
             let rhs_id = self.ast.node(alias_name).next_sibling;
             if rhs_id == NONE {
                 return Err(CheckError {
@@ -4435,7 +4530,7 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let tnn = *self.ast.node(target_name_id);
-                if tnn.next_sibling != NONE {
+                if tnn.next_sibling != NONE || tnn.kind == NODE_QUALIFIED_NAME {
                     if self.generic_base_alias_cycle(base_sym_id, guard_start) {
                         return Ok(TY_ERROR);
                     }
@@ -4443,7 +4538,7 @@ impl<'a> Checker<'a> {
                     return self.check_interface_base_type(ty, base_name_pos);
                 }
                 let tname_bytes = &self.bytes[tnn.data as usize..tnn.end as usize];
-                let alias_scope = self.bound.symbols[base_sym_id as usize].scope_id;
+                let alias_scope = self.type_declaration_scope(type_decl, self.bound.symbols[base_sym_id as usize].scope_id);
                 if let Some(next_sym) =
                     self.bound.resolve_type(self.bytes, alias_scope, tname_bytes)
                 {
@@ -4504,7 +4599,7 @@ impl<'a> Checker<'a> {
             }
             self.alias_chain_guard.push(symbol);
             let decl = bound_symbol.type_decl;
-            let name = self.ast.node(decl).first_child;
+            let name = declaration_head(self.ast, decl);
             let (mut rhs, _) = self.skip_type_parameters(self.ast.node(name).next_sibling);
             while rhs != NONE && self.ast.node(rhs).kind == NODE_PARENTHESIZED_TYPE {
                 rhs = self.ast.node(rhs).first_child;
@@ -4512,10 +4607,18 @@ impl<'a> Checker<'a> {
             if rhs == NONE || self.ast.node(rhs).kind != parser::NODE_TYPE_REFERENCE {
                 break;
             }
-            let target = self.node_bytes(self.ast.node(rhs).first_child);
-            let local = self.node_scope[decl as usize];
-            let scope = if local == NONE { bound_symbol.scope_id } else { local };
-            if let Some(next) = self.bound.resolve_type(self.bytes, scope, target) {
+            let target = self.ast.node(rhs).first_child;
+            let scope = self.type_declaration_scope(decl, bound_symbol.scope_id);
+            let next_symbol = if self.ast.node(target).kind == NODE_QUALIFIED_NAME {
+                let save_scope = self.current_scope;
+                self.current_scope = scope;
+                let resolved = self.resolve_qualified_name(target, SYMBOL_TYPE, 0, false).ok().flatten();
+                self.current_scope = save_scope;
+                resolved
+            } else {
+                self.bound.resolve_type(self.bytes, scope, self.node_bytes(target))
+            };
+            if let Some(next) = next_symbol {
                 symbol = next;
             } else {
                 break;
@@ -4674,11 +4777,8 @@ impl<'a> Checker<'a> {
                 reason: "type nesting depth exceeded",
             });
         }
-        let symbol = &self.bound.symbols[sym_id as usize];
-        let param_scope = self.node_scope[symbol.type_decl as usize];
-        let owner_scope = if param_scope == NONE { symbol.scope_id } else { param_scope };
+        let symbol_scope = self.bound.symbols[sym_id as usize].scope_id;
         let save_scope = self.current_scope;
-        self.current_scope = owner_scope;
 
         // Collect all merged interface declarations (usually 1).
         let mut decls: Vec<u32> = Vec::with_capacity(2);
@@ -4728,7 +4828,9 @@ impl<'a> Checker<'a> {
             self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_BASE_RESOLVING;
             let mut hi = 0usize;
             while hi < heritages.len() {
-                let (_d_id, clause_id) = heritages[hi];
+                let (d_id, clause_id) = heritages[hi];
+                let scope = self.type_declaration_scope(d_id, symbol_scope);
+                self.current_scope = scope;
                 let base_name_id = match self.validate_heritage_clause(clause_id) {
                     Ok(nid) => nid,
                     Err(e) => {
@@ -4739,14 +4841,19 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let bnn = *self.ast.node(base_name_id);
-                let base_bytes = &self.bytes[bnn.data as usize..bnn.end as usize];
-                if let Some(base_sym_id) =
-                    self.bound.resolve_type(self.bytes, owner_scope, base_bytes)
-                {
+                let base_pos = self.ast.first_token_start(base_name_id);
+                let qualified = bnn.kind == NODE_QUALIFIED_NAME;
+                let base_bytes = if qualified { b"" } else { self.node_bytes(base_name_id) };
+                let base_symbol = if qualified {
+                    self.resolve_qualified_name(base_name_id, SYMBOL_TYPE, 0, emit_diags)?
+                } else {
+                    self.bound.resolve_type(self.bytes, scope, base_bytes)
+                };
+                if let Some(base_sym_id) = base_symbol {
                     let guard_start = self.alias_chain_guard.len();
                     self.struct_depth += 1;
                     let base_res =
-                        self.resolve_interface_base_target(base_sym_id, bnn.next_sibling, bnn.data, guard_start);
+                        self.resolve_interface_base_target(base_sym_id, bnn.next_sibling, base_pos, guard_start);
                     self.struct_depth -= 1;
                     self.alias_chain_guard.truncate(guard_start);
                     let base_ty = match base_res {
@@ -4808,14 +4915,16 @@ impl<'a> Checker<'a> {
                                 continue;
                             }
                             if slot.node != NONE && slot.node != index.node {
-                                return Err(CheckError { pos: bnn.data, reason: "merged indexed interface bases" });
+                                return Err(CheckError { pos: base_pos, reason: "merged indexed interface bases" });
                             }
                             *slot = index;
                         }
                     }
+                } else if qualified {
+                    self.check_invalid_type_arguments(bnn.next_sibling, base_pos)?;
                 } else if self
                     .bound
-                    .resolve(self.bytes, owner_scope, base_bytes)
+                    .resolve(self.bytes, scope, base_bytes)
                     .is_some()
                 {
                     if emit_diags {
@@ -4848,6 +4957,7 @@ impl<'a> Checker<'a> {
         let mut indexes = NO_INDEXES;
         while dj < decls.len() {
             let d_id = decls[dj];
+            self.current_scope = self.type_declaration_scope(d_id, symbol_scope);
             let res = self.resolve_interface_decl_members(
                 d_id,
                 scratch_start,
@@ -4880,6 +4990,15 @@ impl<'a> Checker<'a> {
         let result = self.resolve_type_symbol_in_scope(sym_id);
         self.method_param_floor = prev;
         result
+    }
+
+    fn type_declaration_scope(&self, decl: u32, owner: u32) -> u32 {
+        let parameter_scope = self.node_scope[decl as usize];
+        if parameter_scope == NONE {
+            self.bound.declaration_scope(decl, owner)
+        } else {
+            parameter_scope
+        }
     }
 
     fn resolve_type_symbol_in_scope(&mut self, sym_id: u32) -> Result<u32, CheckError> {
@@ -4930,8 +5049,7 @@ impl<'a> Checker<'a> {
         }
         let owner_scope = self.bound.symbols[sym_id as usize].scope_id;
         let save_scope = self.current_scope;
-        let param_scope = self.node_scope[type_decl as usize];
-        self.current_scope = if param_scope == NONE { owner_scope } else { param_scope };
+        self.current_scope = self.type_declaration_scope(type_decl, owner_scope);
 
         if (flags & SYMBOL_INTERFACE) != 0 {
             let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, sym_id);
@@ -4963,7 +5081,7 @@ impl<'a> Checker<'a> {
         }
 
         if (flags & SYMBOL_TYPE_ALIAS) != 0 {
-            let name_id = self.ast.node(type_decl).first_child;
+            let name_id = declaration_head(self.ast, type_decl);
             let (mut rhs_id, _) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
             while rhs_id != NONE && self.ast.node(rhs_id).kind == NODE_PARENTHESIZED_TYPE {
                 rhs_id = self.ast.node(rhs_id).first_child;
@@ -5040,6 +5158,9 @@ impl<'a> Checker<'a> {
     }
 
     fn ingest_bind_diagnostics(&mut self) -> Result<(), CheckError> {
+        if let Some(pos) = self.bound.namespace_depth_error {
+            return Err(CheckError { pos, reason: "namespace binding depth exceeded" });
+        }
         let mut i = 0usize;
         while i < self.bound.diagnostics.len() {
             let d = self.bound.diagnostics[i];
@@ -5063,7 +5184,7 @@ impl<'a> Checker<'a> {
             let sn = *self.ast.node(stmt);
             if sn.kind == NODE_FUNCTION_DECLARATION {
                 let name_id = declaration_head(self.ast, stmt);
-                let ambient = name_id != sn.first_child;
+                let ambient = ambient_declaration(self.ast, stmt);
                 if ambient {
                     self.check_declaration_directives(stmt)?;
                 }
@@ -5180,6 +5301,16 @@ impl<'a> Checker<'a> {
                         decl = self.ast.node(decl).next_sibling;
                     }
                 }
+            } else if sn.kind == NODE_MODULE_DECLARATION {
+                let save_scope = self.current_scope;
+                self.current_scope = self.node_scope[stmt as usize];
+                let body = self.ast.node(declaration_head(self.ast, stmt)).next_sibling;
+                if self.ast.node(body).kind == NODE_MODULE_BLOCK {
+                    self.collect_functions_in_list(self.ast.node(body).first_child, NONE)?;
+                } else {
+                    self.collect_functions_in_list(body, NONE)?;
+                }
+                self.current_scope = save_scope;
             } else if sn.kind == NODE_BLOCK && !self.opts.reject_extended_syntax {
                 let block_first = sn.first_child;
                 if block_first != NONE {
@@ -5216,10 +5347,11 @@ impl<'a> Checker<'a> {
         }
         let (name_id, type_id, init_id) = split_var_decl(self.ast, value_decl);
         let name_pos = self.ast.node(name_id).data;
+        let scope = self.bound.declaration_scope(value_decl, self.bound.symbols[sym_id as usize].scope_id);
         let ambient = (self.sym_flags_ext[sym_id as usize] & EXT_AMBIENT_VAR) != 0;
         if type_id != NONE {
             let save_scope = self.current_scope;
-            self.current_scope = self.bound.symbols[sym_id as usize].scope_id;
+            self.current_scope = scope;
             let ann = self.parse_annotation(type_id)?;
             self.current_scope = save_scope;
             self.sym_types[sym_id as usize] = ann;
@@ -5240,7 +5372,7 @@ impl<'a> Checker<'a> {
         let save_scope = self.current_scope;
         let save_in_fn = self.in_fn_body;
         let save_flow_floor = self.flow_floor;
-        self.current_scope = self.bound.symbols[sym_id as usize].scope_id;
+        self.current_scope = scope;
         self.in_fn_body = self.current_scope != 0;
         self.flow_floor = self.flow_facts.len();
         let init_ty = self.check_expr(init_id)?;
@@ -5273,14 +5405,57 @@ impl<'a> Checker<'a> {
         false
     }
 
+    fn variable_execution_scope(&self, symbol: u32) -> bool {
+        let sym = &self.bound.symbols[symbol as usize];
+        let decl_scope = self.bound.declaration_scope(sym.value_decl, sym.scope_id);
+        let mut scope = self.current_scope;
+        while scope != NONE {
+            if scope == decl_scope {
+                return true;
+            }
+            let record = &self.bound.scopes[scope as usize];
+            if record.kind == NODE_FUNCTION_DECLARATION || record.kind == NODE_MODULE_DECLARATION {
+                return false;
+            }
+            scope = record.parent;
+        }
+        false
+    }
+
+    fn variable_used_before_declaration(&self, symbol: u32, pos: u32) -> bool {
+        let sym = &self.bound.symbols[symbol as usize];
+        if pos >= sym.name_start || self.sym_flags_ext[symbol as usize] & EXT_AMBIENT_VAR != 0 {
+            return false;
+        }
+        let decl_scope = self.bound.declaration_scope(sym.value_decl, sym.scope_id);
+        let mut scope = self.current_scope;
+        while scope != NONE {
+            if scope == decl_scope || (decl_scope != sym.scope_id
+                && self.bound.exports_of_scope(scope) == Some(sym.scope_id))
+            {
+                return true;
+            }
+            let record = &self.bound.scopes[scope as usize];
+            if record.kind == NODE_FUNCTION_DECLARATION {
+                break;
+            }
+            scope = record.parent;
+        }
+        false
+    }
+
     fn check_var_used_before_decl(&mut self, sym_id: u32, ty: u32, pos: u32, check_uninit: bool) -> bool {
         let sym = &self.bound.symbols[sym_id as usize];
         let ext = self.sym_flags_ext[sym_id as usize];
         if (ext & EXT_AMBIENT_VAR) != 0 {
             return false;
         }
-        let same_fn = self.is_same_function_scope(self.current_scope, sym.scope_id);
-        let used_before_decl = same_fn && pos < sym.name_start;
+        let (same_fn, used_before_decl) = if self.bound.has_namespaces() {
+            (self.variable_execution_scope(sym_id), self.variable_used_before_declaration(sym_id, pos))
+        } else {
+            let same_fn = self.is_same_function_scope(self.current_scope, sym.scope_id);
+            (same_fn, same_fn && pos < sym.name_start)
+        };
         if used_before_decl && (sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE) != 0 {
             self.error_at(pos, DIAG_BLOCK_SCOPED_USED_BEFORE_DECL);
         }
@@ -5329,7 +5504,16 @@ impl<'a> Checker<'a> {
                 if (flags & SYMBOL_FUNCTION) != 0 {
                     return Ok((TY_FUNCTION, sym_id));
                 }
+                if flags & SYMBOL_VALUE_MODULE != 0 {
+                    return Err(CheckError { pos, reason: "namespace used as a value" });
+                }
                 return Ok((self.read_variable_value(sym_id, pos, for_call)?, sym_id));
+            }
+            if self.bound.has_namespaces() && self.bound.resolve_space(
+                self.bytes, self.current_scope, name_bytes, SYMBOL_NAMESPACE,
+            ).is_some() {
+                self.error_at(pos, DIAG_NAMESPACE_AS_VALUE);
+                return Ok((TY_ERROR, NONE));
             }
             if self
                 .bound
@@ -5486,6 +5670,7 @@ impl<'a> Checker<'a> {
                 && self.ast.node(obj_id).kind == Kind::Identifier as u16
                 && self.node_bytes(obj_id) == b"Error"
                 && self.node_bytes(prop_id) == b"isError"
+                && self.bound.resolve(self.bytes, self.current_scope, b"Error").is_none()
             {
                 let pos = if is_paren_callee {
                     outer_callee_pos
@@ -6820,6 +7005,67 @@ impl<'a> Checker<'a> {
         Ok(got)
     }
 
+    fn namespace_member_name(&self, name: u32, keyed: bool) -> Option<&'a [u8]> {
+        if !keyed {
+            return Some(self.node_bytes(name));
+        }
+        let literal = self.literal_origin(name);
+        let node = self.ast.node(literal);
+        if node.kind == Kind::StringLiteral as u16 && node.flags as u32 & FLAG_CONTAINS_ESCAPE == 0 {
+            let bytes = self.node_bytes(literal);
+            return Some(&bytes[1..bytes.len() - 1]);
+        }
+        None
+    }
+
+    fn namespace_receiver(&self, expr: u32, depth: u32) -> Option<u32> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return None;
+        }
+        let expr = unwrap_parens(self.ast, expr);
+        let node = self.ast.node(expr);
+        let symbol = if node.kind == Kind::Identifier as u16 {
+            self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(expr))?
+        } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION || node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+            let parent = self.namespace_receiver(node.first_child, depth + 1)?;
+            let name = self.ast.node(node.first_child).next_sibling;
+            let key = self.namespace_member_name(name, node.kind == NODE_ELEMENT_ACCESS_EXPRESSION)?;
+            self.bound.lookup_export(self.bytes, parent, key)?
+        } else {
+            return None;
+        };
+        if self.bound.symbols[symbol as usize].flags & SYMBOL_VALUE_MODULE != 0 { Some(symbol) } else { None }
+    }
+
+    fn check_namespace_member(
+        &mut self, namespace: u32, key: &[u8], pos: u32, writing: bool, key_base: Option<u32>,
+    ) -> Result<u32, CheckError> {
+        if let Some(symbol) = self.bound.lookup_export(self.bytes, namespace, key) {
+            let flags = self.bound.symbols[symbol as usize].flags;
+            if flags & SYMBOL_FUNCTION != 0 {
+                return self.function_value(symbol);
+            }
+            if flags & SYMBOL_VALUE_MODULE != 0 {
+                return Err(CheckError { pos, reason: "namespace used as a value" });
+            }
+            if flags & SYMBOL_VALUE != 0 {
+                if writing && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0 {
+                    self.error_at(pos, DIAG_READONLY_PROPERTY);
+                    return Ok(TY_ERROR);
+                }
+                let declared = self.resolve_variable_symbol(symbol)?;
+                let key = FlowKey { symbol, property: NONE };
+                return Ok(if writing { declared } else { self.flow_type(key, declared) });
+            }
+        }
+        if let Some(base) = key_base {
+            self.error_at(base, DIAG_ELEMENT_IMPLICITLY_ANY_INDEX);
+        } else {
+            self.error_at(pos, DIAG_PROPERTY_MISSING_ON_TYPE);
+        }
+        Ok(TY_ERROR)
+    }
+
     fn check_property_access_mode(&mut self, access_id: u32, writing: bool) -> Result<u32, CheckError> {
         let n = *self.ast.node(access_id);
         let obj_id = n.first_child;
@@ -6827,6 +7073,11 @@ impl<'a> Checker<'a> {
         let obj_pos = self.ast.first_token_start(obj_id);
         let prop_node = *self.ast.node(prop_id);
         let prop_bytes = &self.bytes[prop_node.data as usize..prop_node.end as usize];
+        if self.bound.has_namespaces() {
+            if let Some(namespace) = self.namespace_receiver(obj_id, 0) {
+                return self.check_namespace_member(namespace, prop_bytes, prop_node.data, writing, None);
+            }
+        }
         let obj_ty = self.check_expr(obj_id)?;
         if obj_ty == TY_ANY || obj_ty == TY_ERROR {
             return Ok(obj_ty);
@@ -7074,6 +7325,13 @@ impl<'a> Checker<'a> {
         let idx_id = self.ast.node(base_id).next_sibling;
         let base_pos = self.ast.first_token_start(base_id);
         let idx_pos = self.ast.first_token_start(idx_id);
+        if self.bound.has_namespaces() {
+            if let Some(namespace) = self.namespace_receiver(base_id, 0) {
+                let key = self.namespace_member_name(idx_id, true)
+                    .ok_or(CheckError { pos: idx_pos, reason: "computed namespace member" })?;
+                return self.check_namespace_member(namespace, key, idx_pos, writing, Some(base_pos));
+            }
+        }
         let base_ty = self.check_expr(base_id)?;
         let idx_ty = self.check_expr(idx_id)?;
         if base_ty == TY_ANY || base_ty == TY_ERROR {
@@ -7332,13 +7590,16 @@ impl<'a> Checker<'a> {
             if let Some(symbol) = self.bound.resolve(self.bytes, self.current_scope, name) {
                 let sym = &self.bound.symbols[symbol as usize];
                 let flags = self.sym_flags_ext[symbol as usize];
-                if sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 && flags & EXT_AMBIENT_VAR == 0
-                    && node.data < sym.name_start && self.is_same_function_scope(self.current_scope, sym.scope_id)
+                if sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
+                    && self.variable_used_before_declaration(symbol, node.data)
                 {
                     self.error_at(node.data, DIAG_BLOCK_SCOPED_USED_BEFORE_DECL);
                 }
                 if sym.flags & SYMBOL_FUNCTION != 0 {
                     self.error_at(node.data, DIAG_ASSIGN_FUNCTION);
+                    TY_ERROR
+                } else if sym.flags & SYMBOL_VALUE_MODULE != 0 {
+                    self.error_at(node.data, DIAG_ASSIGN_NAMESPACE);
                     TY_ERROR
                 } else if flags & EXT_IS_CONST != 0 {
                     self.error_at(node.data, DIAG_ASSIGN_CONST);
@@ -7628,7 +7889,7 @@ impl<'a> Checker<'a> {
 
     fn check_variable_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
         let list_id = declaration_head(self.ast, stmt_id);
-        let ambient = list_id != self.ast.node(stmt_id).first_child;
+        let ambient = ambient_declaration(self.ast, stmt_id);
         if ambient {
             self.check_declaration_directives(stmt_id)?;
         }
@@ -8034,11 +8295,46 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn check_namespace_declaration(&mut self, id: u32) -> Result<(), CheckError> {
+        let namespace = self.bound.decl_symbols[id as usize];
+        if namespace == NONE {
+            return Err(CheckError { pos: self.ast.node(id).data, reason: "missing namespace binding" });
+        }
+        if self.bound.symbols[namespace as usize].flags & SYMBOL_FUNCTION != 0 {
+            return Err(CheckError { pos: self.ast.node(id).data, reason: "namespace merged with a function" });
+        }
+        let scope = self.current_scope;
+        let floor = self.flow_floor;
+        let reachable = self.reachable;
+        self.current_scope = self.node_scope[id as usize];
+        self.flow_floor = self.flow_facts.len();
+        self.reachable = true;
+        let body = self.ast.node(declaration_head(self.ast, id)).next_sibling;
+        let body_node = self.ast.node(body);
+        if body_node.kind == NODE_MODULE_BLOCK {
+            let mut statement = body_node.first_child;
+            while statement != NONE {
+                self.check_statement(statement)?;
+                statement = self.ast.node(statement).next_sibling;
+            }
+        } else {
+            self.check_namespace_declaration(body)?;
+        }
+        self.rewind_flow(self.flow_floor);
+        self.flow_floor = floor;
+        self.reachable = reachable;
+        self.current_scope = scope;
+        Ok(())
+    }
+
     fn check_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
         let sn = *self.ast.node(stmt_id);
         let kind = sn.kind;
         if kind == NODE_VARIABLE_STATEMENT {
             return self.check_variable_statement(stmt_id);
+        }
+        if kind == NODE_MODULE_DECLARATION {
+            return self.check_namespace_declaration(stmt_id);
         }
         if kind == NODE_EXPRESSION_STATEMENT {
             self.check_expr(sn.first_child)?;
