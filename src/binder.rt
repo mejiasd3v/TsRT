@@ -17,9 +17,9 @@
 //   isolation and reused directly by the checker.
 
 use crate::parser::{
-    Ast, NODE_BLOCK, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
+    Ast, NODE_BLOCK, NODE_CASE_CLAUSE, NODE_ENUM_DECLARATION, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
     NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
-    NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+    NODE_SWITCH_STATEMENT, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
 
@@ -34,6 +34,7 @@ pub const SYMBOL_CLASS: u32 = 1 << 5;
 pub const SYMBOL_INTERFACE: u32 = 1 << 6;
 pub const SYMBOL_CONST_ENUM: u32 = 1 << 7;
 pub const SYMBOL_REGULAR_ENUM: u32 = 1 << 8;
+pub const SYMBOL_ENUM: u32 = SYMBOL_CONST_ENUM | SYMBOL_REGULAR_ENUM;
 pub const SYMBOL_VALUE_MODULE: u32 = 1 << 9;
 pub const SYMBOL_NAMESPACE_MODULE: u32 = 1 << 10;
 pub const SYMBOL_OBJECT_LITERAL: u32 = 1 << 12;
@@ -57,7 +58,7 @@ pub const SYMBOL_VALUE: u32 = SYMBOL_FUNCTION_SCOPED_VARIABLE
     | SYMBOL_GET_ACCESSOR
     | SYMBOL_SET_ACCESSOR;
 
-pub const SYMBOL_TYPE: u32 = SYMBOL_INTERFACE | SYMBOL_TYPE_ALIAS | SYMBOL_TYPE_PARAMETER;
+pub const SYMBOL_TYPE: u32 = SYMBOL_INTERFACE | SYMBOL_TYPE_ALIAS | SYMBOL_TYPE_PARAMETER | SYMBOL_ENUM | SYMBOL_ENUM_MEMBER;
 pub const SYMBOL_NAMESPACE: u32 = SYMBOL_VALUE_MODULE | SYMBOL_NAMESPACE_MODULE;
 
 pub const SYMBOL_FUNCTION_SCOPED_VARIABLE_EXCLUDES: u32 =
@@ -138,6 +139,7 @@ pub struct BoundProgram {
     pub ambient_vars: Vec<u32>,
     // Namespace export tables are shared by all declarations of the namespace symbol.
     namespace_exports: Vec<u32>,
+    pub has_enums: bool,
     // A lexical body owns private names and consults its shared export table before its parent.
     scope_exports: Vec<u32>,
     exported_decl_scopes: Vec<u32>,
@@ -663,6 +665,7 @@ struct Binder<'a> {
     decl_symbols: Vec<u32>,
     ambient_vars: Vec<u32>,
     namespace_exports: Vec<u32>,
+    has_enums: bool,
     scope_exports: Vec<u32>,
     exported_decl_scopes: Vec<u32>,
     namespace_depth_error: Option<u32>,
@@ -697,6 +700,7 @@ impl<'a> Binder<'a> {
             decl_symbols: vec![NONE; node_count],
             ambient_vars: Vec::new(),
             namespace_exports: Vec::new(),
+            has_enums: false,
             scope_exports: Vec::new(),
             exported_decl_scopes: Vec::new(),
             namespace_depth_error: None,
@@ -897,8 +901,9 @@ impl<'a> Binder<'a> {
 
     fn declare_symbol(&mut self, scope_id: u32, decl_id: u32, includes: u32, excludes: u32) -> u32 {
         let name_node = self.ast.node(declaration_head(self.ast, decl_id));
-        let name_start = name_node.data;
-        let name_end = name_node.end;
+        let quoted = includes == SYMBOL_ENUM_MEMBER && name_node.kind == Kind::StringLiteral as u16;
+        let name_start = name_node.data + u32::from(quoted);
+        let name_end = name_node.end - u32::from(quoted);
         let name_pos = name_node.pos;
         let name = &self.bytes[name_start as usize..name_end as usize];
         let hash = hash_bytes(name);
@@ -1015,7 +1020,7 @@ impl<'a> Binder<'a> {
         let target = self.namespace_target(id, local);
         let has_value = self.namespace_has_value(id, self.namespace_depth);
         let includes = if has_value { SYMBOL_VALUE_MODULE } else { SYMBOL_NAMESPACE_MODULE };
-        let excludes = if has_value { SYMBOL_VALUE & !(SYMBOL_VALUE_MODULE | SYMBOL_FUNCTION) } else { 0 };
+        let excludes = if has_value { SYMBOL_VALUE & !(SYMBOL_VALUE_MODULE | SYMBOL_FUNCTION | SYMBOL_ENUM) } else { 0 };
         let symbol = self.declare_symbol(target, id, includes, excludes);
         self.record_export_scope(id, target, local);
         let i = symbol as usize;
@@ -1050,6 +1055,50 @@ impl<'a> Binder<'a> {
         self.namespace_ambient = saved_ambient;
         self.block_scope_container = local;
         self.container = saved_container;
+    }
+
+    fn bind_enum_declaration(&mut self, id: u32) {
+        self.has_enums = true;
+        let node = self.ast.node(id);
+        let local = self.block_scope_container;
+        let target = self.namespace_target(id, local);
+        let meaning = if self.ast.has_declaration_modifier(node, Kind::ConstKeyword) {
+            SYMBOL_CONST_ENUM
+        } else {
+            SYMBOL_REGULAR_ENUM
+        };
+        let permits_merge = SYMBOL_ENUM | SYMBOL_VALUE_MODULE | SYMBOL_NAMESPACE_MODULE;
+        let symbol = self.declare_symbol(target, id, meaning, (SYMBOL_VALUE | SYMBOL_TYPE) & !permits_merge);
+        self.record_export_scope(id, target, local);
+        let scope = self.push_scope(id, local);
+        if self.namespace_exports.len() <= symbol as usize {
+            self.namespace_exports.resize(symbol as usize + 1, NONE);
+        }
+        self.namespace_exports[symbol as usize] = scope;
+        let mut member = self.ast.node(declaration_head(self.ast, id)).next_sibling;
+        while member != NONE {
+            self.declare_symbol(scope, member, SYMBOL_ENUM_MEMBER, SYMBOL_ENUM_MEMBER);
+            member = self.ast.node(member).next_sibling;
+        }
+    }
+
+    fn bind_switch_statement(&mut self, id: u32) {
+        let value = self.ast.node(id).first_child;
+        let block = self.ast.node(value).next_sibling;
+        let saved = self.block_scope_container;
+        self.block_scope_container = self.push_scope(block, saved);
+        let mut clause = self.ast.node(block).first_child;
+        while clause != NONE {
+            let node = self.ast.node(clause);
+            let statements = if node.kind == NODE_CASE_CLAUSE {
+                self.ast.node(node.first_child).next_sibling
+            } else {
+                node.first_child
+            };
+            self.bind_each_statement_functions_first(statements);
+            clause = self.ast.node(clause).next_sibling;
+        }
+        self.block_scope_container = saved;
     }
 
     fn check_namespace_visibility(&mut self, lexical: u32, exports: u32) {
@@ -1254,7 +1303,7 @@ impl<'a> Binder<'a> {
                 || kind == NODE_IF_STATEMENT
                 || kind == NODE_INTERFACE_DECLARATION
                 || kind == NODE_TYPE_ALIAS_DECLARATION
-                || kind == NODE_MODULE_DECLARATION
+                || kind == NODE_MODULE_DECLARATION || kind == NODE_ENUM_DECLARATION || kind == NODE_SWITCH_STATEMENT
             {
                 self.deferred_stmts.push(cur);
             }
@@ -1287,6 +1336,10 @@ impl<'a> Binder<'a> {
             self.bind_type_parameters(stmt_id);
         } else if n.kind == NODE_MODULE_DECLARATION {
             self.bind_namespace_declaration(stmt_id);
+        } else if n.kind == NODE_ENUM_DECLARATION {
+            self.bind_enum_declaration(stmt_id);
+        } else if n.kind == NODE_SWITCH_STATEMENT {
+            self.bind_switch_statement(stmt_id);
         } else if n.kind == NODE_BLOCK {
             self.bind_nested_block(stmt_id);
         } else if n.kind == NODE_IF_STATEMENT {
@@ -1329,6 +1382,7 @@ impl<'a> Binder<'a> {
             decl_symbols: self.decl_symbols,
             ambient_vars: self.ambient_vars,
             namespace_exports: self.namespace_exports,
+            has_enums: self.has_enums,
             scope_exports: self.scope_exports,
             exported_decl_scopes: self.exported_decl_scopes,
             namespace_depth_error: self.namespace_depth_error,

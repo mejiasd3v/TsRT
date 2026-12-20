@@ -17,19 +17,21 @@
 
 use crate::binder::{
     ambient_declaration, declaration_head, hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER,
-    DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_FUNCTION, SYMBOL_INTERFACE,
+    DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_CONST_ENUM, SYMBOL_ENUM,
+    SYMBOL_ENUM_MEMBER, SYMBOL_FUNCTION, SYMBOL_INTERFACE,
     SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
 };
 use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK,
-    NODE_CALL_EXPRESSION, NODE_CONDITIONAL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
+    NODE_BREAK_STATEMENT, NODE_CALL_EXPRESSION, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION, NODE_DEFAULT_CLAUSE,
+    NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
     NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
     NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
     NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
-    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
+    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
     NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
@@ -100,6 +102,7 @@ const STRUCT_CALLABLE: u8 = 6;
 const STRUCT_BOXED: u8 = 7;
 const STRUCT_OVERLOAD: u8 = 8;
 const STRUCT_INTERSECTION: u8 = 9;
+const STRUCT_ENUM_MEMBER: u8 = 10;
 const METHOD_CALLABLE: u32 = 1 << 31;
 const REST_PARAMETER: u32 = 1 << 30;
 const OPTIONAL_PARAMETER_SHIFT: u32 = 16;
@@ -123,6 +126,7 @@ const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
 const MAX_INTERSECTION_PARTS: usize = 32;
 const MAX_INTERSECTION_PROPERTIES: usize = 256;
+const MAX_SWITCH_CLAUSES: usize = 256;
 const MAX_GENERIC_CACHE: usize = 1 << 16;
 
 // Per-symbol checker flags (`sym_flags_ext`).
@@ -147,6 +151,11 @@ pub const DIAG_TYPE_NOT_GENERIC: u32 = 2315;
 pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
 pub const DIAG_PROPERTY_MISSING_ON_TYPE: u32 = 2339;
 pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
+const DIAG_ENUM_INITIALIZER_REQUIRED: u32 = 1061;
+const DIAG_DUPLICATE_SWITCH_DEFAULT: u32 = 1113;
+const DIAG_INCOMPATIBLE_SWITCH_CASE: u32 = 2678;
+const DIAG_CONST_ENUM_VALUE: u32 = 2475;
+const DIAG_CONST_ENUM_INDEX: u32 = 2476;
 pub const DIAG_INCOMPATIBLE_ASSERTION: u32 = 2352;
 pub const DIAG_NO_MATCHING_OVERLOAD: u32 = 2769;
 pub const DIAG_UNTYPED_CALL_TYPE_ARGS: u32 = 2347;
@@ -189,6 +198,7 @@ pub const DIAG_WRONG_TYPE_ARG_COUNT: u32 = 2558;
 pub const DIAG_NO_OVERLOAD_ARG_COUNT: u32 = 2575;
 pub const DIAG_CANNOT_FIND_NAMESPACE: u32 = 2503;
 pub const DIAG_ASSIGN_CONST: u32 = 2588;
+const DIAG_ASSIGN_ENUM: u32 = 2628;
 pub const DIAG_ASSIGN_FUNCTION: u32 = 2630;
 pub const DIAG_ASSIGN_NAMESPACE: u32 = 2631;
 pub const DIAG_PROP_MODIFIERS: u32 = 2687;
@@ -1175,6 +1185,17 @@ struct FlowFact {
 }
 
 #[derive(Clone, Copy)]
+struct SwitchFrame {
+    scope: u32,
+    fn_id: u32,
+    flow_start: usize,
+    exit_start: usize,
+    clause_start: u32,
+    clause_end: u32,
+    has_exit: bool,
+}
+
+#[derive(Clone, Copy)]
 struct Guard {
     key: FlowKey,
     when_true: u32,
@@ -1530,6 +1551,8 @@ struct Checker<'a> {
     flow_heads: Vec<u32>,
     flow_facts: Vec<FlowFact>,
     flow_joins: Vec<FlowFact>,
+    switch_frames: Vec<SwitchFrame>,
+    switch_exits: Vec<FlowFact>,
     flow_floor: usize,
     has_property_flow: bool,
     reachable: bool,
@@ -1628,6 +1651,8 @@ impl<'a> Checker<'a> {
             flow_heads: Vec::new(),
             flow_facts: Vec::new(),
             flow_joins: Vec::new(),
+            switch_frames: Vec::new(),
+            switch_exits: Vec::new(),
             flow_floor: 0,
             has_property_flow: false,
             reachable: true,
@@ -1762,6 +1787,11 @@ impl<'a> Checker<'a> {
         }
         if typeof_test && target == TY_FUNCTION {
             return self.callable_type(arm).is_some();
+        }
+        if typeof_test && self.bound.has_enums {
+            if let Some(member) = self.enum_member_type(arm) {
+                return member.table_mask == target;
+            }
         }
         if typeof_test && self.has_intersections {
             if let Some(slot) = self.intersection(arm) {
@@ -2030,15 +2060,24 @@ impl<'a> Checker<'a> {
 
     fn operator_family(&self, ty: u32) -> u32 {
         if let Some((start, end)) = self.union_range(ty) {
-            let first = self.literal_base(self.type_list[start]);
+            let first = self.operator_arm_family(self.type_list[start]);
             let mut i = start + 1;
             while i < end {
-                if self.literal_base(self.type_list[i]) != first {
+                if self.operator_arm_family(self.type_list[i]) != first {
                     return ty;
                 }
                 i += 1;
             }
             return first;
+        }
+        self.operator_arm_family(ty)
+    }
+
+    fn operator_arm_family(&self, ty: u32) -> u32 {
+        if self.bound.has_enums {
+            if let Some(member) = self.enum_member_type(ty) {
+                return member.table_mask;
+            }
         }
         if self.has_intersections {
             if let Some(slot) = self.intersection(ty) {
@@ -2172,11 +2211,19 @@ impl<'a> Checker<'a> {
     }
 
     fn contextual_literal(&mut self, expr: u32, got: u32, want: u32) -> Result<u32, CheckError> {
-        if (got != TY_STRING && got != TY_NUMBER && got != TY_BOOLEAN) || !self.has_literal_arm(want, got) {
+        let enum_literal = got == TY_NUMBER && self.bound.has_enums && self.has_enum_member(want);
+        if (got != TY_STRING && got != TY_NUMBER && got != TY_BOOLEAN)
+            || (!enum_literal && !self.has_literal_arm(want, got))
+        {
             return Ok(got);
         }
         let id = self.literal_origin(expr);
         let kind = self.ast.node(id).kind;
+        if enum_literal && (kind == Kind::NumericLiteral as u16 || kind == NODE_PREFIX_UNARY_EXPRESSION) {
+            if let Some(value) = self.try_enum_integer(id) {
+                return Ok(self.intern_enum_number(value));
+            }
+        }
         if kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
             || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
         {
@@ -2222,6 +2269,23 @@ impl<'a> Checker<'a> {
             }
         }
         None
+    }
+
+    fn enum_member_type(&self, ty: u32) -> Option<StructType> {
+        if ty >= TY_STRUCT_BASE {
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_ENUM_MEMBER {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn has_enum_member(&self, ty: u32) -> bool {
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().any(|&part| self.enum_member_type(part).is_some());
+        }
+        self.enum_member_type(ty).is_some()
     }
 
     #[inline]
@@ -3308,7 +3372,7 @@ impl<'a> Checker<'a> {
         if sa.kind == STRUCT_TYPE_PARAMETER {
             return self.same_type_parameter(a, b);
         }
-        if sa.kind == STRUCT_LITERAL || sa.kind == STRUCT_BOXED {
+        if sa.kind == STRUCT_LITERAL || sa.kind == STRUCT_BOXED || sa.kind == STRUCT_ENUM_MEMBER {
             return false;
         }
         if sa.kind == STRUCT_CALLABLE {
@@ -3486,6 +3550,22 @@ impl<'a> Checker<'a> {
                 i += 1;
             }
             return false;
+        }
+        if self.bound.has_enums {
+            let to = self.enum_member_type(target);
+            let from = self.enum_member_type(source);
+            if let Some(to) = to {
+                if let Some(from) = from {
+                    return to.type_sym_id == from.type_sym_id && to.prop_start == from.prop_start
+                        && to.prop_start != TY_NUMBER;
+                }
+                return self.literal_base(source) == TY_NUMBER
+                    && (source == TY_NUMBER || to.prop_start == source || to.prop_start == TY_NUMBER)
+                    && to.table_mask == TY_NUMBER;
+            }
+            if let Some(from) = from {
+                return self.is_assignable(target, from.prop_start);
+            }
         }
         if self.has_intersections {
             if let Some(slot) = self.intersection(target) {
@@ -4360,7 +4440,7 @@ impl<'a> Checker<'a> {
             return Ok(None);
         }
         let left = node.first_child;
-        if let Some(namespace) = self.resolve_qualified_name(left, SYMBOL_NAMESPACE, depth + 1, emit_diags)? {
+        if let Some(namespace) = self.resolve_qualified_name(left, SYMBOL_NAMESPACE | SYMBOL_ENUM, depth + 1, emit_diags)? {
             let right = self.ast.node(left).next_sibling;
             if let Some(symbol) = self.bound.lookup_export(self.bytes, namespace, self.node_bytes(right)) {
                 let flags = self.bound.symbols[symbol as usize].flags;
@@ -5587,12 +5667,200 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn try_enum_integer(&self, id: u32) -> Option<i64> {
+        let node = self.ast.node(id);
+        if node.kind == Kind::NumericLiteral as u16 {
+            return numeric_property_value(self.node_bytes(id)).map(|number| number as i64);
+        }
+        if node.kind == NODE_PREFIX_UNARY_EXPRESSION && matches!(node.flags, k if
+            k == Kind::MinusToken as u16 || k == Kind::PlusToken as u16)
+        {
+            let operand = self.ast.node(node.first_child);
+            if operand.kind == Kind::NumericLiteral as u16 {
+                let unsigned = numeric_property_value(self.node_bytes(node.first_child))? as i64;
+                return Some(if node.flags == Kind::MinusToken as u16 { -unsigned } else { unsigned });
+            }
+        }
+        None
+    }
+
+    fn intern_enum_number(&mut self, value: i64) -> u32 {
+        let bits = value as u64;
+        self.intern_literal_key(TY_NUMBER, bits as u32, (bits >> 32) as u32, (bits ^ (bits >> 32)) as u32)
+    }
+
+    fn enum_number(&self, ty: u32) -> Option<i64> {
+        if ty >= TY_STRUCT_BASE {
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_LITERAL && slot.table_mask == TY_NUMBER {
+                return Some((((slot.prop_count as u64) << 32) | slot.prop_start as u64) as i64);
+            }
+        }
+        None
+    }
+
+    fn eval_enum_constant(&mut self, id: u32, depth: u32) -> Result<u32, CheckError> {
+        let id = unwrap_parens(self.ast, id);
+        let node = *self.ast.node(id);
+        let unsupported = CheckError { pos: self.ast.first_token_start(id), reason: "nonconstant enum initializer" };
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: unsupported.pos, reason: "enum initializer nesting depth exceeded" });
+        }
+        if let Some(value) = self.try_enum_integer(id) {
+            return Ok(self.intern_enum_number(value));
+        }
+        if node.kind == Kind::StringLiteral as u16 {
+            return self.intern_literal(id);
+        }
+        let member = if node.kind == Kind::Identifier as u16 {
+            self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(id))
+        } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION || node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+            let name = self.ast.node(node.first_child).next_sibling;
+            self.enum_receiver(node.first_child).and_then(|owner| {
+                let key = self.namespace_member_name(name, node.kind == NODE_ELEMENT_ACCESS_EXPRESSION)?;
+                self.bound.lookup_export(self.bytes, owner, key)
+            })
+        } else {
+            None
+        };
+        if let Some(symbol) = member {
+            if self.bound.symbols[symbol as usize].flags & SYMBOL_ENUM_MEMBER != 0 {
+                let ty = self.resolve_type_symbol(symbol)?;
+                let literal = self.enum_member_type(ty).ok_or(unsupported)?.prop_start;
+                if literal != TY_NUMBER {
+                    return Ok(literal);
+                }
+            }
+        }
+        if node.kind == NODE_PREFIX_UNARY_EXPRESSION {
+            let operand = self.eval_enum_constant(node.first_child, depth + 1)?;
+            let operand = self.enum_number(operand).ok_or(unsupported)?;
+            let value = match node.flags {
+                k if k == Kind::MinusToken as u16 => -operand,
+                k if k == Kind::PlusToken as u16 => operand,
+                k if k == Kind::TildeToken as u16 => i64::from(!(operand as i32)),
+                _ => return Err(unsupported),
+            };
+            return Ok(self.intern_enum_number(value));
+        }
+        if node.kind == NODE_BINARY_EXPRESSION {
+            let operator = self.ast.node(node.first_child).next_sibling;
+            let right = self.ast.node(operator).next_sibling;
+            let left = self.eval_enum_constant(node.first_child, depth + 1)?;
+            let right = self.eval_enum_constant(right, depth + 1)?;
+            let left = self.enum_number(left).ok_or(unsupported)?;
+            let right = self.enum_number(right).ok_or(unsupported)?;
+            let code = self.ast.node(operator).kind;
+            let lhs32 = left as i32;
+            let rhs32 = right as i32;
+            let shift = (rhs32 & 31) as u32;
+            let value = match code {
+                k if k == Kind::PlusToken as u16 => left.checked_add(right),
+                k if k == Kind::MinusToken as u16 => left.checked_sub(right),
+                k if k == Kind::AsteriskToken as u16 => left.checked_mul(right),
+                k if k == Kind::PercentToken as u16 => left.checked_rem(right),
+                k if k == Kind::SlashToken as u16 && left.checked_rem(right) == Some(0) => left.checked_div(right),
+                k if k == Kind::AsteriskAsteriskToken as u16 && (0..=53).contains(&right) => left.checked_pow(right as u32),
+                k if k == Kind::BarToken as u16 => Some(i64::from(lhs32 | rhs32)),
+                k if k == Kind::AmpersandToken as u16 => Some(i64::from(lhs32 & rhs32)),
+                k if k == Kind::CaretToken as u16 => Some(i64::from(lhs32 ^ rhs32)),
+                k if k == Kind::LessThanLessThanToken as u16 => Some(i64::from(lhs32 << shift)),
+                k if k == Kind::GreaterThanGreaterThanToken as u16 => Some(i64::from(lhs32 >> shift)),
+                k if k == Kind::GreaterThanGreaterThanGreaterThanToken as u16 => Some(i64::from((lhs32 as u32) >> shift)),
+                _ => None,
+            }.filter(|value| value.unsigned_abs() <= MAX_SAFE_INTEGER).ok_or(unsupported)?;
+            return Ok(self.intern_enum_number(value));
+        }
+        Err(unsupported)
+    }
+
+    fn resolve_enum_type(&mut self, symbol: u32, decl: u32) -> Result<u32, CheckError> {
+        let name = declaration_head(self.ast, decl);
+        let pos = self.ast.node(name).data;
+        if self.bound.symbols[symbol as usize].decl_count != 1 {
+            return Err(CheckError { pos, reason: "merged enum declarations" });
+        }
+        let const_enum = self.bound.symbols[symbol as usize].flags & SYMBOL_CONST_ENUM != 0;
+        let computed_ambient = !const_enum && ambient_declaration(self.ast, decl);
+        self.type_sym_types[symbol as usize] = TY_RESOLVING;
+        let scope = self.current_scope;
+        self.current_scope = self.node_scope[decl as usize];
+        let props = self.prop_scratch.len();
+        let types = self.union_scratch.len();
+        let mut has_number = false;
+        let mut next = Some(0i64);
+        let mut member = self.ast.node(name).next_sibling;
+        if member == NONE {
+            return Err(CheckError { pos, reason: "empty enum declaration" });
+        }
+        while member != NONE {
+            let name_id = self.ast.node(member).first_child;
+            let name = self.ast.node(name_id);
+            if name.kind == Kind::StringLiteral as u16 && name.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
+                return Err(CheckError { pos: name.data, reason: "escaped enum member name" });
+            }
+            let init = name.next_sibling;
+            let literal = if init != NONE {
+                let literal = self.eval_enum_constant(init, 0)?;
+                next = self.enum_number(literal).and_then(|value| value.checked_add(1));
+                literal
+            } else if computed_ambient {
+                TY_NUMBER
+            } else if let Some(value) = next.filter(|&value| value.unsigned_abs() <= MAX_SAFE_INTEGER) {
+                next = value.checked_add(1);
+                self.intern_enum_number(value)
+            } else {
+                self.error_at(name.data, DIAG_ENUM_INITIALIZER_REQUIRED);
+                TY_ERROR
+            };
+            let ty = if literal == TY_ERROR {
+                TY_ERROR
+            } else {
+                let ty = self.alloc_struct_slot(STRUCT_ENUM_MEMBER, symbol);
+                let family = self.literal_base(literal);
+                let record = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+                record.prop_start = literal;
+                record.table_mask = family;
+                has_number |= family == TY_NUMBER;
+                ty
+            };
+            let member_symbol = self.bound.decl_symbols[member as usize];
+            self.type_sym_types[member_symbol as usize] = ty;
+            self.sym_types[member_symbol as usize] = ty;
+            self.push_union_arm(ty);
+            let quoted = name.kind == Kind::StringLiteral as u16;
+            let start = name.data + u32::from(quoted);
+            let end = name.end - u32::from(quoted);
+            self.prop_scratch.push(ObjectProp {
+                hash: hash_bytes(&self.bytes[start as usize..end as usize]),
+                name_start: start,
+                name_end: end,
+                ty,
+                decl_node: member | READONLY_PROP,
+            });
+            member = self.ast.node(member).next_sibling;
+        }
+        let value = self.alloc_struct_slot(STRUCT_OBJECT, symbol);
+        self.finalize_object_props(value, props);
+        if has_number && !const_enum {
+            self.store_indexes(value, [NO_INDEX, IndexSignature { ty: TY_STRING, node: decl }]);
+        }
+        self.current_scope = scope;
+        let ty = self.finish_union(types);
+        self.type_sym_types[symbol as usize] = ty;
+        self.sym_types[symbol as usize] = value;
+        Ok(ty)
+    }
+
     fn resolve_type_symbol_in_scope(&mut self, sym_id: u32) -> Result<u32, CheckError> {
         let cur_ty = self.type_sym_types[sym_id as usize];
         if cur_ty != TY_UNRESOLVED && cur_ty != TY_RESOLVING {
             return Ok(cur_ty);
         }
         if cur_ty == TY_RESOLVING {
+            if self.bound.symbols[sym_id as usize].flags & SYMBOL_ENUM != 0 {
+                return Err(CheckError { pos: self.bound.symbols[sym_id as usize].name_start, reason: "forward or circular enum initializer" });
+            }
             let decl = self.bound.symbols[sym_id as usize].type_decl;
             if decl != NONE {
                 let name = declaration_head(self.ast, decl);
@@ -5639,6 +5907,16 @@ impl<'a> Checker<'a> {
             return Ok(TY_ERROR);
         }
         let flags = self.bound.symbols[sym_id as usize].flags;
+        if flags & SYMBOL_ENUM != 0 {
+            return self.resolve_enum_type(sym_id, type_decl);
+        }
+        if flags & SYMBOL_ENUM_MEMBER != 0 {
+            let scope = self.bound.symbols[sym_id as usize].scope_id;
+            let declaration = self.bound.scopes[scope as usize].node_id;
+            let owner = self.bound.decl_symbols[declaration as usize];
+            self.resolve_type_symbol(owner)?;
+            return Ok(self.type_sym_types[sym_id as usize]);
+        }
         if (flags & SYMBOL_TYPE_PARAMETER) != 0 {
             let ty = self.alloc_struct_slot(STRUCT_TYPE_PARAMETER, sym_id);
             self.type_sym_types[sym_id as usize] = ty;
@@ -5926,6 +6204,16 @@ impl<'a> Checker<'a> {
                     self.collect_functions_in_list(block_first, NONE)?;
                     self.current_scope = save_scope;
                 }
+            } else if sn.kind == NODE_SWITCH_STATEMENT {
+                let block = self.ast.node(sn.first_child).next_sibling;
+                let saved = self.current_scope;
+                self.current_scope = self.node_scope[block as usize];
+                let mut clause = self.ast.node(block).first_child;
+                while clause != NONE {
+                    self.collect_functions_in_list(self.switch_clause_statements(clause), NONE)?;
+                    clause = self.ast.node(clause).next_sibling;
+                }
+                self.current_scope = saved;
             } else if sn.kind == NODE_IF_STATEMENT {
                 let then = self.ast.node(sn.first_child).next_sibling;
                 self.collect_functions_in_list(then, NONE)?;
@@ -6091,6 +6379,15 @@ impl<'a> Checker<'a> {
                 return Ok(ty);
             }
         }
+        if !self.switch_frames.is_empty() {
+            let symbol = &self.bound.symbols[sym_id as usize];
+            if self.switch_frames.iter().any(|frame| frame.scope == symbol.scope_id
+                && frame.fn_id == self.current_fn_id
+                && !(frame.clause_start..frame.clause_end).contains(&symbol.name_start))
+            {
+                return Err(CheckError { pos, reason: "cross-clause switch binding" });
+            }
+        }
         let declared = self.resolve_variable_symbol(sym_id)?;
         let ext = self.sym_flags_ext[sym_id as usize];
         if self.check_var_used_before_decl(sym_id, declared, pos, !for_call) {
@@ -6115,6 +6412,14 @@ impl<'a> Checker<'a> {
                 }
                 if flags & SYMBOL_VALUE_MODULE != 0 {
                     return Err(CheckError { pos, reason: "namespace used as a value" });
+                }
+                if flags & SYMBOL_ENUM != 0 {
+                    if flags & SYMBOL_CONST_ENUM != 0 {
+                        self.error_at(pos, DIAG_CONST_ENUM_VALUE);
+                        return Ok((TY_ERROR, sym_id));
+                    }
+                    self.resolve_type_symbol(sym_id)?;
+                    return Ok((self.sym_types[sym_id as usize], sym_id));
                 }
                 return Ok((self.read_variable_value(sym_id, pos, for_call)?, sym_id));
             }
@@ -7812,6 +8117,37 @@ impl<'a> Checker<'a> {
         if self.bound.symbols[symbol as usize].flags & SYMBOL_VALUE_MODULE != 0 { Some(symbol) } else { None }
     }
 
+    fn enum_receiver(&self, expr: u32) -> Option<u32> {
+        let expr = unwrap_parens(self.ast, expr);
+        let node = self.ast.node(expr);
+        let symbol = if node.kind == Kind::Identifier as u16 {
+            self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(expr))?
+        } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION || node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+            let parent = self.namespace_receiver(node.first_child, 0)?;
+            let name = self.ast.node(node.first_child).next_sibling;
+            let key = self.namespace_member_name(name, node.kind == NODE_ELEMENT_ACCESS_EXPRESSION)?;
+            self.bound.lookup_export(self.bytes, parent, key)?
+        } else {
+            return None;
+        };
+        if self.bound.symbols[symbol as usize].flags & SYMBOL_ENUM != 0 {
+            Some(symbol)
+        } else {
+            None
+        }
+    }
+
+    fn read_enum_member(&mut self, symbol: u32, name: &[u8], pos: u32, writing: bool) -> Result<Option<u32>, CheckError> {
+        let Some(member) = self.bound.lookup_export(self.bytes, symbol, name) else {
+            return Ok(None);
+        };
+        if writing {
+            self.error_at(pos, DIAG_READONLY_PROPERTY);
+            return Ok(Some(TY_ERROR));
+        }
+        self.resolve_type_symbol(member).map(Some)
+    }
+
     fn check_namespace_member(
         &mut self, namespace: u32, key: &[u8], pos: u32, writing: bool, key_base: Option<u32>,
     ) -> Result<u32, CheckError> {
@@ -7822,6 +8158,14 @@ impl<'a> Checker<'a> {
             }
             if flags & SYMBOL_VALUE_MODULE != 0 {
                 return Err(CheckError { pos, reason: "namespace used as a value" });
+            }
+            if flags & SYMBOL_ENUM != 0 {
+                if flags & SYMBOL_CONST_ENUM != 0 {
+                    self.error_at(pos, DIAG_CONST_ENUM_VALUE);
+                    return Ok(TY_ERROR);
+                }
+                self.resolve_type_symbol(symbol)?;
+                return Ok(self.sym_types[symbol as usize]);
             }
             if flags & SYMBOL_VALUE != 0 {
                 if writing && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0 {
@@ -7848,6 +8192,15 @@ impl<'a> Checker<'a> {
         let obj_pos = self.ast.first_token_start(obj_id);
         let prop_node = *self.ast.node(prop_id);
         let prop_bytes = &self.bytes[prop_node.data as usize..prop_node.end as usize];
+        if self.bound.has_enums {
+            if let Some(symbol) = self.enum_receiver(obj_id) {
+                if let Some(ty) = self.read_enum_member(symbol, prop_bytes, prop_node.data, writing)? {
+                    return Ok(ty);
+                }
+                self.error_at(prop_node.data, DIAG_PROPERTY_MISSING_ON_TYPE);
+                return Ok(TY_ERROR);
+            }
+        }
         if self.bound.has_namespaces() {
             if let Some(namespace) = self.namespace_receiver(obj_id, 0) {
                 return self.check_namespace_member(namespace, prop_bytes, prop_node.data, writing, None);
@@ -8114,6 +8467,25 @@ impl<'a> Checker<'a> {
         let idx_id = self.ast.node(base_id).next_sibling;
         let base_pos = self.ast.first_token_start(base_id);
         let idx_pos = self.ast.first_token_start(idx_id);
+        if self.bound.has_enums {
+            if let Some(symbol) = self.enum_receiver(base_id) {
+                let constant = self.bound.symbols[symbol as usize].flags & SYMBOL_CONST_ENUM != 0;
+                if constant && self.ast.node(idx_id).kind != Kind::StringLiteral as u16 {
+                    self.check_expr(idx_id)?;
+                    self.error_at(idx_pos, DIAG_CONST_ENUM_INDEX);
+                    return Ok(TY_ERROR);
+                }
+                if let Some(key) = self.namespace_member_name(idx_id, true) {
+                    if let Some(ty) = self.read_enum_member(symbol, key, idx_pos, writing)? {
+                        return Ok(ty);
+                    }
+                }
+                if constant {
+                    self.error_at(idx_pos, DIAG_PROPERTY_MISSING_ON_TYPE);
+                    return Ok(TY_ERROR);
+                }
+            }
+        }
         if self.bound.has_namespaces() {
             if let Some(namespace) = self.namespace_receiver(base_id, 0) {
                 let key = self.namespace_member_name(idx_id, true)
@@ -8394,6 +8766,9 @@ impl<'a> Checker<'a> {
                     TY_ERROR
                 } else if sym.flags & SYMBOL_VALUE_MODULE != 0 {
                     self.error_at(node.data, DIAG_ASSIGN_NAMESPACE);
+                    TY_ERROR
+                } else if sym.flags & SYMBOL_ENUM != 0 {
+                    self.error_at(node.data, DIAG_ASSIGN_ENUM);
                     TY_ERROR
                 } else if flags & EXT_IS_CONST != 0 {
                     self.error_at(node.data, DIAG_ASSIGN_CONST);
@@ -9245,6 +9620,9 @@ impl<'a> Checker<'a> {
         if self.bound.symbols[namespace as usize].flags & SYMBOL_FUNCTION != 0 {
             return Err(CheckError { pos: self.ast.node(id).data, reason: "namespace merged with a function" });
         }
+        if self.bound.symbols[namespace as usize].flags & SYMBOL_ENUM != 0 {
+            return Err(CheckError { pos: self.ast.node(id).data, reason: "namespace merged with an enum" });
+        }
         let scope = self.current_scope;
         let floor = self.flow_floor;
         let reachable = self.reachable;
@@ -9265,6 +9643,254 @@ impl<'a> Checker<'a> {
         self.rewind_flow(self.flow_floor);
         self.flow_floor = floor;
         self.reachable = reachable;
+        self.current_scope = scope;
+        Ok(())
+    }
+
+    fn switch_clause_statements(&self, clause: u32) -> u32 {
+        let node = self.ast.node(clause);
+        if node.kind == NODE_CASE_CLAUSE {
+            self.ast.node(node.first_child).next_sibling
+        } else {
+            node.first_child
+        }
+    }
+
+    fn switch_singleton(&self, ty: u32) -> Option<(u32, u32)> {
+        if let Some(member) = self.enum_member_type(ty) {
+            return Some((member.prop_start, member.type_sym_id));
+        }
+        if self.literal_base(ty) != ty || ty == TY_NULL || ty == TY_UNDEFINED {
+            return Some((ty, NONE));
+        }
+        None
+    }
+
+    fn switch_match(&mut self, part: u32, label: u32) -> (u32, bool) {
+        if part == TY_NEVER {
+            return (TY_NEVER, false);
+        }
+        if part == label {
+            return (part, self.switch_singleton(label).is_some());
+        }
+        let value = self.switch_singleton(part);
+        let case = self.switch_singleton(label);
+        if let (Some((a, owner)), Some((b, case_owner))) = (value, case) {
+            let same = a == b && a != TY_NUMBER && (owner == case_owner || owner == NONE || case_owner == NONE);
+            return (if same { part } else { TY_NEVER }, same);
+        }
+        if !self.types_overlap(part, label) {
+            return (TY_NEVER, false);
+        }
+        if case.is_some() && (part == TY_NUMBER || part == TY_STRING || part == TY_BOOLEAN
+            || part == TY_ANY || part == TY_UNKNOWN)
+        {
+            (label, false)
+        } else {
+            (part, false)
+        }
+    }
+
+    fn switch_partition(&mut self, ty: u32, label: u32) -> (u32, u32) {
+        if ty == TY_BOOLEAN && (label == TY_TRUE || label == TY_FALSE) {
+            return (label, if label == TY_TRUE { TY_FALSE } else { TY_TRUE });
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let part = self.type_list[i];
+                let (yes, _) = self.switch_match(part, label);
+                self.push_union_arm(yes);
+            }
+            let yes = self.finish_union(scratch);
+            for i in start..end {
+                let part = self.type_list[i];
+                if part == TY_BOOLEAN && (label == TY_TRUE || label == TY_FALSE) {
+                    self.push_union_arm(if label == TY_TRUE { TY_FALSE } else { TY_TRUE });
+                } else if !self.switch_match(part, label).1 {
+                    self.push_union_arm(part);
+                }
+            }
+            return (yes, self.finish_union(scratch));
+        }
+        let (yes, exhausts) = self.switch_match(ty, label);
+        (yes, if exhausts { TY_NEVER } else { ty })
+    }
+
+    fn check_switch_label(&mut self, id: u32, discriminant: u32) -> Result<u32, CheckError> {
+        let origin = self.literal_origin(id);
+        let actual = self.check_expr(id)?;
+        let label = match self.ast.node(origin).kind {
+            k if k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
+                || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16 => self.intern_literal(origin)?,
+            NODE_PREFIX_UNARY_EXPRESSION => {
+                let value = self.try_enum_integer(origin).ok_or(CheckError {
+                    pos: self.ast.first_token_start(id), reason: "computed switch case label",
+                })?;
+                self.intern_enum_number(value)
+            }
+            _ if actual == TY_ERROR || self.switch_singleton(actual).is_some() => actual,
+            _ => return Err(CheckError { pos: self.ast.first_token_start(id), reason: "computed switch case label" }),
+        };
+        if !self.comparison_types_overlap(discriminant, label) {
+            self.error_at(self.ast.first_token_start(id), DIAG_INCOMPATIBLE_SWITCH_CASE);
+        }
+        Ok(label)
+    }
+
+    fn save_switch_exit(&mut self, pos: u32) {
+        if !self.reachable {
+            return;
+        }
+        let frame_index = self.switch_frames.len() - 1;
+        let frame = self.switch_frames[frame_index];
+        let previous_end = self.switch_exits.len();
+        for i in frame.exit_start..previous_end {
+            let previous = self.switch_exits[i];
+            let found = self.flow_fact_index(previous.key, frame.flow_start);
+            let actual = if found == NONE {
+                self.guard_value_type_before(previous.key, pos, frame.flow_start).unwrap_or(TY_ERROR)
+            } else {
+                self.switch_exits[i].assignment |= self.flow_facts[found as usize].assignment;
+                self.flow_facts[found as usize].ty
+            };
+            self.switch_exits[i].ty = self.union_of(previous.ty, actual);
+        }
+        for i in frame.flow_start..self.flow_facts.len() {
+            let mut fact = self.flow_facts[i];
+            if self.flow_fact_index(fact.key, frame.flow_start) != i as u32
+                || self.switch_exits[frame.exit_start..previous_end].iter().any(|exit| {
+                    exit.key.symbol == fact.key.symbol
+                        && (exit.key.property == fact.key.property
+                            || exit.key.property != NONE && fact.key.property != NONE
+                                && self.flow_property_name(exit.key.property) == self.flow_property_name(fact.key.property))
+                })
+            {
+                continue;
+            }
+            if frame.has_exit {
+                let incoming = self.guard_value_type_before(fact.key, pos, frame.flow_start).unwrap_or(TY_ERROR);
+                fact.ty = self.union_of(fact.ty, incoming);
+            }
+            self.switch_exits.push(fact);
+        }
+        self.switch_frames[frame_index].has_exit = true;
+    }
+
+    fn check_switch_statement(&mut self, id: u32) -> Result<(), CheckError> {
+        let node = *self.ast.node(id);
+        let value = node.first_child;
+        let block = self.ast.node(value).next_sibling;
+        let discriminant = self.check_expr(value)?;
+        let value_node = self.ast.node(unwrap_parens(self.ast, value));
+        let typeof_switch = value_node.kind == NODE_TYPEOF_EXPRESSION;
+        let key = self.flow_key(if typeof_switch { value_node.first_child } else { value });
+        let operand = if typeof_switch {
+            key.and_then(|key| self.guard_value_type(key, self.ast.first_token_start(value)))
+        } else {
+            None
+        };
+        let mut clauses = Vec::new();
+        let mut clause = self.ast.node(block).first_child;
+        let mut unmatched = operand.unwrap_or(discriminant);
+        let mut has_default = false;
+        let scope = self.current_scope;
+        self.current_scope = self.node_scope[block as usize];
+        while clause != NONE {
+            let node = *self.ast.node(clause);
+            if clauses.len() == MAX_SWITCH_CLAUSES {
+                return Err(CheckError { pos: node.data, reason: "switch clause limit" });
+            }
+            if node.kind == NODE_DEFAULT_CLAUSE {
+                if has_default {
+                    self.error_at(node.data, DIAG_DUPLICATE_SWITCH_DEFAULT);
+                }
+                has_default = true;
+                clauses.push((clause, NONE));
+            } else {
+                let label = self.check_switch_label(node.first_child, discriminant)?;
+                let taken = if let Some(operand) = operand {
+                    let target = match label {
+                        TY_LABEL_STRING => TY_STRING,
+                        TY_LABEL_NUMBER => TY_NUMBER,
+                        TY_LABEL_BOOLEAN => TY_BOOLEAN,
+                        TY_LABEL_UNDEFINED => TY_UNDEFINED,
+                        TY_LABEL_OBJECT => TY_NULL,
+                        TY_LABEL_FUNCTION => TY_FUNCTION,
+                        TY_LABEL_SYMBOL => TY_SYMBOL,
+                        TY_LABEL_BIGINT => TY_UNKNOWN,
+                        _ => TY_NEVER,
+                    };
+                    if target == TY_UNKNOWN {
+                        return Err(CheckError { pos: node.data, reason: "bigint switch narrowing" });
+                    }
+                    unmatched = self.partition_guard(unmatched, target, false, true).1;
+                    self.partition_guard(operand, target, false, true).0
+                } else {
+                    unmatched = self.switch_partition(unmatched, label).1;
+                    self.switch_partition(discriminant, label).0
+                };
+                clauses.push((clause, taken));
+            }
+            clause = node.next_sibling;
+        }
+        let saved_reachable = self.reachable;
+        let start = self.flow_facts.len();
+        let exits = self.switch_exits.len();
+        self.switch_frames.push(SwitchFrame {
+            scope: self.current_scope,
+            fn_id: self.current_fn_id,
+            flow_start: start,
+            exit_start: exits,
+            clause_start: 0,
+            clause_end: 0,
+            has_exit: false,
+        });
+        let mut fallthrough = false;
+        for (index, &(clause, taken)) in clauses.iter().enumerate() {
+            let clause_node = *self.ast.node(clause);
+            let narrowed = if taken == NONE { unmatched } else { taken };
+            let mut statement = self.switch_clause_statements(clause);
+            let frame = self.switch_frames.last_mut().unwrap();
+            frame.clause_start = clause_node.pos;
+            frame.clause_end = clause_node.end;
+            let join_start = self.flow_joins.len();
+            if fallthrough {
+                self.save_branch_facts(start);
+            }
+            self.rewind_flow(start);
+            self.reachable = saved_reachable && narrowed != TY_NEVER;
+            if let Some(key) = key {
+                self.record_flow(key, narrowed);
+            }
+            if fallthrough {
+                self.join_branch_facts(value, start, join_start, true);
+            }
+            while statement != NONE {
+                self.check_statement(statement)?;
+                statement = self.ast.node(statement).next_sibling;
+            }
+            if index + 1 == clauses.len() {
+                self.save_switch_exit(clause_node.data);
+            }
+            fallthrough = self.reachable;
+        }
+        self.rewind_flow(start);
+        if !has_default && saved_reachable && unmatched != TY_NEVER {
+            self.reachable = true;
+            if let Some(key) = key {
+                self.record_flow(key, unmatched);
+            }
+            self.save_switch_exit(node.data);
+            self.rewind_flow(start);
+        }
+        let frame = self.switch_frames.pop().unwrap();
+        for i in exits..self.switch_exits.len() {
+            let fact = self.switch_exits[i];
+            self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+        }
+        self.switch_exits.truncate(exits);
+        self.reachable = frame.has_exit;
         self.current_scope = scope;
         Ok(())
     }
@@ -9292,7 +9918,7 @@ impl<'a> Checker<'a> {
             }
             return Ok(());
         }
-        if kind == NODE_INTERFACE_DECLARATION || kind == NODE_TYPE_ALIAS_DECLARATION {
+        if kind == NODE_INTERFACE_DECLARATION || kind == NODE_TYPE_ALIAS_DECLARATION || kind == NODE_ENUM_DECLARATION {
             let sym_id = self.bound.decl_symbols[stmt_id as usize];
             if sym_id != NONE && self.bound.symbols[sym_id as usize].type_decl == stmt_id {
                 self.resolve_type_symbol(sym_id)?;
@@ -9312,6 +9938,17 @@ impl<'a> Checker<'a> {
         }
         if kind == NODE_IF_STATEMENT {
             return self.check_if_statement(stmt_id);
+        }
+        if kind == NODE_SWITCH_STATEMENT {
+            return self.check_switch_statement(stmt_id);
+        }
+        if kind == NODE_BREAK_STATEMENT {
+            if self.switch_frames.last().map(|frame| frame.fn_id) != Some(self.current_fn_id) {
+                return Err(CheckError { pos: sn.data, reason: "break outside switch" });
+            }
+            self.save_switch_exit(sn.data);
+            self.reachable = false;
+            return Ok(());
         }
         if kind == NODE_BLOCK && !self.opts.reject_extended_syntax {
             let block_scope = self.node_scope[stmt_id as usize];
