@@ -15,10 +15,12 @@
 // - Stores diagnostic byte offsets during checking so valid programs perform zero
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
+mod classes;
+
 use crate::binder::{
-    ambient_declaration, callable_expression_head, declaration_head, hash_bytes, is_callable_expression,
+    ambient_declaration, callable_expression_head, declaration_head, hash_bytes, is_callable_expression, is_callable_scope,
     loop_parts, BoundProgram, DIAG_DUPLICATE_IDENTIFIER,
-    DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_CONST_ENUM, SYMBOL_ENUM,
+    DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_CLASS, SYMBOL_CONST_ENUM, SYMBOL_ENUM,
     SYMBOL_ENUM_MEMBER, SYMBOL_FUNCTION, SYMBOL_INTERFACE,
     SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
 };
@@ -38,7 +40,7 @@ use crate::parser::{
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
     NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT,
-    NODE_WHILE_STATEMENT, NONE,
+    NODE_CLASS_DECLARATION, NODE_CONSTRUCTOR, NODE_NEW_EXPRESSION, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::{
     self, Kind, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING, FLAG_CONTAINS_ESCAPE,
@@ -110,6 +112,7 @@ const STRUCT_INTERSECTION: u8 = 9;
 const STRUCT_ENUM_MEMBER: u8 = 10;
 const STRUCT_KEYOF: u8 = 11;
 const STRUCT_INDEXED_ACCESS: u8 = 12;
+const STRUCT_CLASS_VALUE: u8 = 13;
 const METHOD_CALLABLE: u32 = 1 << 31;
 const REST_PARAMETER: u32 = 1 << 30;
 const OPTIONAL_PARAMETER_SHIFT: u32 = 16;
@@ -226,6 +229,7 @@ pub const DIAG_NO_OVERLOAD_ARG_COUNT: u32 = 2575;
 pub const DIAG_CANNOT_FIND_NAMESPACE: u32 = 2503;
 pub const DIAG_ASSIGN_CONST: u32 = 2588;
 const DIAG_ASSIGN_ENUM: u32 = 2628;
+const DIAG_ASSIGN_CLASS: u32 = 2629;
 pub const DIAG_ASSIGN_FUNCTION: u32 = 2630;
 pub const DIAG_ASSIGN_NAMESPACE: u32 = 2631;
 pub const DIAG_PROP_MODIFIERS: u32 = 2687;
@@ -842,7 +846,7 @@ impl CheckedProgram {
             let idx = (ty - TY_STRUCT_BASE) as usize;
             if idx < self.struct_types.len() {
                 return match self.struct_types[idx].kind {
-                    STRUCT_OBJECT => TAG_OBJECT,
+                    STRUCT_OBJECT | STRUCT_CLASS_VALUE => TAG_OBJECT,
                     STRUCT_ARRAY => TAG_ARRAY,
                     STRUCT_UNION => TAG_UNION,
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
@@ -930,33 +934,42 @@ impl CheckedProgram {
                 let n = &nodes[cur as usize];
                 let next = n.next_sibling;
                 let kind = n.kind;
-                if kind == NODE_FUNCTION_DECLARATION {
-                    let sym_id = decl_symbols[cur as usize];
-                    if sym_id == NONE {
-                        return Err("missing symbol for FunctionDeclaration");
+                if kind == NODE_CLASS_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
                     }
-                    let sym = &bound.symbols[sym_id as usize];
-                    let name = &bytes[sym.name_start as usize..sym.name_end as usize];
-                    if bound.lookup(bytes, sym.scope_id, name) != Some(sym_id) {
-                        return Err("owner scope table mismatch for FunctionDeclaration");
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if is_callable_scope(kind) {
+                    let mut child = n.first_child;
+                    if kind == NODE_FUNCTION_DECLARATION {
+                        let sym_id = decl_symbols[cur as usize];
+                        if sym_id == NONE {
+                            return Err("missing symbol for FunctionDeclaration");
+                        }
+                        let sym = &bound.symbols[sym_id as usize];
+                        let name = &bytes[sym.name_start as usize..sym.name_end as usize];
+                        if bound.lookup(bytes, sym.scope_id, name) != Some(sym_id) {
+                            return Err("owner scope table mismatch for FunctionDeclaration");
+                        }
+                        let fn_id = sym_fn_id[sym_id as usize];
+                        if fn_id == NONE {
+                            return Err("missing function info for FunctionDeclaration");
+                        }
+                        let tag = self.tag_of_type(functions[fn_id as usize].ret_ty);
+                        if !is_observable_tag(tag) {
+                            return Err("unsupported function return type projection");
+                        }
+                        let name_node = &nodes[declaration_head(ast, cur) as usize];
+                        push_check_row(
+                            out,
+                            kind as u64,
+                            name_node.pos as u64,
+                            name_node.end as u64,
+                            tag as u64,
+                        );
+                        child = name_node.next_sibling;
                     }
-                    let fn_id = sym_fn_id[sym_id as usize];
-                    if fn_id == NONE {
-                        return Err("missing function info for FunctionDeclaration");
-                    }
-                    let tag = self.tag_of_type(functions[fn_id as usize].ret_ty);
-                    if !is_observable_tag(tag) {
-                        return Err("unsupported function return type projection");
-                    }
-                    let name_node = &nodes[declaration_head(ast, cur) as usize];
-                    push_check_row(
-                        out,
-                        kind as u64,
-                        name_node.pos as u64,
-                        name_node.end as u64,
-                        tag as u64,
-                    );
-                    let mut child = name_node.next_sibling;
                     let mut body_first = NONE;
                     while child != NONE {
                         let cn = &nodes[child as usize];
@@ -1106,31 +1119,40 @@ impl CheckedProgram {
                 let n = &nodes[cur as usize];
                 let next = n.next_sibling;
                 let kind = n.kind;
-                if kind == NODE_FUNCTION_DECLARATION {
-                    let sym_id = decl_symbols[cur as usize];
-                    if sym_id == NONE {
-                        return Err("missing symbol for FunctionDeclaration");
+                if kind == NODE_CLASS_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
                     }
-                    let sym = &bound.symbols[sym_id as usize];
-                    let name = &bytes[sym.name_start as usize..sym.name_end as usize];
-                    if bound.lookup(bytes, sym.scope_id, name) != Some(sym_id) {
-                        return Err("owner scope table mismatch for FunctionDeclaration");
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if is_callable_scope(kind) {
+                    let mut child = n.first_child;
+                    if kind == NODE_FUNCTION_DECLARATION {
+                        let sym_id = decl_symbols[cur as usize];
+                        if sym_id == NONE {
+                            return Err("missing symbol for FunctionDeclaration");
+                        }
+                        let sym = &bound.symbols[sym_id as usize];
+                        let name = &bytes[sym.name_start as usize..sym.name_end as usize];
+                        if bound.lookup(bytes, sym.scope_id, name) != Some(sym_id) {
+                            return Err("owner scope table mismatch for FunctionDeclaration");
+                        }
+                        let fn_id = sym_fn_id[sym_id as usize];
+                        if fn_id == NONE {
+                            return Err("missing function info for FunctionDeclaration");
+                        }
+                        let tag = self.tag_of_type(functions[fn_id as usize].ret_ty);
+                        if !is_observable_tag(tag) {
+                            return Err("unsupported function return type projection");
+                        }
+                        let name_node = &nodes[declaration_head(ast, cur) as usize];
+                        t = t.wrapping_add(1);
+                        push_field(&mut c, kind as u64);
+                        push_field(&mut c, name_node.pos as u64);
+                        push_field(&mut c, name_node.end as u64);
+                        push_field(&mut c, tag as u64);
+                        child = name_node.next_sibling;
                     }
-                    let fn_id = sym_fn_id[sym_id as usize];
-                    if fn_id == NONE {
-                        return Err("missing function info for FunctionDeclaration");
-                    }
-                    let tag = self.tag_of_type(functions[fn_id as usize].ret_ty);
-                    if !is_observable_tag(tag) {
-                        return Err("unsupported function return type projection");
-                    }
-                    let name_node = &nodes[declaration_head(ast, cur) as usize];
-                    t = t.wrapping_add(1);
-                    push_field(&mut c, kind as u64);
-                    push_field(&mut c, name_node.pos as u64);
-                    push_field(&mut c, name_node.end as u64);
-                    push_field(&mut c, tag as u64);
-                    let mut child = name_node.next_sibling;
                     let mut body_first = NONE;
                     while child != NONE {
                         let cn = &nodes[child as usize];
@@ -1642,6 +1664,8 @@ struct Checker<'a> {
     coinductive_pairs: Vec<(u32, u32)>,
     struct_depth: u32,
     functions: Vec<FnInfo>,
+    has_classes: bool,
+    class_receivers: Vec<(u32, u32)>,
     params: Vec<ParamInfo>,
     args_buf: Vec<(u32, u32)>,
     diagnostics: Vec<CheckDiagnostic>,
@@ -1689,7 +1713,9 @@ impl<'a> Checker<'a> {
         let scope_count = bound.scopes.len();
         let mut node_scope = vec![NONE; node_count];
         let mut si = 0usize;
+        let mut has_classes = false;
         while si < scope_count {
+            has_classes |= bound.scopes[si].kind == NODE_CLASS_DECLARATION;
             let nid = bound.scopes[si].node_id;
             if nid != NONE && (nid as usize) < node_count {
                 node_scope[nid as usize] = si as u32;
@@ -1755,6 +1781,8 @@ impl<'a> Checker<'a> {
             coinductive_pairs: Vec::new(),
             struct_depth: 0,
             functions: Vec::with_capacity(fn_cap),
+            has_classes,
+            class_receivers: Vec::new(),
             params: Vec::with_capacity(fn_cap * 2),
             args_buf: Vec::with_capacity(16),
             diagnostics: Vec::new(),
@@ -3009,18 +3037,36 @@ impl<'a> Checker<'a> {
             || self.is_assignable(a, b) || self.is_assignable(b, a)
     }
 
-    fn comparison_types_overlap(&mut self, left: u32, right: u32) -> bool {
+    fn comparison_types_overlap(&mut self, left: u32, right: u32, pos: u32) -> Result<bool, CheckError> {
         if left != right && self.is_type_parameter(left) && self.is_type_parameter(right) {
-            return self.same_type_parameter(left, right);
+            return Ok(self.same_type_parameter(left, right));
         }
         if self.types_overlap(left, right) {
-            return true;
+            return Ok(true);
         }
         if let Some((start, end)) = self.union_range(left) {
-            return (start..end).any(|i| self.comparison_types_overlap(self.type_list[i], right));
+            for i in start..end {
+                if self.comparison_types_overlap(self.type_list[i], right, pos)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         if let Some((start, end)) = self.union_range(right) {
-            return (start..end).any(|i| self.comparison_types_overlap(left, self.type_list[i]));
+            for i in start..end {
+                if self.comparison_types_overlap(left, self.type_list[i], pos)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let (Some(a), Some(b)) = (self.callable_type(left), self.callable_type(right)) {
+            if (a.table_mask | b.table_mask) & CALLABLE_TYPE_COUNT_MASK != 0 {
+                let erased_left = self.erase_comparison_signature(left, a, pos)?;
+                let erased_right = self.erase_comparison_signature(right, b, pos)?;
+                return Ok(self.is_assignable(erased_left, erased_right)
+                    || self.is_assignable(erased_right, erased_left));
+            }
         }
         let (left, right) = if self.has_intersections {
             (self.intersection_object_context(left).unwrap_or(left),
@@ -3028,41 +3074,64 @@ impl<'a> Checker<'a> {
         } else {
             (left, right)
         };
-        self.is_struct_object(left) && self.is_struct_object(right)
-            && (self.object_types_comparable(left, right) || self.object_types_comparable(right, left))
+        if !self.is_struct_object(left) || !self.is_struct_object(right) {
+            return Ok(false);
+        }
+        Ok(self.object_types_comparable(left, right, pos)? || self.object_types_comparable(right, left, pos)?)
     }
 
-    fn object_types_comparable(&mut self, target: u32, source: u32) -> bool {
+    fn erase_comparison_signature(
+        &mut self, ty: u32, signature: StructType, pos: u32,
+    ) -> Result<u32, CheckError> {
+        let count = signature.table_mask & CALLABLE_TYPE_COUNT_MASK;
+        if count == 0 {
+            return Ok(ty);
+        }
+        // TypeScript's comparable relation erases each signature's own generic
+        // parameters to any. Assignment continues to check the original types.
+        let bindings = self.bindings.len();
+        let first = signature.prop_start as usize;
+        for i in first..first + count as usize {
+            self.bindings.push(TypeBinding { parameter: self.type_list[i], argument: TY_ANY });
+        }
+        let scratch = self.callable_scratch.len();
+        for i in first + count as usize..first + signature.prop_count as usize {
+            let param = self.substitute_type(self.type_list[i], bindings, pos, 0)?;
+            self.callable_scratch.push(param);
+        }
+        let result = self.substitute_type(signature.type_sym_id, bindings, pos, 0)?;
+        self.bindings.truncate(bindings);
+        Ok(self.finish_callable(scratch, signature.table_mask & !CALLABLE_TYPE_COUNT_MASK, result))
+    }
+
+    fn object_types_comparable(&mut self, target: u32, source: u32, pos: u32) -> Result<bool, CheckError> {
         if self.struct_depth >= MAX_STRUCT_DEPTH {
-            return false;
+            return Ok(false);
         }
         if self.coinductive_pairs.contains(&(target, source)) {
-            return true;
+            return Ok(true);
         }
         if self.indexes(target).iter().any(|index| index.node != NONE) {
-            return false;
+            return Ok(false);
         }
         let object = self.struct_types[(target - TY_STRUCT_BASE) as usize];
         self.coinductive_pairs.push((target, source));
         self.struct_depth += 1;
-        let mut compared = false;
-        let mut i = 0u32;
-        while i < object.prop_count {
+        let mut compared = Ok(false);
+        for i in 0..object.prop_count {
             let property = self.props[(object.prop_start + i) as usize];
             let mut storage = [0; 16];
             let name = self.property_name(property, &mut storage);
             let other = self.lookup_prop_on_type(source, name, property.hash);
             if let Some((ty, _)) = other {
-                if !self.comparison_types_overlap(property.ty, ty) {
-                    compared = false;
+                compared = self.comparison_types_overlap(property.ty, ty, pos);
+                if !matches!(compared, Ok(true)) {
                     break;
                 }
-                compared = true;
             } else if !property.is_optional() {
-                compared = false;
+                compared = Ok(false);
                 break;
             }
-            i += 1;
         }
         self.struct_depth -= 1;
         self.coinductive_pairs.pop();
@@ -6855,6 +6924,9 @@ impl<'a> Checker<'a> {
     }
 
     fn resolve_type_symbol_in_scope(&mut self, sym_id: u32) -> Result<u32, CheckError> {
+        if self.bound.symbols[sym_id as usize].flags & SYMBOL_CLASS != 0 {
+            return self.resolve_class(sym_id);
+        }
         let cur_ty = self.type_sym_types[sym_id as usize];
         if cur_ty != TY_UNRESOLVED && cur_ty != TY_RESOLVING {
             return Ok(cur_ty);
@@ -7110,11 +7182,23 @@ impl<'a> Checker<'a> {
     fn collect_callable_parameters(
         &mut self, first: u32, context: Option<StructType>, ambient: bool,
     ) -> Result<(u32, u32, u32, DeclaredArity, bool), CheckError> {
-        let param_start = self.params.len() as u32;
         let mut arity = DeclaredArity::default();
         let mut binding_params = false;
         let (mut cur, type_param_count) = self.skip_type_parameters(first);
         self.prepare_type_parameters(first, type_param_count)?;
+        let param_start = self.params.len() as u32;
+        // A parameter annotation can resolve a class and insert other
+        // callables. Reserve this signature's contiguous parameter range.
+        if self.has_classes {
+            let mut parameter = cur;
+            while parameter != NONE && self.ast.node(parameter).kind == NODE_PARAMETER {
+                self.params.push(ParamInfo {
+                    node_id: NONE, name_node: NONE, sym_id: NONE,
+                    ty: TY_UNRESOLVED, default_flow: TY_UNRESOLVED, known_parameter_type: false,
+                });
+                parameter = self.ast.node(parameter).next_sibling;
+            }
+        }
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
             let parameter = self.ast.parameter_parts(cur);
             let psym = self.bound.decl_symbols[cur as usize];
@@ -7163,14 +7247,19 @@ impl<'a> Checker<'a> {
             if psym != NONE && self.sym_types[psym as usize] == TY_UNRESOLVED {
                 self.sym_types[psym as usize] = body_ty;
             }
-            self.params.push(ParamInfo {
+            let param = ParamInfo {
                 node_id: cur,
                 name_node: parameter.name,
                 sym_id: psym,
                 ty: argument_ty,
                 default_flow: if group.is_some() { body_ty } else { TY_UNRESOLVED },
                 known_parameter_type: parameter.type_node != NONE || contextual != TY_UNRESOLVED,
-            });
+            };
+            if self.has_classes {
+                self.params[(param_start + arity.count - 1) as usize] = param;
+            } else {
+                self.params.push(param);
+            }
             cur = self.ast.node(cur).next_sibling;
         }
         Ok((cur, type_param_count, param_start, arity, binding_params))
@@ -7418,7 +7507,7 @@ impl<'a> Checker<'a> {
                 return true;
             }
             let kind = self.bound.scopes[s as usize].kind;
-            if kind == NODE_FUNCTION_DECLARATION || is_callable_expression(kind) {
+            if is_callable_scope(kind) || is_callable_expression(kind) {
                 return false;
             }
             s = self.bound.scopes[s as usize].parent;
@@ -7435,7 +7524,7 @@ impl<'a> Checker<'a> {
                 return true;
             }
             let record = &self.bound.scopes[scope as usize];
-            if matches!(record.kind, NODE_FUNCTION_DECLARATION | NODE_MODULE_DECLARATION)
+            if is_callable_scope(record.kind) || record.kind == NODE_MODULE_DECLARATION
                 || is_callable_expression(record.kind)
             {
                 return false;
@@ -7459,7 +7548,7 @@ impl<'a> Checker<'a> {
                 return true;
             }
             let record = &self.bound.scopes[scope as usize];
-            if record.kind == NODE_FUNCTION_DECLARATION || is_callable_expression(record.kind) {
+            if is_callable_scope(record.kind) || is_callable_expression(record.kind) {
                 break;
             }
             scope = record.parent;
@@ -7577,6 +7666,10 @@ impl<'a> Checker<'a> {
                 let flags = self.bound.symbols[sym_id as usize].flags;
                 if (flags & SYMBOL_FUNCTION) != 0 {
                     return Ok((TY_FUNCTION, sym_id));
+                }
+                if flags & SYMBOL_CLASS != 0 {
+                    let ty = self.read_class_value(sym_id, pos)?;
+                    return Ok((ty, sym_id));
                 }
                 if flags & SYMBOL_VALUE_MODULE != 0 {
                     return Err(CheckError { pos, reason: "namespace used as a value" });
@@ -7846,9 +7939,13 @@ impl<'a> Checker<'a> {
             self.check_parameter_initializers(fn_id)?;
         }
         let ret = self.get_return_type_of_fn(fn_id)?;
+        self.callable_value(fn_id, ret, false)
+    }
+
+    fn callable_value(&mut self, fn_id: usize, ret: u32, method: bool) -> Result<u32, CheckError> {
         let scratch = self.callable_scratch.len();
         let f = &self.functions[fn_id];
-        let flags = f.signature_flags;
+        let flags = if method { f.signature_flags | METHOD_CALLABLE } else { f.signature_flags };
         let count = flags & CALLABLE_TYPE_COUNT_MASK;
         let start = f.param_start;
         let end = start + f.param_count;
@@ -8082,7 +8179,7 @@ impl<'a> Checker<'a> {
                     };
                     self.error_at(pos, code);
                 } else if obj_ty != TY_ANY && obj_ty != TY_ERROR && !self.has_callable_arm(obj_ty) {
-                    self.error_at(pos, DIAG_NOT_CALLABLE);
+                    self.non_callable_diagnostic(pos, obj_ty);
                 }
                 (pos, obj_ty, NONE)
             }
@@ -8112,7 +8209,7 @@ impl<'a> Checker<'a> {
                     };
                     self.error_at(pos, code);
                 } else if ty != TY_ANY && ty != TY_ERROR && !self.has_callable_arm(ty) {
-                    self.error_at(pos, DIAG_NOT_CALLABLE);
+                    self.non_callable_diagnostic(pos, ty);
                 }
                 NONE
             };
@@ -8122,7 +8219,7 @@ impl<'a> Checker<'a> {
         {
             let ty = self.check_expr(inner_callee_id)?;
             if ty != TY_ANY && ty != TY_ERROR && !self.has_callable_arm(ty) {
-                self.error_at(outer_callee_pos, DIAG_NOT_CALLABLE);
+                self.non_callable_diagnostic(outer_callee_pos, ty);
             }
             (outer_callee_pos, ty, NONE)
         } else {
@@ -9714,6 +9811,12 @@ impl<'a> Checker<'a> {
             if flags & SYMBOL_FUNCTION != 0 {
                 return self.function_value(symbol);
             }
+            if flags & SYMBOL_CLASS != 0 {
+                if writing {
+                    return Err(CheckError { pos, reason: "assignment to a namespace class" });
+                }
+                return self.read_class_value(symbol, pos);
+            }
             if flags & SYMBOL_VALUE_MODULE != 0 {
                 return Err(CheckError { pos, reason: "namespace used as a value" });
             }
@@ -9767,6 +9870,9 @@ impl<'a> Checker<'a> {
             }
         }
         let obj_ty = self.check_expr(obj_id)?;
+        if self.has_classes && self.class_constructor(obj_ty).is_some() {
+            return Err(CheckError { pos: obj_pos, reason: "property access on a class constructor" });
+        }
         if modifying && self.union_range(obj_ty).is_some() {
             return Err(CheckError { pos: obj_pos, reason: "read-modify-write through a union receiver" });
         }
@@ -9779,7 +9885,11 @@ impl<'a> Checker<'a> {
         }
         let nullish = self.report_nullish_operand(obj_id, obj_ty);
         let hash = hash_bytes(prop_bytes);
-        let write_pos = if writing { Some((prop_node.data, obj_pos)) } else { None };
+        let write_pos = if writing && !self.writes_own_constructor_receiver(obj_id) {
+            Some((prop_node.data, obj_pos))
+        } else {
+            None
+        };
         if let Some(ty) = self.read_named_access(obj_ty, prop_bytes, hash, write_pos) {
             if !writing && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
@@ -10057,6 +10167,9 @@ impl<'a> Checker<'a> {
         }
         let base_ty = self.check_expr(base_id)?;
         let idx_ty = self.check_expr(idx_id)?;
+        if self.has_classes && self.class_constructor(base_ty).is_some() {
+            return Err(CheckError { pos: base_pos, reason: "property access on a class constructor" });
+        }
         if modifying && self.union_range(base_ty).is_some() {
             return Err(CheckError { pos: base_pos, reason: "read-modify-write through a union receiver" });
         }
@@ -10085,9 +10198,12 @@ impl<'a> Checker<'a> {
         if writing && self.union_range(idx_ty).is_some() {
             return Err(CheckError { pos: idx_pos, reason: "assignment through a union index" });
         }
-        if let Some(ty) = self.read_known_element(
-            base_ty, idx_ty, inner_idx, if writing { Some((idx_pos, base_pos)) } else { None },
-        ) {
+        let write_pos = if writing && !self.writes_own_constructor_receiver(base_id) {
+            Some((idx_pos, base_pos))
+        } else {
+            None
+        };
+        if let Some(ty) = self.read_known_element(base_ty, idx_ty, inner_idx, write_pos) {
             if !writing && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
                     return Ok(self.flow_type(key, ty));
@@ -10356,6 +10472,9 @@ impl<'a> Checker<'a> {
                     TY_ERROR
                 } else if sym.flags & SYMBOL_VALUE_MODULE != 0 {
                     self.error_at(node.data, DIAG_ASSIGN_NAMESPACE);
+                    TY_ERROR
+                } else if sym.flags & SYMBOL_CLASS != 0 {
+                    self.error_at(node.data, DIAG_ASSIGN_CLASS);
                     TY_ERROR
                 } else if sym.flags & SYMBOL_ENUM != 0 {
                     self.error_at(node.data, DIAG_ASSIGN_ENUM);
@@ -10689,7 +10808,10 @@ impl<'a> Checker<'a> {
         let n = *self.ast.node(id);
         let k = n.kind;
         if k == Kind::ThisKeyword as u16 {
-            return Err(CheckError { pos: n.data, reason: "runtime this expression" });
+            return self.class_receiver(n.data);
+        }
+        if k == NODE_NEW_EXPRESSION {
+            return self.check_class_new(id);
         }
         if k == NODE_AS_EXPRESSION || k == NODE_TYPE_ASSERTION_EXPRESSION {
             return self.check_type_assertion(id);
@@ -10752,7 +10874,7 @@ impl<'a> Checker<'a> {
                 if left != TY_ANY && right != TY_ANY && left != TY_ERROR && right != TY_ERROR
                     && left != TY_UNKNOWN && right != TY_UNKNOWN && left != TY_NEVER && right != TY_NEVER
                     && left != TY_NULL && right != TY_NULL && left != TY_UNDEFINED && right != TY_UNDEFINED
-                    && (!self.comparison_types_overlap(left, right) || self.disjoint_literal_eq(left_id, right_id))
+                    && (!self.comparison_types_overlap(left, right, left_pos)? || self.disjoint_literal_eq(left_id, right_id))
                 {
                     self.error_at(left_pos, DIAG_COMPARISON_UNINTENTIONAL);
                 }
@@ -10785,7 +10907,7 @@ impl<'a> Checker<'a> {
                     && right != TY_ERROR
                     && left != TY_NEVER
                     && right != TY_NEVER
-                    && !self.comparison_types_overlap(left, right)
+                    && !self.comparison_types_overlap(left, right, left_pos)?
                 {
                     self.error_at(left_pos, DIAG_OPERATOR_TYPES);
                 }
@@ -11626,6 +11748,11 @@ impl<'a> Checker<'a> {
             }
             return Ok(());
         }
+        if self.current_fn_id != NONE
+            && self.ast.node(self.functions[self.current_fn_id as usize].node_id).kind == NODE_CONSTRUCTOR
+        {
+            return Err(CheckError { pos: ret_node.data, reason: "value returned by a constructor" });
+        }
         let save_direct_self = self.direct_self_call;
         if self.current_fn_ret_expected == TY_UNRESOLVED && self.current_fn_id != NONE {
             let unwrapped = unwrap_parens(self.ast, expr_id);
@@ -11957,7 +12084,7 @@ impl<'a> Checker<'a> {
             _ if actual == TY_ERROR || self.switch_singleton(actual).is_some() => actual,
             _ => return Err(CheckError { pos: self.ast.first_token_start(id), reason: "computed switch case label" }),
         };
-        if !self.comparison_types_overlap(discriminant, label) {
+        if !self.comparison_types_overlap(discriminant, label, self.ast.first_token_start(id))? {
             self.error_at(self.ast.first_token_start(id), DIAG_INCOMPATIBLE_SWITCH_CASE);
         }
         Ok(label)
@@ -12377,6 +12504,9 @@ impl<'a> Checker<'a> {
         if kind == NODE_VARIABLE_STATEMENT {
             return self.check_variable_statement(stmt_id);
         }
+        if kind == NODE_CLASS_DECLARATION {
+            return self.check_class_declaration(stmt_id);
+        }
         if kind == NODE_MODULE_DECLARATION {
             return self.check_namespace_declaration(stmt_id);
         }
@@ -12694,9 +12824,8 @@ impl<'a> Checker<'a> {
         // In extended mode, ensure every collected function (including nested/block functions)
         // is checked at least once.
         if !self.opts.reject_extended_syntax {
-            let total_fns = self.functions.len();
             let mut fi = 0usize;
-            while fi < total_fns {
+            while fi < self.functions.len() {
                 self.check_function(fi)?;
                 fi += 1;
             }

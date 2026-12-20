@@ -1,0 +1,413 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::parser::{
+    NODE_CLASS_EXPRESSION, NODE_EXPRESSION_WITH_TYPE_ARGUMENTS, NODE_FLAG_CLASS_FIELD_INITIALIZER,
+    NODE_GET_ACCESSOR, NODE_METHOD_DECLARATION, NODE_NEW_TYPE_ARGUMENT_SHIFT,
+    NODE_PROPERTY_DECLARATION, NODE_SEMICOLON_CLASS_ELEMENT, NODE_SET_ACCESSOR,
+};
+
+const DIAG_CLASS_BEFORE_DECLARATION: u32 = 2449;
+const DIAG_CLASS_NOT_CALLABLE: u32 = 2348;
+const DIAG_PROPERTY_NOT_INITIALIZED: u32 = 2564;
+
+impl<'a> Checker<'a> {
+    pub(super) fn class_constructor(&self, ty: u32) -> Option<u32> {
+        let index = ty.checked_sub(TY_STRUCT_BASE)?;
+        let value = self.struct_types[index as usize];
+        (value.kind == STRUCT_CLASS_VALUE).then_some(value.prop_start)
+    }
+
+    pub(super) fn non_callable_diagnostic(&mut self, pos: u32, ty: u32) {
+        let code = if self.class_constructor(ty).is_some() { DIAG_CLASS_NOT_CALLABLE } else { DIAG_NOT_CALLABLE };
+        self.error_at(pos, code);
+    }
+
+    pub(super) fn class_receiver(&self, pos: u32) -> Result<u32, CheckError> {
+        if let Some((_, receiver)) = self.class_receivers.iter().find(|&&(id, _)| id == self.current_fn_id) {
+            return Ok(*receiver);
+        }
+        Err(CheckError { pos, reason: "runtime this expression" })
+    }
+
+    pub(super) fn read_class_value(&mut self, symbol: u32, pos: u32) -> Result<u32, CheckError> {
+        if self.variable_used_before_declaration(symbol, pos) {
+            self.error_at(pos, DIAG_CLASS_BEFORE_DECLARATION);
+        }
+        self.resolve_class(symbol)?;
+        Ok(self.sym_types[symbol as usize])
+    }
+
+    pub(super) fn check_class_new(&mut self, id: u32) -> Result<u32, CheckError> {
+        let node = *self.ast.node(id);
+        let callee = node.first_child;
+        let pos = self.ast.first_token_start(callee);
+        let ty = self.check_expr(callee)?;
+        let arguments = self.ast.node(callee).next_sibling;
+        if node.flags >> NODE_NEW_TYPE_ARGUMENT_SHIFT != 0 {
+            return Err(CheckError { pos, reason: "generic construction" });
+        }
+        let Some(signature) = self.class_constructor(ty) else {
+            return Err(CheckError { pos, reason: "construction target outside checked class declarations" });
+        };
+        self.check_callable_application(signature, arguments, NONE, 0, TY_UNRESOLVED, node.data, pos)
+    }
+
+    pub(super) fn resolve_class(&mut self, symbol: u32) -> Result<u32, CheckError> {
+        let ty = self.type_sym_types[symbol as usize];
+        let class = self.bound.symbols[symbol as usize].type_decl;
+        let node = *self.ast.node(class);
+        if ty == TY_RESOLVING || self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: node.data, reason: "recursive class type or heritage" });
+        }
+        if ty != TY_UNRESOLVED {
+            return Ok(ty);
+        }
+        if node.kind == NODE_CLASS_EXPRESSION || self.bound.symbols[symbol as usize].decl_count != 1
+            || ambient_declaration(self.ast, class) || self.ast.has_declaration_modifier(&node, Kind::AbstractKeyword)
+        {
+            return Err(CheckError { pos: node.data, reason: "ambient, abstract or merged class" });
+        }
+        self.check_declaration_directives(class)?;
+        self.type_sym_types[symbol as usize] = TY_RESOLVING;
+        let saved_scope = self.current_scope;
+        self.current_scope = self.node_scope[class as usize];
+        if self.current_scope == NONE {
+            return Err(CheckError { pos: node.data, reason: "missing class scope" });
+        }
+        self.struct_depth += 1;
+        let result = self.build_class(symbol, class);
+        self.struct_depth -= 1;
+        self.current_scope = saved_scope;
+        result
+    }
+
+    fn class_members(&self, class: u32) -> u32 {
+        self.ast.node(declaration_head(self.ast, class)).next_sibling
+    }
+
+    fn class_base(&mut self, heritage: u32) -> Result<(u32, u32), CheckError> {
+        let clause = self.ast.node(heritage);
+        let target = self.ast.node(clause.first_child);
+        let name = target.first_child;
+        if self.bytes[clause.data as usize] != b'e'
+            || target.kind != NODE_EXPRESSION_WITH_TYPE_ARGUMENTS
+            || self.ast.node(name).kind != Kind::Identifier as u16
+            || self.ast.node(name).next_sibling != NONE
+        {
+            return Err(CheckError { pos: clause.data, reason: "generic, qualified or implemented class heritage" });
+        }
+        let pos = self.ast.node(name).data;
+        let symbol = self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(name))
+            .filter(|&id| self.bound.symbols[id as usize].flags & SYMBOL_CLASS != 0)
+            .ok_or(CheckError { pos, reason: "class base must name a checked class" })?;
+        let instance = self.resolve_class(symbol)?;
+        if self.variable_used_before_declaration(symbol, pos) {
+            self.error_at(pos, DIAG_CLASS_BEFORE_DECLARATION);
+        }
+        Ok((instance, self.class_constructor(self.sym_types[symbol as usize]).unwrap()))
+    }
+
+    fn class_member_name(&self, member: u32) -> Result<u32, CheckError> {
+        let node = self.ast.node(member);
+        let mut name = node.first_child;
+        while name != NONE && parser::is_class_member_modifier(self.ast.node(name).kind) {
+            let modifier = self.ast.node(name);
+            if modifier.kind != Kind::PublicKeyword as u16
+                && !(modifier.kind == Kind::ReadonlyKeyword as u16 && node.kind == NODE_PROPERTY_DECLARATION)
+            {
+                return Err(CheckError { pos: modifier.data, reason: "class member modifier" });
+            }
+            name = modifier.next_sibling;
+        }
+        if node.kind != NODE_CONSTRUCTOR && (name == NONE || !matches!(self.ast.node(name).kind,
+            k if k == Kind::Identifier as u16 || k == Kind::NumericLiteral as u16))
+        {
+            return Err(CheckError { pos: node.data, reason: "class member name" });
+        }
+        Ok(name)
+    }
+
+    fn class_field_parts(&self, member: u32, name: u32) -> Result<(bool, u32, u32), CheckError> {
+        let node = self.ast.node(member);
+        let mut next = self.ast.node(name).next_sibling;
+        let optional = next != NONE && self.ast.node(next).kind == Kind::QuestionToken as u16;
+        if optional {
+            next = self.ast.node(next).next_sibling;
+        }
+        if next != NONE && self.ast.node(next).kind == Kind::ExclamationToken as u16 {
+            return Err(CheckError { pos: self.ast.node(next).data, reason: "class field definite assignment assertion" });
+        }
+        let has_initializer = node.flags & NODE_FLAG_CLASS_FIELD_INITIALIZER != 0;
+        if next == NONE || has_initializer && self.ast.node(next).next_sibling == NONE {
+            return Err(CheckError { pos: self.ast.node(name).data, reason: "unannotated class field" });
+        }
+        let initializer = if has_initializer { self.ast.node(next).next_sibling } else { NONE };
+        Ok((optional, next, initializer))
+    }
+
+    fn build_class(&mut self, symbol: u32, class: u32) -> Result<u32, CheckError> {
+        let mut member = self.class_members(class);
+        if member != NONE && self.ast.node(member).kind == NODE_TYPE_PARAMETER {
+            return Err(CheckError { pos: self.ast.first_token_start(member), reason: "generic class declaration" });
+        }
+        let mut base = NONE;
+        let mut parent_signature = NONE;
+        if member != NONE && self.ast.node(member).kind == NODE_HERITAGE_CLAUSE {
+            (base, parent_signature) = self.class_base(member)?;
+            member = self.ast.node(member).next_sibling;
+        }
+        let instance = self.alloc_struct_slot(STRUCT_OBJECT, symbol);
+        let properties = self.prop_scratch.len();
+        if base != NONE {
+            let parent = self.struct_types[(base - TY_STRUCT_BASE) as usize];
+            self.prop_scratch.extend_from_slice(&self.props[parent.prop_start as usize
+                ..(parent.prop_start + parent.prop_count) as usize]);
+        }
+        let receiver_start = self.class_receivers.len();
+        let mut constructor = NONE;
+        let mut required_initializers = Vec::new();
+        while member != NONE {
+            let node = *self.ast.node(member);
+            match node.kind {
+                NODE_CONSTRUCTOR => {
+                    if constructor != NONE || base != NONE {
+                        return Err(CheckError { pos: node.data, reason: "derived or overloaded constructor" });
+                    }
+                    constructor = self.register_class_callable(member, NONE, self.class_member_name(member)?, instance)?;
+                }
+                NODE_PROPERTY_DECLARATION | NODE_METHOD_DECLARATION => {
+                    let name = self.class_member_name(member)?;
+                    let (ty, optional) = if node.kind == NODE_METHOD_DECLARATION {
+                        let method = self.register_class_callable(
+                            member, name, self.ast.node(name).next_sibling, instance,
+                        )?;
+                        let ret = self.functions[method as usize].ret_ty;
+                        (self.callable_value(method as usize, ret, true)?, false)
+                    } else {
+                        let (optional, annotation, initializer) = self.class_field_parts(member, name)?;
+                        let ty = self.parse_annotation(annotation)?;
+                        if !optional && initializer == NONE && !self.is_assignable(ty, TY_UNDEFINED) {
+                            required_initializers.push(name);
+                        }
+                        (if optional { self.union_of(ty, TY_UNDEFINED) } else { ty }, optional)
+                    };
+                    let mut property = self.named_property(member, name)?;
+                    property.decl_node &= !READONLY_PROP;
+                    let mut modifier = node.first_child;
+                    while modifier != name {
+                        let current = self.ast.node(modifier);
+                        if current.kind == Kind::ReadonlyKeyword as u16 {
+                            property.decl_node |= READONLY_PROP;
+                        }
+                        modifier = current.next_sibling;
+                    }
+                    if optional {
+                        property.decl_node |= OPTIONAL_PROP;
+                    }
+                    let mut storage = [0; 16];
+                    let text = self.property_name(property, &mut storage);
+                    if self.find_prop_in_scratch(properties, self.prop_scratch.len(), text, property.hash).is_some() {
+                        return Err(CheckError { pos: self.ast.node(name).data, reason: "duplicate or overriding class member" });
+                    }
+                    property.ty = ty;
+                    self.prop_scratch.push(property);
+                }
+                NODE_SEMICOLON_CLASS_ELEMENT => {}
+                NODE_GET_ACCESSOR | NODE_SET_ACCESSOR => {
+                    return Err(CheckError { pos: node.data, reason: "class accessor" });
+                }
+                _ => return Err(CheckError { pos: node.data, reason: "unsupported class member or heritage" }),
+            }
+            member = node.next_sibling;
+        }
+        self.check_class_field_initialization(&mut required_initializers, constructor)?;
+        self.finalize_object_props(instance, properties);
+        let signature = if constructor != NONE {
+            self.callable_value(constructor as usize, instance, false)?
+        } else {
+            let scratch = self.callable_scratch.len();
+            let flags = if parent_signature != NONE {
+                let parent = self.callable_type(parent_signature).unwrap();
+                self.callable_scratch.extend_from_slice(&self.type_list[parent.prop_start as usize
+                    ..(parent.prop_start + parent.prop_count) as usize]);
+                parent.table_mask
+            } else {
+                0
+            };
+            self.finish_callable(scratch, flags, instance)
+        };
+        let value = self.alloc_struct_slot(STRUCT_CLASS_VALUE, symbol);
+        self.struct_types[(value - TY_STRUCT_BASE) as usize].prop_start = signature;
+        self.type_sym_types[symbol as usize] = instance;
+        self.sym_types[symbol as usize] = value;
+
+        // Class shapes can be resolved lazily from annotations. Body checking
+        // is performed by the same function pass that checks named functions.
+        let mut i = receiver_start;
+        while i < self.class_receivers.len() {
+            let (id, ty) = self.class_receivers[i];
+            if ty == instance {
+                let body = self.functions[id as usize].body_id;
+                let scope = self.current_scope;
+                self.current_scope = self.functions[id as usize].scope_id;
+                self.collect_functions_in_list(self.ast.node(body).first_child, NONE)?;
+                self.current_scope = scope;
+            }
+            i += 1;
+        }
+        Ok(instance)
+    }
+
+    fn check_class_field_initialization(&mut self, pending: &mut Vec<u32>, constructor: u32) -> Result<(), CheckError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if constructor == NONE {
+            for &name in pending.iter() {
+                self.error_at(self.ast.node(name).data, DIAG_PROPERTY_NOT_INITIALIZED);
+            }
+            return Ok(());
+        }
+        let mut statement = self.ast.node(self.functions[constructor as usize].body_id).first_child;
+        // A straight-line sequence of simple receiver assignments establishes
+        // these fields before any code that can observe the receiver.
+        while statement != NONE && !pending.is_empty() {
+            let node = self.ast.node(statement);
+            if node.kind != NODE_EXPRESSION_STATEMENT {
+                break;
+            }
+            let expression = self.ast.node(node.first_child);
+            if expression.kind != NODE_BINARY_EXPRESSION {
+                break;
+            }
+            let lhs = self.ast.node(expression.first_child);
+            let operator = self.ast.node(lhs.next_sibling);
+            if lhs.kind != NODE_PROPERTY_ACCESS_EXPRESSION || operator.kind != Kind::EqualsToken as u16
+                || self.ast.node(lhs.first_child).kind != Kind::ThisKeyword as u16
+            {
+                break;
+            }
+            let rhs = self.ast.node(unwrap_parens(self.ast, operator.next_sibling));
+            if !matches!(rhs.kind, k if k == Kind::Identifier as u16 || k == Kind::NumericLiteral as u16
+                || k == Kind::StringLiteral as u16 || k == Kind::TrueKeyword as u16
+                || k == Kind::FalseKeyword as u16 || k == Kind::NullKeyword as u16)
+            {
+                break;
+            }
+            let name = self.ast.node(lhs.first_child).next_sibling;
+            let name = self.node_bytes(name);
+            if let Some(i) = pending.iter().position(|&field| self.node_bytes(field) == name) {
+                pending.swap_remove(i);
+            }
+            statement = node.next_sibling;
+        }
+        if let Some(&name) = pending.first() {
+            return Err(CheckError { pos: self.ast.node(name).data, reason: "constructor field initialization outside checked prologue" });
+        }
+        Ok(())
+    }
+
+    pub(super) fn writes_own_constructor_receiver(&self, receiver: u32) -> bool {
+        self.current_fn_id != NONE
+            && self.ast.node(self.functions[self.current_fn_id as usize].node_id).kind == NODE_CONSTRUCTOR
+            && self.ast.node(unwrap_parens(self.ast, receiver)).kind == Kind::ThisKeyword as u16
+    }
+
+    fn register_class_callable(
+        &mut self, member: u32, name: u32, first: u32, receiver: u32,
+    ) -> Result<u32, CheckError> {
+        let node = *self.ast.node(member);
+        let scope = self.node_scope[member as usize];
+        if scope == NONE {
+            return Err(CheckError { pos: node.data, reason: "missing class callable scope" });
+        }
+        let saved_scope = self.current_scope;
+        self.current_scope = scope;
+        let (mut parameter, _) = self.skip_type_parameters(first);
+        while parameter != NONE && self.ast.node(parameter).kind == NODE_PARAMETER {
+            let parts = self.ast.parameter_parts(parameter);
+            let name = self.ast.node(parts.name);
+            if name.kind != Kind::Identifier as u16 || self.bound.decl_symbols[parameter as usize] == NONE
+                || parts.type_node == NONE || parts.initializer != NONE
+            {
+                return Err(CheckError { pos: name.data, reason: "class parameter requires an annotated identifier without a default" });
+            }
+            parameter = self.ast.node(parameter).next_sibling;
+        }
+        let (mut current, type_count, param_start, arity, _) =
+            self.collect_callable_parameters(first, None, false)?;
+        let mut annotation = NONE;
+        let mut result = TY_VOID;
+        if current != NONE && self.ast.node(current).kind != NODE_BLOCK {
+            if matches!(self.ast.node(current).kind, k if
+                k == Kind::QuestionToken as u16 || k == Kind::ExclamationToken as u16)
+            {
+                return Err(CheckError { pos: self.ast.node(current).data, reason: "class method modifier" });
+            }
+            annotation = current;
+            result = self.parse_annotation(current)?;
+            current = self.ast.node(current).next_sibling;
+        }
+        if current == NONE {
+            return Err(CheckError { pos: node.data, reason: "class callable without an implementation" });
+        }
+        if annotation == NONE && node.kind != NODE_CONSTRUCTOR && self.ast.node(current).first_child != NONE {
+            return Err(CheckError { pos: node.data, reason: "class method without a return annotation" });
+        }
+        let signature_flags = self.signature_flags(&arity, type_count, node.data)?;
+        let id = self.functions.len() as u32;
+        self.functions.push(FnInfo {
+            first_type_parameter: first,
+            contextual_return: TY_UNRESOLVED,
+            node_id: member,
+            sym_id: NONE,
+            scope_id: scope,
+            name_node: name,
+            body_id: current,
+            param_start,
+            param_count: arity.count,
+            signature_flags,
+            ret_type_node: annotation,
+            ret_ty: result,
+            body_checked: false,
+            has_circular_diag: false,
+            default_state: 0,
+        });
+        self.class_receivers.push((id, receiver));
+        self.current_scope = saved_scope;
+        Ok(id)
+    }
+
+    pub(super) fn check_class_declaration(&mut self, class: u32) -> Result<(), CheckError> {
+        let symbol = self.bound.decl_symbols[class as usize];
+        if symbol == NONE {
+            return Err(CheckError { pos: self.ast.node(class).data, reason: "missing class declaration symbol" });
+        }
+        self.resolve_class(symbol)?;
+        let saved_scope = self.current_scope;
+        let saved_fn = self.current_fn_id;
+        let saved_floor = self.flow_floor;
+        self.flow_floor = self.flow_facts.len();
+        self.current_scope = self.node_scope[class as usize];
+        self.current_fn_id = NONE;
+        let mut member = self.class_members(class);
+        while member != NONE {
+            let node = self.ast.node(member);
+            if node.kind == NODE_PROPERTY_DECLARATION {
+                let name = self.class_member_name(member)?;
+                let (_, annotation, initializer) = self.class_field_parts(member, name)?;
+                if initializer != NONE {
+                    let expected = self.parse_annotation(annotation)?;
+                    self.check_expr_assignable_to(initializer, expected, self.ast.node(name).data, DIAG_NOT_ASSIGNABLE)?;
+                }
+            }
+            member = node.next_sibling;
+        }
+        self.rewind_flow(self.flow_floor);
+        self.flow_floor = saved_floor;
+        self.current_scope = saved_scope;
+        self.current_fn_id = saved_fn;
+        Ok(())
+    }
+}

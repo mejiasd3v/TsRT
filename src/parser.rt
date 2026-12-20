@@ -1961,8 +1961,9 @@ impl<'a> Parser<'a> {
 
     fn parse_class(&mut self, kind: u16, modifiers: DeclarationModifiers, inherited_ambient: bool) -> u32 {
         let (pos, start) = self.declaration_start(modifiers.first);
-        let reason = if kind == NODE_CLASS_DECLARATION { "class declaration" } else { "class expression" };
-        self.require_type_semantics(self.token_start(), reason);
+        if kind == NODE_CLASS_EXPRESSION {
+            self.require_type_semantics(self.token_start(), "class expression");
+        }
         self.next_token(); // class
         let mut first = modifiers.first;
         let mut last = modifiers.last;
@@ -3797,7 +3798,6 @@ impl<'a> Parser<'a> {
     fn parse_new_expression(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "new expression");
         self.next_token();
         let callee = self.parse_member_or_call_expression(false);
         if self.error.is_some() {

@@ -19,7 +19,8 @@
 use crate::parser::{
     Ast, NODE_ARRAY_BINDING_PATTERN, NODE_BINDING_ELEMENT, NODE_BLOCK, NODE_CASE_CLAUSE, NODE_ENUM_DECLARATION, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_OBJECT_BINDING_PATTERN,
     NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
-    NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT, NODE_SWITCH_STATEMENT,
+    NODE_CLASS_DECLARATION, NODE_CONSTRUCTOR, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT,
+    NODE_FOR_STATEMENT, NODE_METHOD_DECLARATION, NODE_SWITCH_STATEMENT,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
@@ -60,7 +61,7 @@ pub const SYMBOL_VALUE: u32 = SYMBOL_FUNCTION_SCOPED_VARIABLE
     | SYMBOL_GET_ACCESSOR
     | SYMBOL_SET_ACCESSOR;
 
-pub const SYMBOL_TYPE: u32 = SYMBOL_INTERFACE | SYMBOL_TYPE_ALIAS | SYMBOL_TYPE_PARAMETER | SYMBOL_ENUM | SYMBOL_ENUM_MEMBER;
+pub const SYMBOL_TYPE: u32 = SYMBOL_CLASS | SYMBOL_INTERFACE | SYMBOL_TYPE_ALIAS | SYMBOL_TYPE_PARAMETER | SYMBOL_ENUM | SYMBOL_ENUM_MEMBER;
 pub const SYMBOL_NAMESPACE: u32 = SYMBOL_VALUE_MODULE | SYMBOL_NAMESPACE_MODULE;
 
 pub const SYMBOL_FUNCTION_SCOPED_VARIABLE_EXCLUDES: u32 =
@@ -68,9 +69,10 @@ pub const SYMBOL_FUNCTION_SCOPED_VARIABLE_EXCLUDES: u32 =
 pub const SYMBOL_BLOCK_SCOPED_VARIABLE_EXCLUDES: u32 = SYMBOL_VALUE;
 pub const SYMBOL_PARAMETER_EXCLUDES: u32 = SYMBOL_VALUE;
 pub const SYMBOL_FUNCTION_EXCLUDES: u32 =
-    SYMBOL_VALUE & !(SYMBOL_FUNCTION | SYMBOL_VALUE_MODULE | SYMBOL_CLASS);
+    SYMBOL_VALUE & !(SYMBOL_FUNCTION | SYMBOL_VALUE_MODULE);
 pub const SYMBOL_INTERFACE_EXCLUDES: u32 = SYMBOL_TYPE & !SYMBOL_INTERFACE;
 pub const SYMBOL_TYPE_ALIAS_EXCLUDES: u32 = SYMBOL_TYPE;
+const SYMBOL_CLASS_EXCLUDES: u32 = SYMBOL_VALUE | SYMBOL_TYPE;
 
 // TSRS bind diagnostic codes (`crates/tsrs_diagnostics/src/generated.rs`).
 pub const DIAG_INVALID_USE_IN_STRICT_MODE: u32 = 1100;
@@ -183,6 +185,11 @@ pub fn loop_parts(ast: &Ast, id: u32) -> Option<(u32, u32)> {
         NONE
     };
     Some((list, body))
+}
+
+#[inline]
+pub fn is_callable_scope(kind: u16) -> bool {
+    matches!(kind, NODE_FUNCTION_DECLARATION | NODE_METHOD_DECLARATION | NODE_CONSTRUCTOR)
 }
 
 #[inline]
@@ -512,12 +519,21 @@ impl BoundProgram {
             while cur != NONE {
                 let n = ast.node(cur);
                 let next = n.next_sibling;
-                if n.kind == NODE_FUNCTION_DECLARATION {
-                    if !self.verify_owner_lookup(bytes, self.decl_symbols[cur as usize]) {
-                        return Err("owner scope table mismatch for FunctionDeclaration");
+                if n.kind == NODE_CLASS_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
                     }
-                    push_row(out, self.row_for_decl(ast, cur));
-                    let mut child = ast.node(declaration_head(ast, cur)).next_sibling;
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if is_callable_scope(n.kind) {
+                    let mut child = n.first_child;
+                    if n.kind == NODE_FUNCTION_DECLARATION {
+                        if !self.verify_owner_lookup(bytes, self.decl_symbols[cur as usize]) {
+                            return Err("owner scope table mismatch for FunctionDeclaration");
+                        }
+                        push_row(out, self.row_for_decl(ast, cur));
+                        child = ast.node(declaration_head(ast, cur)).next_sibling;
+                    }
                     let mut body_first = NONE;
                     while child != NONE {
                         let cn = ast.node(child);
@@ -640,26 +656,35 @@ impl BoundProgram {
                 let n = &nodes[cur as usize];
                 let next = n.next_sibling;
                 let kind = n.kind;
-                if kind == NODE_FUNCTION_DECLARATION {
-                    let sym_id = decl_symbols[cur as usize];
-                    if !self.verify_owner_lookup(bytes, sym_id) {
-                        return Err("owner scope table mismatch for FunctionDeclaration");
+                if kind == NODE_CLASS_DECLARATION {
+                    if next != NONE {
+                        stack.push(next);
                     }
-                    let name_node = &nodes[declaration_head(ast, cur) as usize];
-                    let sym = &symbols[sym_id as usize];
-                    let scope = self.projected_scope(cur, sym.scope_id);
-                    t = t.wrapping_add(1);
-                    push_field(&mut c, kind as u64);
-                    push_field(&mut c, name_node.pos as u64);
-                    push_field(&mut c, name_node.end as u64);
-                    push_field(&mut c, scope.kind as u64);
-                    push_field(&mut c, scope.pos as u64);
-                    push_field(&mut c, scope.end as u64);
-                    push_field(&mut c, sym.flags as u64);
-                    push_field(&mut c, sym.name_pos as u64);
-                    push_field(&mut c, sym.decl_count as u64);
+                    cur = ast.node(declaration_head(ast, cur)).next_sibling;
+                    continue;
+                } else if is_callable_scope(kind) {
+                    let mut child = n.first_child;
+                    if kind == NODE_FUNCTION_DECLARATION {
+                        let sym_id = decl_symbols[cur as usize];
+                        if !self.verify_owner_lookup(bytes, sym_id) {
+                            return Err("owner scope table mismatch for FunctionDeclaration");
+                        }
+                        let name_node = &nodes[declaration_head(ast, cur) as usize];
+                        let sym = &symbols[sym_id as usize];
+                        let scope = self.projected_scope(cur, sym.scope_id);
+                        t = t.wrapping_add(1);
+                        push_field(&mut c, kind as u64);
+                        push_field(&mut c, name_node.pos as u64);
+                        push_field(&mut c, name_node.end as u64);
+                        push_field(&mut c, scope.kind as u64);
+                        push_field(&mut c, scope.pos as u64);
+                        push_field(&mut c, scope.end as u64);
+                        push_field(&mut c, sym.flags as u64);
+                        push_field(&mut c, sym.name_pos as u64);
+                        push_field(&mut c, sym.decl_count as u64);
 
-                    let mut child = name_node.next_sibling;
+                        child = name_node.next_sibling;
+                    }
                     let mut body_first = NONE;
                     while child != NONE {
                         let cn = &nodes[child as usize];
@@ -1358,14 +1383,17 @@ impl<'a> Binder<'a> {
         let target = self.namespace_target(fn_id, local);
         self.declare_symbol(target, fn_id, SYMBOL_FUNCTION, SYMBOL_FUNCTION_EXCLUDES);
         self.record_export_scope(fn_id, target, local);
+        self.bind_callable_scope(fn_id, name_node.next_sibling);
+    }
 
+    fn bind_callable_scope(&mut self, callable: u32, child: u32) {
         let save_container = self.container;
         let save_block = self.block_scope_container;
-        let fn_scope = self.push_scope(fn_id, save_block);
+        let fn_scope = self.push_scope(callable, save_block);
         self.container = fn_scope;
         self.block_scope_container = fn_scope;
 
-        self.bind_function_parameters_and_body(name_node.next_sibling, fn_scope);
+        self.bind_function_parameters_and_body(child, fn_scope);
 
         self.container = save_container;
         self.block_scope_container = save_block;
@@ -1475,6 +1503,35 @@ impl<'a> Binder<'a> {
         }
     }
 
+    fn bind_class_declaration(&mut self, id: u32) {
+        let local = self.block_scope_container;
+        let target = self.namespace_target(id, local);
+        self.declare_symbol(target, id, SYMBOL_CLASS, SYMBOL_CLASS_EXCLUDES);
+        self.record_export_scope(id, target, local);
+        let class_scope = self.push_scope(id, local);
+        self.block_scope_container = class_scope;
+        let name = declaration_head(self.ast, id);
+        let mut child = self.ast.node(name).next_sibling;
+        while child != NONE {
+            let node = self.ast.node(child);
+            let next = node.next_sibling;
+            if node.kind == NODE_TYPE_PARAMETER {
+                self.declare_symbol(class_scope, child, SYMBOL_TYPE_PARAMETER, SYMBOL_TYPE);
+            } else if matches!(node.kind, NODE_CONSTRUCTOR | NODE_METHOD_DECLARATION) {
+                let mut signature = node.first_child;
+                while signature != NONE && crate::parser::is_class_member_modifier(self.ast.node(signature).kind) {
+                    signature = self.ast.node(signature).next_sibling;
+                }
+                if node.kind == NODE_METHOD_DECLARATION && signature != NONE {
+                    signature = self.ast.node(signature).next_sibling;
+                }
+                self.bind_callable_scope(child, signature);
+            }
+            child = next;
+        }
+        self.block_scope_container = local;
+    }
+
     fn bind_variable_statement(&mut self, stmt_id: u32) {
         let list_id = declaration_head(self.ast, stmt_id);
         let ambient = ambient_declaration(self.ast, stmt_id);
@@ -1559,6 +1616,7 @@ impl<'a> Binder<'a> {
                 || kind == NODE_BLOCK
                 || kind == NODE_IF_STATEMENT
                 || kind == NODE_INTERFACE_DECLARATION
+                || kind == NODE_CLASS_DECLARATION
                 || kind == NODE_TYPE_ALIAS_DECLARATION
                 || kind == NODE_MODULE_DECLARATION || kind == NODE_ENUM_DECLARATION || kind == NODE_SWITCH_STATEMENT
                 || matches!(kind, NODE_FOR_STATEMENT | NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT
@@ -1582,6 +1640,8 @@ impl<'a> Binder<'a> {
         let n = self.ast.node(stmt_id);
         if n.kind == NODE_VARIABLE_STATEMENT {
             self.bind_variable_statement(stmt_id);
+        } else if n.kind == NODE_CLASS_DECLARATION {
+            self.bind_class_declaration(stmt_id);
         } else if n.kind == NODE_INTERFACE_DECLARATION || n.kind == NODE_TYPE_ALIAS_DECLARATION {
             let (flags, excludes) = if n.kind == NODE_INTERFACE_DECLARATION {
                 (SYMBOL_INTERFACE, SYMBOL_INTERFACE_EXCLUDES)
