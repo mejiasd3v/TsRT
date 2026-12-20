@@ -4,7 +4,10 @@ mod binder;
 mod parser;
 mod scanner;
 
-use binder::{BoundProgram, DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_FUNCTION};
+use binder::{
+    BoundProgram, DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE, DIAG_DUPLICATE_IDENTIFIER,
+    DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_FUNCTION,
+};
 
 use parser::{
     Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EXPRESSION_STATEMENT,
@@ -443,11 +446,6 @@ impl<'a> Compiler<'a> {
                     let pname = self.node_text(pname_id);
                     let ppos = self.ast.node(pname_id).data;
                     let psym = self.bound.decl_symbols[cur as usize];
-                    if self.sym_types[psym as usize].is_some()
-                        || self.bound.symbols[psym as usize].decl_count > 1
-                    {
-                        self.unsupported_at(ppos, "duplicate parameter");
-                    }
                     let ptype_id = self.ast.node(pname_id).next_sibling;
                     let ty = if ptype_id != NONE {
                         self.parse_annotation(ptype_id)
@@ -455,7 +453,9 @@ impl<'a> Compiler<'a> {
                         self.error_at(ppos, 7006);
                         Type::Any
                     };
-                    self.sym_types[psym as usize] = Some(ty);
+                    if self.sym_types[psym as usize].is_none() {
+                        self.sym_types[psym as usize] = Some(ty);
+                    }
                     params.push(Binding { name: pname, ty });
                     cur = self.ast.node(cur).next_sibling;
                 }
@@ -561,6 +561,11 @@ impl<'a> Compiler<'a> {
             {
                 self.unsupported_at(name_pos, "duplicate declaration");
             }
+            if let Some(owner_sym) = self.bound.lookup(self.bytes, 0, name.as_bytes()) {
+                if (self.bound.symbols[owner_sym as usize].flags & SYMBOL_FUNCTION) != 0 {
+                    self.unsupported_at(name_pos, "duplicate declaration");
+                }
+            }
             let mut cur = self.ast.node(name_id).next_sibling;
             let mut declared: Option<Type> = None;
             if cur != NONE {
@@ -634,7 +639,13 @@ impl<'a> Compiler<'a> {
         }
         print!("{}", self.js);
         self.errors.sort();
+        let mut prev: Option<(usize, usize, u32)> = None;
         for &(line, column, code) in &self.errors {
+            let entry = (line, column, code);
+            if prev == Some(entry) {
+                continue;
+            }
+            prev = Some(entry);
             eprintln!("{}:{} TS{}", line, column, code);
         }
         ExitCode::from(if self.errors.is_empty() { 0u8 } else { 2u8 })
@@ -941,14 +952,24 @@ fn main() -> ExitCode {
         }
     };
     let bound = binder::bind(&source, &ast);
-    if let Some(d) = bound.diagnostics.first() {
+    let mut errors: Vec<(usize, usize, u32)> = Vec::new();
+    let mut di = 0usize;
+    while di < bound.diagnostics.len() {
+        let d = bound.diagnostics[di];
         let (line, column) = scanner::line_and_column(bytes, d.start as usize);
-        let reason = if d.code == DIAG_INVALID_USE_IN_STRICT_MODE {
-            "strict mode identifier"
+        if d.code == DIAG_DUPLICATE_IDENTIFIER
+            || d.code == DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE
+        {
+            errors.push((line, column, d.code));
         } else {
-            "duplicate declaration"
-        };
-        unsupported(line, column, reason);
+            let reason = if d.code == DIAG_INVALID_USE_IN_STRICT_MODE {
+                "strict mode identifier"
+            } else {
+                "duplicate declaration"
+            };
+            unsupported(line, column, reason);
+        }
+        di += 1;
     }
     let sym_count = bound.symbols.len();
     let mut compiler = Compiler {
@@ -960,7 +981,7 @@ fn main() -> ExitCode {
         sym_fn_id: vec![NONE; sym_count],
         functions: Vec::new(),
         scope: None,
-        errors: Vec::new(),
+        errors,
         js: String::from("\"use strict\";\n"),
     };
     compiler.compile()

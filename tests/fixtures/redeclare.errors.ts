@@ -1,0 +1,12 @@
+let x = 1;
+const x = 2;
+let y = 1;
+let y = "hi";
+const z: boolean = y;
+var w = 1;
+let w = 2;
+let v = 1;
+var v = 2;
+let count = 1;
+let count = 2;
+let count = 3;

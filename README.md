@@ -46,20 +46,30 @@ Supported compiler checking and emit subset:
 
 **Binder, parser, and scanner support are broader than compilation.** Compiler
 mode runs `binder::bind` on the parsed AST, resolves function, parameter, and
-top-level variable lookups through the bound per-scope tables, and rejects bind
-diagnostics (such as redeclarations and strict-mode `eval`/`arguments` names)
-and merged duplicates (`duplicate function`, `duplicate declaration`,
-`duplicate parameter`) as `unsupported` with exit status 1 and no partial
-JavaScript. Other constructs parsed into the AST or tokenized outside the
-compiler subset (such as nested blocks, extra binary operators like `**`,
-shifts, bitwise or logical operators, prefix `~`, `null`, `TypeReference`
-annotations, additional keyword types, empty statements, multi-declarator lists,
-uninitialized variable declarations, bare `return`, general property access, and
-tokens outside the parser grammar) are likewise rejected as `unsupported` with
-exit status 1 and no partial JavaScript. Forward or recursive calls require an
-annotated return type. TsRT lacks full scope and literal-type analysis, a
-standard library, syntax error recovery, and a general formatter. Only use
-trusted test files.
+top-level variable lookups through the bound per-scope tables, and emits
+selected binder diagnostics directly as semantic errors (exit status 2 after
+JavaScript emission, matching `tsc 7.1.2`):
+
+- Simple top-level duplicate `let`/`const` declarations and `let` followed by
+  `var` (`TS2451`, first declaration's type wins for downstream checks).
+- `var` followed by `let` and duplicate function parameters (`TS2300`, first
+  parameter's type wins in the body; positional call checking and `TS7006`
+  still apply; repeated `(line, column, code)` diagnostics are deduplicated).
+
+Other bind diagnostics and merges remain explicitly rejected as `unsupported`
+with exit status 1 and no partial JavaScript: strict-mode `eval`/`arguments`
+names (`TS1100`, where `tsc` also reports lib conflicts), merged `var`
+declarations (`var`+`var`, `TS2403`), duplicate `function` implementations
+(`TS2393`), and `function` conflicting with `var`/`let`/`const` in either order.
+Constructs parsed into the AST or tokenized outside the compiler subset (such as
+nested blocks, extra binary operators like `**`, shifts, bitwise or logical
+operators, prefix `~`, `null`, `TypeReference` annotations, additional keyword
+types, empty statements, multi-declarator lists, uninitialized variable
+declarations, bare `return`, general property access, and tokens outside the
+parser grammar) are likewise rejected as `unsupported` with exit status 1 and no
+partial JavaScript. Forward or recursive calls require an annotated return type.
+TsRT lacks full scope and literal-type analysis, a standard library, syntax
+error recovery, and a general formatter. Only use trusted test files.
 
 ### Binder CLI (`build/rts --bind FILE.ts REPEATS` / `--bind-time`)
 
@@ -200,8 +210,11 @@ Limitations relative to TSRS:
   full AST/symbol metadata, module/export/member tables, and expression-subtree
   checks), so binder comparisons cover only the matched script subset.
 - Compiler mode remains narrower than the binder: nested blocks, multi-declarator
-  lists, uninitialized variables, and merged redeclarations are rejected as
-  `unsupported` rather than compiled.
+  lists, uninitialized variables, `eval`/`arguments` (`TS1100`), merged `var`
+  and `function` redeclarations, and `function`/variable conflicts are rejected
+  as `unsupported` rather than compiled. Simple top-level `let`/`const`/`var`
+  conflicts (`TS2451`/`TS2300`) and duplicate parameters (`TS2300`) are emitted
+  as semantic errors (exit status 2) after JS output.
 
 ### Parser scope and limitations
 
