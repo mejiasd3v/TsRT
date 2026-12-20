@@ -16,20 +16,27 @@
 
 use crate::checker::{self, split_var_decl};
 use crate::parser::{
-    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_BREAK_STATEMENT,
-    NODE_CASE_CLAUSE,
+    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION,
+    NODE_BLOCK, NODE_BREAK_STATEMENT, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
     NODE_FLAG_TRAILING_COMMA, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
     NODE_MODULE_DECLARATION, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION,
-    NODE_TYPE_PARAMETER, NODE_TYPEOF_EXPRESSION,
+    NODE_TYPE_ASSERTION_EXPRESSION, NODE_TYPE_PARAMETER, NODE_TYPEOF_EXPRESSION,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
-use crate::scanner::{Kind, FLAG_CONTAINS_LEADING_ZERO, FLAG_OCTAL};
+use crate::scanner::{
+    Kind, Scanner, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_LEADING_ZERO, FLAG_HEX_SPECIFIER,
+    FLAG_OCTAL, FLAG_OCTAL_SPECIFIER,
+};
 
 const INDENT_SIZE: u32 = 4;
+const PREC_UNARY: u8 = 17;
+const PREC_UPDATE: u8 = 18;
+const PREC_MEMBER: u8 = 21;
+const PREC_PRIMARY: u8 = 22;
 
 #[derive(Clone, Copy)]
 pub struct EmitError {
@@ -1111,7 +1118,8 @@ impl<'a> Emitter<'a> {
 
     fn emit_call(&mut self, call_node: parser::Node) -> Result<(), EmitError> {
         let callee_id = call_node.first_child;
-        self.emit_expr(callee_id)?;
+        let grouped = self.needs_parentheses(callee_id, PREC_MEMBER);
+        self.emit_grouped_expr(callee_id, grouped)?;
         let callee_end = self.ast.node(callee_id).end;
         let mut cur = self.ast.node(callee_id).next_sibling;
         let mut type_end = callee_end;
@@ -1201,20 +1209,254 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn parenthesized_assertion(&self, mut id: u32) -> bool {
+        while self.ast.node(id).kind == NODE_PARENTHESIZED_EXPRESSION {
+            id = self.ast.node(id).first_child;
+        }
+        self.ast.assertion_operand(id) != NONE
+    }
+
+    fn emitted_value(&self, mut id: u32) -> u32 {
+        loop {
+            let operand = self.ast.assertion_operand(id);
+            if operand != NONE {
+                id = operand;
+            } else if self.ast.node(id).kind == NODE_PARENTHESIZED_EXPRESSION
+                && self.parenthesized_assertion(id)
+            {
+                id = self.ast.node(id).first_child;
+            } else {
+                return id;
+            }
+        }
+    }
+
+    fn operator_kind(&self, id: u32) -> Kind {
+        // Only needed when erasure exposes a binary expression to its surroundings.
+        let mut scanner = Scanner::new(self.node_text(id));
+        let kind = scanner.scan();
+        if kind == Kind::GreaterThanToken {
+            scanner.re_scan_greater_than_token()
+        } else {
+            kind
+        }
+    }
+
+    fn expression_precedence(&self, id: u32) -> u8 {
+        let n = self.ast.node(id);
+        match n.kind {
+            NODE_BINARY_EXPRESSION => {
+                let operator = self.ast.node(n.first_child).next_sibling;
+                parser::get_binary_operator_precedence(self.operator_kind(operator))
+            }
+            NODE_CONDITIONAL_EXPRESSION => parser::PREC_CONDITIONAL,
+            NODE_PREFIX_UNARY_EXPRESSION | NODE_TYPEOF_EXPRESSION => PREC_UNARY,
+            _ => PREC_PRIMARY,
+        }
+    }
+
+    fn needs_parentheses(&self, id: u32, minimum: u8) -> bool {
+        let value = self.emitted_value(id);
+        value != id && self.expression_precedence(value) < minimum
+    }
+
+    fn plus_literal_kind(&self, expression: u32) -> u16 {
+        let id = self.emitted_value(expression);
+        let n = self.ast.node(id);
+        if n.kind == Kind::NumericLiteral as u16 || n.kind == Kind::StringLiteral as u16 {
+            return n.kind;
+        }
+        if n.kind == NODE_BINARY_EXPRESSION {
+            let operator = self.ast.node(n.first_child).next_sibling;
+            if self.ast.node(operator).kind == Kind::PlusToken as u16 {
+                let left = self.plus_literal_kind(n.first_child);
+                let right = self.ast.node(operator).next_sibling;
+                if left != 0 && left == self.plus_literal_kind(right) {
+                    return left;
+                }
+            }
+        }
+        0
+    }
+
+    fn binary_operand_needs_parentheses(&self, id: u32, operator: u32, left: u32) -> bool {
+        let value = self.emitted_value(id);
+        if value == id {
+            return false;
+        }
+        let op = self.operator_kind(operator);
+        let n = self.ast.node(value);
+        let inner = if n.kind == NODE_BINARY_EXPRESSION {
+            self.ast.node(self.ast.node(n.first_child).next_sibling).kind
+        } else {
+            Kind::Unknown as u16
+        };
+        if op == Kind::QuestionQuestionToken
+            && (inner == Kind::BarBarToken as u16 || inner == Kind::AmpersandAmpersandToken as u16)
+            || (op == Kind::BarBarToken || op == Kind::AmpersandAmpersandToken)
+                && inner == Kind::QuestionQuestionToken as u16
+        {
+            return true;
+        }
+        let precedence = parser::get_binary_operator_precedence(op);
+        let on_left = id == left;
+        let minimum = match op {
+            Kind::EqualsToken if on_left => parser::PREC_CONDITIONAL,
+            Kind::AsteriskAsteriskToken if on_left => PREC_UPDATE,
+            _ => precedence,
+        };
+        let child_precedence = self.expression_precedence(value);
+        if child_precedence != minimum {
+            return child_precedence < minimum;
+        }
+        if on_left || matches!(op, Kind::EqualsToken | Kind::AsteriskAsteriskToken
+            | Kind::BarToken | Kind::CaretToken | Kind::AmpersandToken)
+        {
+            return false;
+        }
+        if op == Kind::AsteriskToken && inner == Kind::AsteriskToken as u16 {
+            return false;
+        }
+        if op == Kind::PlusToken && inner == Kind::PlusToken as u16 {
+            let literal_kind = self.plus_literal_kind(left);
+            return literal_kind == 0 || literal_kind != self.plus_literal_kind(value);
+        }
+        true
+    }
+
+    fn starts_with_object_literal(&self, mut id: u32) -> bool {
+        loop {
+            let value = self.emitted_value(id);
+            let n = self.ast.node(value);
+            let left = n.first_child;
+            match n.kind {
+                NODE_OBJECT_LITERAL_EXPRESSION => return true,
+                NODE_BINARY_EXPRESSION => {
+                    let operator = self.ast.node(left).next_sibling;
+                    if self.binary_operand_needs_parentheses(left, operator, left) {
+                        return false;
+                    }
+                }
+                NODE_CONDITIONAL_EXPRESSION => {
+                    if self.needs_parentheses(left, parser::PREC_LOGICAL_OR) {
+                        return false;
+                    }
+                }
+                NODE_CALL_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION | NODE_PROPERTY_ACCESS_EXPRESSION => {
+                    if self.needs_parentheses(left, PREC_MEMBER) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            id = left;
+        }
+    }
+
+    fn emit_grouped_expr(&mut self, id: u32, grouped: bool) -> Result<(), EmitError> {
+        if grouped {
+            self.w.write_ascii('(');
+        }
+        self.emit_expr(id)?;
+        if grouped {
+            self.w.write_ascii(')');
+        }
+        Ok(())
+    }
+
+    fn assertion_value_gap(&self, type_id: u32, value: u32) -> Result<u32, EmitError> {
+        let type_end = self.ast.node(type_id).end;
+        let value_start = self.ast.first_token_start(value);
+        let close = find_byte_outside_comments(self.bytes, type_end as usize, value_start as usize, b'>')
+            .ok_or(EmitError { pos: type_end, reason: "expected > in type assertion" })?;
+        Ok(close as u32 + 1)
+    }
+
+    fn erased_prefix_has_line_breaking_comment(&self, mut id: u32) -> Result<bool, EmitError> {
+        loop {
+            let n = self.ast.node(id);
+            let mut gap = NONE;
+            let inner = match n.kind {
+                NODE_TYPE_ASSERTION_EXPRESSION => {
+                    let value = self.ast.assertion_operand(id);
+                    gap = self.assertion_value_gap(n.first_child, value)?;
+                    value
+                }
+                NODE_PARENTHESIZED_EXPRESSION if self.parenthesized_assertion(id) => {
+                    gap = n.data + 1;
+                    n.first_child
+                }
+                NODE_AS_EXPRESSION | NODE_BINARY_EXPRESSION | NODE_CONDITIONAL_EXPRESSION
+                | NODE_CALL_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION
+                | NODE_PROPERTY_ACCESS_EXPRESSION => n.first_child,
+                _ => return Ok(false),
+            };
+            if gap != NONE {
+                let end = self.ast.first_token_start(inner) as usize;
+                let mut pos = self.gap_start(gap);
+                while let Some(comment) = scan_next_comment(self.bytes, pos, end) {
+                    if comment.is_line || checker::has_line_break(
+                        self.bytes, comment.start as usize, comment.end as usize,
+                    ) {
+                        return Ok(true);
+                    }
+                    pos = comment.end as usize;
+                }
+            }
+            id = inner;
+        }
+    }
+
+    fn emit_conditional_pair(&mut self, previous: u32, operator: u32, operand: u32) -> Result<(), EmitError> {
+        let token = self.ast.node(operator);
+        let previous_end = self.ast.node(previous).end;
+        let operand_start = self.ast.first_token_start(operand);
+        let before = self.emit_gap_maybe_multiline(previous_end, token.data, true, true);
+        self.w.write_str(self.node_text(operator));
+        let after = self.emit_gap_maybe_multiline(token.end, operand_start, true, true);
+        self.emit_expr(operand)?;
+        if after {
+            self.w.decrease_indent();
+        }
+        if before {
+            self.w.decrease_indent();
+        }
+        Ok(())
+    }
+
     fn emit_expr(&mut self, id: u32) -> Result<(), EmitError> {
         let n = *self.ast.node(id);
         let k = n.kind;
+        if k == NODE_AS_EXPRESSION {
+            let operand = n.first_child;
+            self.emit_expr(operand)?;
+            self.emit_inline_comments(self.ast.node(operand).end, n.data, true, false);
+            self.skip_comments_to(n.end);
+            return Ok(());
+        }
+        if k == NODE_TYPE_ASSERTION_EXPRESSION {
+            let operand = self.ast.assertion_operand(id);
+            let gap = self.assertion_value_gap(n.first_child, operand)?;
+            self.skip_comments_to(gap);
+            self.emit_inline_comments(gap, self.ast.first_token_start(operand), false, true);
+            return self.emit_expr(operand);
+        }
         if k == NODE_PARENTHESIZED_EXPRESSION {
             let lparen = n.data;
             let inner = n.first_child;
             let rparen = if n.end > 0 { n.end - 1 } else { n.end };
             let inner_start = self.ast.first_token_start(inner);
-            self.w.write_ascii('(');
-            self.emit_inline_comments(lparen + 1, inner_start, true, false);
+            let preserve = !self.parenthesized_assertion(id);
+            if preserve {
+                self.w.write_ascii('(');
+            }
+            self.emit_inline_comments(lparen + 1, inner_start, true, !preserve);
             self.emit_expr(inner)?;
             let inner_end = self.ast.node(inner).end;
             self.emit_inline_comments(inner_end, rparen, true, false);
-            self.w.write_ascii(')');
+            if preserve {
+                self.w.write_ascii(')');
+            }
             return Ok(());
         }
         if k == NODE_PREFIX_UNARY_EXPRESSION {
@@ -1235,7 +1477,7 @@ impl<'a> Emitter<'a> {
             };
             self.w.write_str(op_text);
             let operand = n.first_child;
-            let operand_node = *self.ast.node(operand);
+            let operand_node = *self.ast.node(self.emitted_value(operand));
             let need_space = (op_kind == Kind::MinusToken as u16
                 && operand_node.kind == NODE_PREFIX_UNARY_EXPRESSION
                 && (operand_node.flags == Kind::MinusToken as u16
@@ -1249,7 +1491,7 @@ impl<'a> Emitter<'a> {
             if need_space && !emitted_c {
                 self.w.write_space();
             }
-            return self.emit_expr(operand);
+            return self.emit_grouped_expr(operand, self.needs_parentheses(operand, PREC_UNARY));
         }
         if k == NODE_TYPEOF_EXPRESSION {
             let operand = n.first_child;
@@ -1258,7 +1500,7 @@ impl<'a> Emitter<'a> {
             self.emit_trailing_comments(n.data + 6, start);
             self.w.write_space();
             self.emit_next_leading_comments(n.data + 6, start);
-            return self.emit_expr(operand);
+            return self.emit_grouped_expr(operand, self.needs_parentheses(operand, PREC_UNARY));
         }
         if k == Kind::NumericLiteral as u16 {
             let flags = n.flags as u32;
@@ -1306,7 +1548,7 @@ impl<'a> Emitter<'a> {
                     });
                 }
             };
-            self.emit_expr(base_id)?;
+            self.emit_grouped_expr(base_id, self.needs_parentheses(base_id, PREC_MEMBER))?;
             self.emit_inline_comments(base_end, lbracket, true, false);
             self.w.write_ascii('[');
             self.emit_inline_comments(lbracket + 1, index_start, true, false);
@@ -1325,7 +1567,7 @@ impl<'a> Emitter<'a> {
             let name_id = self.ast.node(expr_id).next_sibling;
             let expr_node = *self.ast.node(expr_id);
             let name_node = *self.ast.node(name_id);
-            self.emit_expr(expr_id)?;
+            self.emit_grouped_expr(expr_id, self.needs_parentheses(expr_id, PREC_MEMBER))?;
             let dot_pos = match find_byte_outside_comments(
                 self.bytes,
                 expr_node.end as usize,
@@ -1342,13 +1584,16 @@ impl<'a> Emitter<'a> {
             };
             let indented_before =
                 self.emit_gap_maybe_multiline(expr_node.end, dot_pos, false, true);
-            if expr_node.kind == Kind::NumericLiteral as u16
+            let value = self.ast.node(self.emitted_value(expr_id));
+            let base_specifiers = (FLAG_HEX_SPECIFIER | FLAG_BINARY_SPECIFIER | FLAG_OCTAL_SPECIFIER) as u16;
+            if value.kind == Kind::NumericLiteral as u16
+                && value.flags & base_specifiers == 0
                 && !self.w.has_trailing_comment
                 && !self.w.has_trailing_whitespace()
                 && needs_dot_dot_after_numeric(
                     self.bytes,
-                    expr_node.data as usize,
-                    expr_node.end as usize,
+                    value.data as usize,
+                    value.end as usize,
                 )
             {
                 self.w.write_ascii('.');
@@ -1372,13 +1617,15 @@ impl<'a> Emitter<'a> {
             let left_end = self.ast.node(left_id).end;
             let op_node = *self.ast.node(op_id);
             let right_start = self.ast.first_token_start(right_id);
-            self.emit_expr(left_id)?;
+            let left_grouped = self.binary_operand_needs_parentheses(left_id, op_id, left_id);
+            self.emit_grouped_expr(left_id, left_grouped)?;
             let indented_before =
                 self.emit_gap_maybe_multiline(left_end, op_node.data, true, true);
             self.w.write_str(self.node_text(op_id));
             let indented_after =
                 self.emit_gap_maybe_multiline(op_node.end, right_start, true, true);
-            self.emit_expr(right_id)?;
+            let right_grouped = self.binary_operand_needs_parentheses(right_id, op_id, left_id);
+            self.emit_grouped_expr(right_id, right_grouped)?;
             if indented_after {
                 self.w.decrease_indent();
             }
@@ -1386,6 +1633,16 @@ impl<'a> Emitter<'a> {
                 self.w.decrease_indent();
             }
             return Ok(());
+        }
+        if k == NODE_CONDITIONAL_EXPRESSION {
+            let condition = n.first_child;
+            let question = self.ast.node(condition).next_sibling;
+            let when_true = self.ast.node(question).next_sibling;
+            let colon = self.ast.node(when_true).next_sibling;
+            let when_false = self.ast.node(colon).next_sibling;
+            self.emit_grouped_expr(condition, self.needs_parentheses(condition, parser::PREC_LOGICAL_OR))?;
+            self.emit_conditional_pair(condition, question, when_true)?;
+            return self.emit_conditional_pair(when_true, colon, when_false);
         }
         Err(EmitError {
             pos: self.ast.first_token_start(id),
@@ -2011,9 +2268,17 @@ impl<'a> Emitter<'a> {
         } else if kind == NODE_SWITCH_STATEMENT {
             self.emit_switch_statement(sn)?;
         } else if kind == NODE_EXPRESSION_STATEMENT {
+            let may_erase_prefix = matches!(self.bytes[stmt_start as usize], b'(' | b'<');
+            let grouped = may_erase_prefix && self.starts_with_object_literal(sn.first_child);
+            if grouped {
+                self.w.write_ascii('(');
+            }
             self.emit_expr(sn.first_child)?;
             if sn.end > 0 && self.bytes[(sn.end - 1) as usize] == b';' {
                 self.emit_inline_comments(self.ast.node(sn.first_child).end, sn.end - 1, true, false);
+            }
+            if grouped {
+                self.w.write_ascii(')');
             }
             self.w.write_ascii(';');
         } else if kind == NODE_RETURN_STATEMENT {
@@ -2025,7 +2290,9 @@ impl<'a> Emitter<'a> {
                 if !self.w.line_start {
                     self.w.write_space();
                 }
-                self.emit_expr(expr_id)?;
+                let may_erase_prefix = matches!(self.bytes[expr_start as usize], b'(' | b'<');
+                let grouped = may_erase_prefix && self.erased_prefix_has_line_breaking_comment(expr_id)?;
+                self.emit_grouped_expr(expr_id, grouped)?;
                 if sn.end > 0 && self.bytes[(sn.end - 1) as usize] == b';' {
                     self.emit_inline_comments(self.ast.node(expr_id).end, sn.end - 1, true, false);
                 }

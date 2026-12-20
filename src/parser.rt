@@ -34,6 +34,7 @@ pub const NODE_TYPE_LITERAL: u16 = 188;
 pub const NODE_ARRAY_TYPE: u16 = 189;
 pub const NODE_TUPLE_TYPE: u16 = 190;
 pub const NODE_UNION_TYPE: u16 = 193;
+pub const NODE_INTERSECTION_TYPE: u16 = 194;
 pub const NODE_PARENTHESIZED_TYPE: u16 = 197;
 pub const NODE_THIS_TYPE: u16 = 198;
 pub const NODE_LITERAL_TYPE: u16 = 202;
@@ -42,10 +43,13 @@ pub const NODE_OBJECT_LITERAL_EXPRESSION: u16 = 211;
 pub const NODE_PROPERTY_ACCESS_EXPRESSION: u16 = 212;
 pub const NODE_ELEMENT_ACCESS_EXPRESSION: u16 = 213;
 pub const NODE_CALL_EXPRESSION: u16 = 214;
+pub const NODE_TYPE_ASSERTION_EXPRESSION: u16 = 217;
 pub const NODE_PARENTHESIZED_EXPRESSION: u16 = 218;
 pub const NODE_TYPEOF_EXPRESSION: u16 = 222;
 pub const NODE_PREFIX_UNARY_EXPRESSION: u16 = 225;
 pub const NODE_BINARY_EXPRESSION: u16 = 227;
+pub const NODE_CONDITIONAL_EXPRESSION: u16 = 228;
+pub const NODE_AS_EXPRESSION: u16 = 235;
 pub const NODE_BLOCK: u16 = 242;
 pub const NODE_EMPTY_STATEMENT: u16 = 243;
 pub const NODE_VARIABLE_STATEMENT: u16 = 244;
@@ -87,9 +91,9 @@ pub const NODE_FLAG_PARAMETER_DEFAULT: u16 = 1;
 
 // TSRS `OperatorPrecedence` values.
 const PREC_INVALID: u8 = 0;
-const PREC_YIELD: u8 = 3;
-const PREC_ASSIGNMENT: u8 = 4;
-const PREC_LOGICAL_OR: u8 = 6;
+pub(crate) const PREC_ASSIGNMENT: u8 = 4;
+pub(crate) const PREC_CONDITIONAL: u8 = 5;
+pub(crate) const PREC_LOGICAL_OR: u8 = 6;
 const PREC_LOGICAL_AND: u8 = 7;
 const PREC_BITWISE_OR: u8 = 8;
 const PREC_BITWISE_XOR: u8 = 9;
@@ -115,7 +119,10 @@ pub struct Node {
     // leading keyword, modifier or opening punct `token_start`.
     // For a dotted namespace tail: the identifier's `token_start`.
     // For IndexSignature: `[` or the leading `readonly` `token_start`.
-    // For TypeOfExpression/FunctionType/ParenthesizedType/TupleType/UnionType: leading `token_start`.
+    // For TypeOfExpression/FunctionType/ParenthesizedType/TupleType/UnionType/IntersectionType:
+    // leading `token_start`.
+    // For TypeAssertionExpression/ConditionalExpression: leading `token_start`.
+    // For AsExpression: the `as` token start.
     // For CallExpression: number of explicit type arguments following the callee.
     // For PropertySignature/MethodSignature/ArrayType/PropertyAssignment/
     // ShorthandPropertyAssignment/ElementAccessExpression/EnumMember: `0` (use `first_token_start`).
@@ -151,6 +158,16 @@ impl Ast {
     pub fn text<'a>(&self, source: &'a str, id: u32) -> &'a str {
         let n = &self.nodes[id as usize];
         &source[n.data as usize..n.end as usize]
+    }
+
+    /// Return the value child of either assertion form, or NONE for other nodes.
+    pub fn assertion_operand(&self, id: u32) -> u32 {
+        let n = self.node(id);
+        match n.kind {
+            NODE_AS_EXPRESSION => n.first_child,
+            NODE_TYPE_ASSERTION_EXPRESSION => self.node(n.first_child).next_sibling,
+            _ => NONE,
+        }
     }
 
     /// Return the first payload child after supported declaration modifiers.
@@ -214,6 +231,7 @@ impl Ast {
         loop {
             let n = &self.nodes[id as usize];
             if n.kind == NODE_BINARY_EXPRESSION
+                || n.kind == NODE_AS_EXPRESSION
                 || n.kind == NODE_CALL_EXPRESSION
                 || n.kind == NODE_PROPERTY_ACCESS_EXPRESSION
                 || n.kind == NODE_ELEMENT_ACCESS_EXPRESSION
@@ -352,7 +370,7 @@ fn push_u64(out: &mut String, mut v: u64) {
 }
 
 #[inline(always)]
-fn get_binary_operator_precedence(kind: Kind) -> u8 {
+pub(crate) fn get_binary_operator_precedence(kind: Kind) -> u8 {
     match kind {
         Kind::EqualsToken => PREC_ASSIGNMENT,
         Kind::QuestionQuestionToken | Kind::BarBarToken => PREC_LOGICAL_OR,
@@ -367,7 +385,8 @@ fn get_binary_operator_precedence(kind: Kind) -> u8 {
         Kind::LessThanToken
         | Kind::GreaterThanToken
         | Kind::LessThanEqualsToken
-        | Kind::GreaterThanEqualsToken => PREC_RELATIONAL,
+        | Kind::GreaterThanEqualsToken
+        | Kind::AsKeyword => PREC_RELATIONAL,
         Kind::LessThanLessThanToken
         | Kind::GreaterThanGreaterThanToken
         | Kind::GreaterThanGreaterThanGreaterThanToken => PREC_SHIFT,
@@ -383,7 +402,7 @@ fn should_consume_binary_operator(op: Kind, op_prec: u8, current_prec: u8) -> bo
     if op_prec > current_prec {
         return true;
     }
-    op_prec == current_prec && matches!(op, Kind::EqualsToken | Kind::AsteriskAsteriskToken)
+    op_prec == current_prec && op == Kind::AsteriskAsteriskToken
 }
 
 #[inline(always)]
@@ -752,22 +771,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_intersection_or_higher(&mut self) -> u32 {
-        let leading_ampersand = self.token == Kind::AmpersandToken;
-        if leading_ampersand {
-            if !self.allow_type_probe("intersection type") {
-                return NONE;
-            }
-            self.next_token();
-        }
+        let pos = self.node_pos();
+        let start = self.token_start();
+        let leading_ampersand = self.parse_optional(Kind::AmpersandToken);
         let first = self.parse_array_type_or_higher();
-        while self.token == Kind::AmpersandToken {
-            if !self.allow_type_probe("intersection type") {
+        if self.error.is_some() {
+            return NONE;
+        }
+        if !leading_ampersand && self.token != Kind::AmpersandToken {
+            return first;
+        }
+
+        let mut last = first;
+        while self.parse_optional(Kind::AmpersandToken) {
+            let constituent = self.parse_array_type_or_higher();
+            if self.error.is_some() {
                 return NONE;
             }
-            self.next_token();
-            self.parse_array_type_or_higher();
+            self.nodes[last as usize].next_sibling = constituent;
+            last = constituent;
         }
-        first
+        self.alloc_node(NODE_INTERSECTION_TYPE, 0, pos, self.node_pos(), first, start)
     }
 
     fn parse_array_type_or_higher(&mut self) -> u32 {
@@ -881,10 +905,14 @@ impl<'a> Parser<'a> {
                 self.parse_array_type_or_higher()
             }
             kind => {
-                if !is_binding_identifier_kind(kind) {
+                let name = if kind == Kind::ConstKeyword {
+                    // The assertion grammar represents 'as const' as a TypeReference.
+                    self.parse_identifier_name()
+                } else if is_binding_identifier_kind(kind) {
+                    self.parse_binding_identifier()
+                } else {
                     return self.set_error(self.token_start(), "type annotation");
-                }
-                let name = self.parse_binding_identifier();
+                };
                 if self.error.is_some() {
                     return NONE;
                 }
@@ -1518,7 +1546,7 @@ impl<'a> Parser<'a> {
                 return self.set_error(self.token_start(), "ambient variable initializer");
             }
             self.next_token();
-            let init = self.parse_binary_expression_or_higher(PREC_YIELD);
+            let init = self.parse_assignment_expression();
             if self.error.is_some() {
                 return NONE;
             }
@@ -1568,7 +1596,7 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         if self.parse_optional(Kind::EqualsToken) {
-            let initializer = self.parse_binary_expression_or_higher(PREC_YIELD);
+            let initializer = self.parse_assignment_expression();
             if self.error.is_some() {
                 return NONE;
             }
@@ -1709,7 +1737,7 @@ impl<'a> Parser<'a> {
                 return self.set_error(self.token_start(), "parameter initializer requires an implementation");
             }
             self.next_token();
-            let initializer = self.parse_binary_expression_or_higher(PREC_YIELD);
+            let initializer = self.parse_assignment_expression();
             if self.error.is_some() {
                 return NONE;
             }
@@ -1767,7 +1795,7 @@ impl<'a> Parser<'a> {
         if !self.parse_expected(Kind::OpenParenToken, "expected ( after switch") {
             return NONE;
         }
-        let discriminant = self.parse_binary_expression_or_higher(PREC_YIELD);
+        let discriminant = self.parse_assignment_expression();
         if self.error.is_some()
             || !self.parse_expected(Kind::CloseParenToken, "expected ) after switch expression")
         {
@@ -1807,7 +1835,7 @@ impl<'a> Parser<'a> {
             let (kind, expression) = match self.token {
                 Kind::CaseKeyword => {
                     self.next_token();
-                    (NODE_CASE_CLAUSE, self.parse_binary_expression_or_higher(PREC_YIELD))
+                    (NODE_CASE_CLAUSE, self.parse_assignment_expression())
                 }
                 Kind::DefaultKeyword => {
                     if seen_default {
@@ -1862,7 +1890,7 @@ impl<'a> Parser<'a> {
         }
         let mut expr = NONE;
         if !self.can_parse_semicolon() {
-            expr = self.parse_binary_expression_or_higher(PREC_YIELD);
+            expr = self.parse_assignment_expression();
             if self.error.is_some() {
                 return NONE;
             }
@@ -1879,7 +1907,7 @@ impl<'a> Parser<'a> {
         if !self.parse_expected(Kind::OpenParenToken, "expected ( after if") {
             return NONE;
         }
-        let condition = self.parse_binary_expression_or_higher(PREC_YIELD);
+        let condition = self.parse_assignment_expression();
         if self.error.is_some()
             || !self.parse_expected(Kind::CloseParenToken, "expected ) after if condition")
         {
@@ -1923,13 +1951,60 @@ impl<'a> Parser<'a> {
 
     fn parse_expression_statement(&mut self) -> u32 {
         let pos = self.node_pos();
-        let expr = self.parse_binary_expression_or_higher(PREC_YIELD);
+        let expr = self.parse_assignment_expression();
         if self.error.is_some() {
             return NONE;
         }
         self.parse_semicolon();
         let end = self.node_pos();
         self.alloc_node(NODE_EXPRESSION_STATEMENT, 0, pos, end, expr, 0)
+    }
+
+    fn parse_assignment_expression(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        let left = self.parse_binary_expression_or_higher(PREC_CONDITIONAL);
+        if self.error.is_some() {
+            return NONE;
+        }
+        if self.token == Kind::EqualsToken {
+            if !self.is_assignment_target(left) {
+                return self.set_error(self.token_start(), "assignment target");
+            }
+            let operator = self.parse_token_node();
+            let right = self.parse_assignment_expression();
+            if self.error.is_some() {
+                return NONE;
+            }
+            return self.make_binary_expression(pos, left, operator, right);
+        }
+        if self.token != Kind::QuestionToken {
+            return left;
+        }
+        let question = self.parse_token_node();
+        let when_true = self.parse_assignment_expression();
+        if self.error.is_some() {
+            return NONE;
+        }
+        if self.token != Kind::ColonToken {
+            return self.set_error(self.token_start(), "expected : in conditional expression");
+        }
+        let colon = self.parse_token_node();
+        let when_false = self.parse_assignment_expression();
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.nodes[left as usize].next_sibling = question;
+        self.nodes[question as usize].next_sibling = when_true;
+        self.nodes[when_true as usize].next_sibling = colon;
+        self.nodes[colon as usize].next_sibling = when_false;
+        self.alloc_node(NODE_CONDITIONAL_EXPRESSION, 0, pos, self.node_pos(), left, start)
+    }
+
+    fn make_binary_expression(&mut self, pos: u32, left: u32, operator: u32, right: u32) -> u32 {
+        self.nodes[left as usize].next_sibling = operator;
+        self.nodes[operator as usize].next_sibling = right;
+        self.alloc_node(NODE_BINARY_EXPRESSION, 0, pos, self.node_pos(), left, 0)
     }
 
     fn parse_binary_expression_or_higher(&mut self, min_prec: u8) -> u32 {
@@ -1942,8 +2017,16 @@ impl<'a> Parser<'a> {
     }
 
     fn is_assignment_target(&self, mut id: u32) -> bool {
-        while self.nodes[id as usize].kind == NODE_PARENTHESIZED_EXPRESSION {
-            id = self.nodes[id as usize].first_child;
+        let parenthesized = self.nodes[id as usize].kind == NODE_PARENTHESIZED_EXPRESSION;
+        if parenthesized {
+            loop {
+                let n = &self.nodes[id as usize];
+                id = match n.kind {
+                    NODE_PARENTHESIZED_EXPRESSION | NODE_AS_EXPRESSION => n.first_child,
+                    NODE_TYPE_ASSERTION_EXPRESSION => self.nodes[n.first_child as usize].next_sibling,
+                    _ => break,
+                };
+            }
         }
         let kind = self.nodes[id as usize].kind;
         kind == Kind::Identifier as u16
@@ -1951,38 +2034,87 @@ impl<'a> Parser<'a> {
             || kind == NODE_ELEMENT_ACCESS_EXPRESSION
     }
 
+    fn binary_operator(&mut self) -> Kind {
+        if self.token == Kind::GreaterThanToken {
+            self.token = self.scanner.re_scan_greater_than_token();
+        }
+        self.token
+    }
+
     fn parse_binary_expression_rest(&mut self, min_prec: u8, mut left: u32, pos: u32) -> u32 {
+        let left_kind = self.nodes[left as usize].kind;
+        let mut last_was_unary = left_kind == NODE_PREFIX_UNARY_EXPRESSION
+            || left_kind == NODE_TYPEOF_EXPRESSION || left_kind == NODE_TYPE_ASSERTION_EXPRESSION;
+        let mut last_precedence = u8::MAX;
         loop {
-            let mut op = self.token;
-            if op == Kind::GreaterThanToken {
-                op = self.scanner.re_scan_greater_than_token();
-                self.token = op;
-            }
+            let op = self.binary_operator();
             let op_prec = get_binary_operator_precedence(op);
             if !should_consume_binary_operator(op, op_prec, min_prec) {
                 break;
             }
-            if op == Kind::EqualsToken && !self.is_assignment_target(left) {
-                return self.set_error(self.token_start(), "assignment target");
+            if op == Kind::AsKeyword {
+                if self.has_preceding_line_break() {
+                    break;
+                }
+                let start = self.token_start();
+                self.next_token();
+                let ty = self.parse_type();
+                if self.error.is_some() {
+                    return NONE;
+                }
+                self.nodes[left as usize].next_sibling = ty;
+                left = self.alloc_node(NODE_AS_EXPRESSION, 0, pos, self.node_pos(), left, start);
+                if self.error.is_some() {
+                    return NONE;
+                }
+                // Erasure cannot expose an earlier operand to a stronger operator.
+                let next_operator = self.binary_operator();
+                if last_was_unary && next_operator == Kind::AsteriskAsteriskToken {
+                    return self.set_error(self.token_start(), "unary expression not allowed on left of **");
+                }
+                let next_precedence = get_binary_operator_precedence(next_operator);
+                if should_consume_binary_operator(next_operator, next_precedence, last_precedence) {
+                    break;
+                }
+                continue;
             }
             let op_node = self.parse_token_node();
             let right = self.parse_binary_expression_or_higher(op_prec);
             if self.error.is_some() {
                 return NONE;
             }
-            self.nodes[left as usize].next_sibling = op_node;
-            self.nodes[op_node as usize].next_sibling = right;
-            let end = self.node_pos();
-            left = self.alloc_node(NODE_BINARY_EXPRESSION, 0, pos, end, left, 0);
+            left = self.make_binary_expression(pos, left, op_node, right);
             if self.error.is_some() {
                 return NONE;
             }
+            last_was_unary = false;
+            last_precedence = op_prec;
         }
         left
     }
 
     fn parse_unary_expression_or_higher(&mut self) -> u32 {
         match self.token {
+            Kind::LessThanToken => {
+                let pos = self.node_pos();
+                let start = self.token_start();
+                self.next_token();
+                let ty = self.parse_type();
+                if self.error.is_some()
+                    || !self.parse_expected(Kind::GreaterThanToken, "expected > in type assertion")
+                {
+                    return NONE;
+                }
+                let operand = self.parse_unary_expression_or_higher();
+                if self.error.is_some() {
+                    return NONE;
+                }
+                if self.token == Kind::AsteriskAsteriskToken {
+                    return self.set_error(start, "type assertion not allowed on left of **");
+                }
+                self.nodes[ty as usize].next_sibling = operand;
+                self.alloc_node(NODE_TYPE_ASSERTION_EXPRESSION, 0, pos, self.node_pos(), ty, start)
+            }
             Kind::PlusToken | Kind::MinusToken | Kind::TildeToken | Kind::ExclamationToken
             | Kind::TypeOfKeyword => {
                 let pos = self.node_pos();
@@ -2040,7 +2172,7 @@ impl<'a> Parser<'a> {
                         "element access requires an argument",
                     );
                 }
-                let index = self.parse_binary_expression_or_higher(PREC_YIELD);
+                let index = self.parse_assignment_expression();
                 if self.error.is_some() {
                     return NONE;
                 }
@@ -2065,7 +2197,7 @@ impl<'a> Parser<'a> {
                 let first = expr;
                 if !self.parse_optional(Kind::CloseParenToken) {
                     loop {
-                        let arg = self.parse_binary_expression_or_higher(PREC_YIELD);
+                        let arg = self.parse_assignment_expression();
                         if self.error.is_some() {
                             return NONE;
                         }
@@ -2158,7 +2290,7 @@ impl<'a> Parser<'a> {
                 if self.token == Kind::CommaToken {
                     return self.set_error(self.token_start(), "array elision");
                 }
-                let elem = self.parse_binary_expression_or_higher(PREC_YIELD);
+                let elem = self.parse_assignment_expression();
                 if self.error.is_some() {
                     return NONE;
                 }
@@ -2246,7 +2378,7 @@ impl<'a> Parser<'a> {
             return self.set_error(self.token_start(), "method assignment");
         }
         if self.parse_optional(Kind::ColonToken) {
-            let init = self.parse_binary_expression_or_higher(PREC_YIELD);
+            let init = self.parse_assignment_expression();
             if self.error.is_some() {
                 return NONE;
             }
@@ -2270,7 +2402,7 @@ impl<'a> Parser<'a> {
                 let pos = self.node_pos();
                 let lparen_start = self.token_start();
                 self.next_token();
-                let inner = self.parse_binary_expression_or_higher(PREC_YIELD);
+                let inner = self.parse_assignment_expression();
                 if self.error.is_some() {
                     return NONE;
                 }
