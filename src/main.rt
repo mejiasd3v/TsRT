@@ -1,7 +1,10 @@
 #![dialect(Rust)]
 
+mod binder;
 mod parser;
 mod scanner;
+
+use binder::{BoundProgram, DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_FUNCTION};
 
 use parser::{
     Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EXPRESSION_STATEMENT,
@@ -43,13 +46,16 @@ struct Function<'a> {
     params: Vec<Binding<'a>>,
     result: Option<Type>,
     body: u32,
+    scope_id: u32,
 }
 
 struct Compiler<'a> {
     source: &'a str,
     bytes: &'a [u8],
     ast: Ast,
-    globals: Vec<Binding<'a>>,
+    bound: BoundProgram,
+    sym_types: Vec<Option<Type>>,
+    sym_fn_id: Vec<u32>,
     functions: Vec<Function<'a>>,
     scope: Option<usize>,
     errors: Vec<(usize, usize, u32)>,
@@ -169,24 +175,36 @@ impl<'a> Compiler<'a> {
     }
 
     fn function_id(&self, name: &str) -> Option<usize> {
-        self.functions.iter().position(|f| f.name == name)
+        let sym_id = self.bound.lookup(self.bytes, 0, name.as_bytes())?;
+        let id = self.sym_fn_id[sym_id as usize];
+        if id == NONE {
+            None
+        } else {
+            Some(id as usize)
+        }
     }
 
     fn lookup(&mut self, name: &str, pos: u32) -> Type {
+        let name_bytes = name.as_bytes();
         if let Some(id) = self.scope {
-            for p in &self.functions[id].params {
-                if p.name == name {
-                    return p.ty;
+            let fn_scope = self.functions[id].scope_id;
+            if fn_scope != NONE {
+                if let Some(sym_id) = self.bound.lookup(self.bytes, fn_scope, name_bytes) {
+                    if let Some(ty) = self.sym_types[sym_id as usize] {
+                        return ty;
+                    }
                 }
             }
         }
-        for g in &self.globals {
-            if g.name == name {
-                return g.ty;
+        if !self.bound.scopes.is_empty() {
+            if let Some(sym_id) = self.bound.lookup(self.bytes, 0, name_bytes) {
+                if (self.bound.symbols[sym_id as usize].flags & SYMBOL_FUNCTION) != 0 {
+                    return Type::Function;
+                }
+                if let Some(ty) = self.sym_types[sym_id as usize] {
+                    return ty;
+                }
             }
-        }
-        if self.function_id(name).is_some() {
-            return Type::Function;
         }
         if name == "Error" {
             return Type::ErrorConstructor;
@@ -395,14 +413,27 @@ impl<'a> Compiler<'a> {
     fn collect_signatures(&mut self) {
         let root = self.ast.root;
         let mut stmt = self.ast.node(root).first_child;
+        let mut scope_cursor = 1usize;
         while stmt != NONE {
             let sn = *self.ast.node(stmt);
             if sn.kind == NODE_FUNCTION_DECLARATION {
                 let name_id = sn.first_child;
                 let name = self.node_text(name_id);
                 let name_pos = self.ast.node(name_id).data;
-                if self.function_id(name).is_some() {
+                let fn_sym = self.bound.decl_symbols[stmt as usize];
+                if self.bound.symbols[fn_sym as usize].decl_count > 1
+                    || self.sym_fn_id[fn_sym as usize] != NONE
+                {
                     self.unsupported_at(name_pos, "duplicate function");
+                }
+                let mut fn_scope = NONE;
+                while scope_cursor < self.bound.scopes.len() {
+                    if self.bound.scopes[scope_cursor].node_id == stmt {
+                        fn_scope = scope_cursor as u32;
+                        scope_cursor += 1;
+                        break;
+                    }
+                    scope_cursor += 1;
                 }
                 let mut cur = self.ast.node(name_id).next_sibling;
                 let mut params: Vec<Binding<'a>> = Vec::new();
@@ -410,7 +441,10 @@ impl<'a> Compiler<'a> {
                     let pname_id = self.ast.node(cur).first_child;
                     let pname = self.node_text(pname_id);
                     let ppos = self.ast.node(pname_id).data;
-                    if params.iter().any(|b| b.name == pname) {
+                    let psym = self.bound.decl_symbols[cur as usize];
+                    if self.sym_types[psym as usize].is_some()
+                        || self.bound.symbols[psym as usize].decl_count > 1
+                    {
                         self.unsupported_at(ppos, "duplicate parameter");
                     }
                     let ptype_id = self.ast.node(pname_id).next_sibling;
@@ -420,6 +454,7 @@ impl<'a> Compiler<'a> {
                         self.error_at(ppos, 7006);
                         Type::Any
                     };
+                    self.sym_types[psym as usize] = Some(ty);
                     params.push(Binding { name: pname, ty });
                     cur = self.ast.node(cur).next_sibling;
                 }
@@ -431,11 +466,14 @@ impl<'a> Compiler<'a> {
                 if cur == NONE || self.ast.node(cur).kind != NODE_BLOCK {
                     self.unsupported_at(sn.data, "expected {");
                 }
+                let fn_id = self.functions.len() as u32;
+                self.sym_fn_id[fn_sym as usize] = fn_id;
                 self.functions.push(Function {
                     name,
                     params,
                     result,
                     body: cur,
+                    scope_id: fn_scope,
                 });
             }
             stmt = sn.next_sibling;
@@ -514,7 +552,12 @@ impl<'a> Compiler<'a> {
             let name_id = decl_node.first_child;
             let name = self.node_text(name_id);
             let name_pos = self.ast.node(name_id).data;
-            if self.globals.iter().any(|b| b.name == name) || self.function_id(name).is_some() {
+            let sym_id = self.bound.decl_symbols[decl_id as usize];
+            if sym_id == NONE
+                || self.sym_types[sym_id as usize].is_some()
+                || self.sym_fn_id[sym_id as usize] != NONE
+                || self.bound.symbols[sym_id as usize].decl_count > 1
+            {
                 self.unsupported_at(name_pos, "duplicate declaration");
             }
             let mut cur = self.ast.node(name_id).next_sibling;
@@ -559,7 +602,7 @@ impl<'a> Compiler<'a> {
             let value = self.emit_expr(cur);
             let ty = declared.unwrap_or(value);
             self.check(name_pos, ty, value, 2322);
-            self.globals.push(Binding { name, ty });
+            self.sym_types[sym_id as usize] = Some(ty);
             self.js.push_str(";\n");
             return;
         }
@@ -702,11 +745,82 @@ fn parse_bench(source: &str, repeats: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn bind_bench(source: &str, repeats: u64) -> ExitCode {
+    let bytes = source.as_bytes();
+    if repeats == 0 {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bound = binder::bind(source, &ast);
+        if !bound.diagnostics.is_empty() {
+            let mut err_out = String::with_capacity(bound.diagnostics.len() * 24);
+            bound.format_diagnostics(&mut err_out);
+            eprint!("{}", err_out);
+            return ExitCode::FAILURE;
+        }
+        let mut out = String::with_capacity(bound.symbols.len() * 48);
+        if let Err(msg) = bound.dump(bytes, &ast, &mut out) {
+            eprintln!("binder error: {}", msg);
+            return ExitCode::FAILURE;
+        }
+        print!("{}", out);
+        return ExitCode::SUCCESS;
+    }
+    let mut total = 0u64;
+    let mut checksum = 0u64;
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    let mut iter = 0u64;
+    while iter < repeats {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bound = binder::bind(source, &ast);
+        if !bound.diagnostics.is_empty() {
+            let mut err_out = String::with_capacity(bound.diagnostics.len() * 24);
+            bound.format_diagnostics(&mut err_out);
+            eprint!("{}", err_out);
+            return ExitCode::FAILURE;
+        }
+        if let Err(msg) = bound.traverse_checksum(bytes, &ast, &mut stack, &mut total, &mut checksum)
+        {
+            eprintln!("binder error: {}", msg);
+            return ExitCode::FAILURE;
+        }
+        iter += 1;
+    }
+    println!("{} {}", total, checksum);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1].as_str() == "--bind" {
+        let Some(repeats) = parse_repeats(args[3].as_str()) else {
+            eprintln!("usage: rts [--parse|--bind] FILE.ts [REPEATS]");
+            return ExitCode::FAILURE;
+        };
+        let source = match std::fs::read_to_string(args[2].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return bind_bench(&source, repeats);
+    }
     if args.len() == 4 && args[1].as_str() == "--parse" {
         let Some(repeats) = parse_repeats(args[3].as_str()) else {
-            eprintln!("usage: rts [--parse] FILE.ts [REPEATS]");
+            eprintln!("usage: rts [--parse|--bind] FILE.ts [REPEATS]");
             return ExitCode::FAILURE;
         };
         let source = match std::fs::read_to_string(args[2].as_str()) {
@@ -720,7 +834,7 @@ fn main() -> ExitCode {
     }
     if args.len() == 3 {
         let Some(repeats) = parse_repeats(args[2].as_str()) else {
-            eprintln!("usage: rts [--parse] FILE.ts [REPEATS]");
+            eprintln!("usage: rts [--parse|--bind] FILE.ts [REPEATS]");
             return ExitCode::FAILURE;
         };
         let source = match std::fs::read_to_string(args[1].as_str()) {
@@ -733,7 +847,7 @@ fn main() -> ExitCode {
         return scan_bench(&source, repeats);
     }
     if args.len() != 2 || !args[1].ends_with(".ts") {
-        eprintln!("usage: rts [--parse] FILE.ts [REPEATS]");
+        eprintln!("usage: rts [--parse|--bind] FILE.ts [REPEATS]");
         return ExitCode::FAILURE;
     }
     let source = match std::fs::read_to_string(args[1].as_str()) {
@@ -751,11 +865,24 @@ fn main() -> ExitCode {
             unsupported(line, column, err.reason);
         }
     };
+    let bound = binder::bind(&source, &ast);
+    if let Some(d) = bound.diagnostics.first() {
+        let (line, column) = scanner::line_and_column(bytes, d.start as usize);
+        let reason = if d.code == DIAG_INVALID_USE_IN_STRICT_MODE {
+            "strict mode identifier"
+        } else {
+            "duplicate declaration"
+        };
+        unsupported(line, column, reason);
+    }
+    let sym_count = bound.symbols.len();
     let mut compiler = Compiler {
         source: &source,
         bytes,
         ast,
-        globals: Vec::new(),
+        bound,
+        sym_types: vec![None; sym_count],
+        sym_fn_id: vec![NONE; sym_count],
         functions: Vec::new(),
         scope: None,
         errors: Vec::new(),

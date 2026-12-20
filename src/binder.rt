@@ -1,0 +1,955 @@
+// Adapted from tsrs/crates/tsrs_binder/src/binder.rs and
+// tsrs/crates/tsrs_ast/src/symbolflags.rs at commit
+// 9551cbe0ec390411cd563b46068ea008ab336dfb (Oxc/TSRS binder, Apache-2.0).
+//
+// TsRT flat-arena binder built directly atop `crate::parser::Ast`:
+// - Real per-scope open-addressing hash tables (FxHash-style 64-bit hash with
+//   exact byte-slice comparison for collision safety) allocated from a single
+//   contiguous `slot_pool: Vec<u32>`. Empty blocks allocate zero table slots.
+// - Matches TSRS container rules (`SourceFile`, `FunctionDeclaration` for params
+//   and function-body locals, non-function `Block` for lexical block names,
+//   `var` hoisting to nearest `SourceFile` / `FunctionDeclaration`).
+// - Matches TSRS `bind_each_statement_functions_first` order for `SourceFile`
+//   and `Block`, declaration merging, `SymbolFlags`, and bind diagnostics
+//   (`TS1100`, `TS2300`, `TS2451`) with non-trivia byte spans.
+// - Exposes `bind(source, &ast) -> BoundProgram` separately from file IO,
+//   scanning, parsing, and dump/checksum output so binding can be timed in
+//   isolation and reused directly by the checker.
+
+use crate::parser::{
+    Ast, NODE_BLOCK, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_PARAMETER,
+    NODE_SOURCE_FILE, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+};
+
+// TSRS `SymbolFlags` bits (`crates/tsrs_ast/src/symbolflags.rs`).
+pub const SYMBOL_NONE: u32 = 0;
+pub const SYMBOL_FUNCTION_SCOPED_VARIABLE: u32 = 1 << 0; // var or parameter
+pub const SYMBOL_BLOCK_SCOPED_VARIABLE: u32 = 1 << 1; // let or const
+pub const SYMBOL_PROPERTY: u32 = 1 << 2;
+pub const SYMBOL_ENUM_MEMBER: u32 = 1 << 3;
+pub const SYMBOL_FUNCTION: u32 = 1 << 4;
+pub const SYMBOL_CLASS: u32 = 1 << 5;
+pub const SYMBOL_CONST_ENUM: u32 = 1 << 7;
+pub const SYMBOL_REGULAR_ENUM: u32 = 1 << 8;
+pub const SYMBOL_VALUE_MODULE: u32 = 1 << 9;
+pub const SYMBOL_OBJECT_LITERAL: u32 = 1 << 12;
+pub const SYMBOL_METHOD: u32 = 1 << 13;
+pub const SYMBOL_GET_ACCESSOR: u32 = 1 << 15;
+pub const SYMBOL_SET_ACCESSOR: u32 = 1 << 16;
+
+pub const SYMBOL_VALUE: u32 = SYMBOL_FUNCTION_SCOPED_VARIABLE
+    | SYMBOL_BLOCK_SCOPED_VARIABLE
+    | SYMBOL_PROPERTY
+    | SYMBOL_ENUM_MEMBER
+    | SYMBOL_FUNCTION
+    | SYMBOL_CLASS
+    | SYMBOL_CONST_ENUM
+    | SYMBOL_REGULAR_ENUM
+    | SYMBOL_VALUE_MODULE
+    | SYMBOL_OBJECT_LITERAL
+    | SYMBOL_METHOD
+    | SYMBOL_GET_ACCESSOR
+    | SYMBOL_SET_ACCESSOR;
+
+pub const SYMBOL_FUNCTION_SCOPED_VARIABLE_EXCLUDES: u32 =
+    SYMBOL_VALUE & !SYMBOL_FUNCTION_SCOPED_VARIABLE;
+pub const SYMBOL_BLOCK_SCOPED_VARIABLE_EXCLUDES: u32 = SYMBOL_VALUE;
+pub const SYMBOL_PARAMETER_EXCLUDES: u32 = SYMBOL_VALUE;
+pub const SYMBOL_FUNCTION_EXCLUDES: u32 =
+    SYMBOL_VALUE & !(SYMBOL_FUNCTION | SYMBOL_VALUE_MODULE | SYMBOL_CLASS);
+
+// TSRS bind diagnostic codes (`crates/tsrs_diagnostics/src/generated.rs`).
+pub const DIAG_INVALID_USE_IN_STRICT_MODE: u32 = 1100;
+pub const DIAG_DUPLICATE_IDENTIFIER: u32 = 2300;
+pub const DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE: u32 = 2451;
+
+const INITIAL_LOCAL_TABLE_CAP: usize = 8;
+const INITIAL_ROOT_TABLE_MIN: usize = 16;
+const INITIAL_ROOT_TABLE_MAX: usize = 16384;
+
+pub struct Scope {
+    pub node_id: u32,
+    pub parent: u32,
+    pub kind: u16,
+    pub pos: u32,
+    pub end: u32,
+    pub table_offset: u32,
+    // Power-of-two capacity minus 1 (`0` means no table allocated yet).
+    pub table_mask: u32,
+    pub entry_count: u32,
+    pub first_symbol: u32,
+}
+
+pub struct Symbol {
+    pub flags: u32,
+    pub hash: u64,
+    // Non-trivia byte range of the first declaration's identifier.
+    pub name_start: u32,
+    pub name_end: u32,
+    // Full-start byte offset (including leading trivia) of the first declaration's name.
+    pub name_pos: u32,
+    pub first_decl: u32,
+    pub decl_count: u32,
+    pub scope_id: u32,
+    // Intrusive list of symbols owned by `scope_id` for O(scope_entries) rehash.
+    pub next_in_scope: u32,
+    // Singly-linked list of 2nd..Nth declaration AST node IDs in bind order.
+    pub extra_head: u32,
+    pub extra_tail: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct DeclLink {
+    pub node_id: u32,
+    pub next: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct BindDiagnostic {
+    pub code: u32,
+    pub start: u32,
+    pub length: u32,
+}
+
+pub struct BoundProgram {
+    pub scopes: Vec<Scope>,
+    pub symbols: Vec<Symbol>,
+    pub slot_pool: Vec<u32>,
+    pub extra_decls: Vec<DeclLink>,
+    // Maps AST declaration node ID -> `Symbol` ID (`NONE` for non-declarations).
+    pub decl_symbols: Vec<u32>,
+    pub diagnostics: Vec<BindDiagnostic>,
+}
+
+#[inline]
+fn next_pow2(mut n: usize) -> usize {
+    if n <= 4 {
+        return 4;
+    }
+    n -= 1;
+    n |= n >> 1;
+    n |= n >> 2;
+    n |= n >> 4;
+    n |= n >> 8;
+    n |= n >> 16;
+    if usize::BITS == 64 {
+        n |= n >> 32;
+    }
+    n + 1
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517cc1b727220a95u64;
+    let len = bytes.len();
+    let mut h = len as u64;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        i += 8;
+    }
+    if i + 4 <= len {
+        let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as u64;
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        i += 4;
+    }
+    while i < len {
+        h = (h.rotate_left(5) ^ (bytes[i] as u64)).wrapping_mul(K);
+        i += 1;
+    }
+    h ^ (h >> 32)
+}
+
+#[inline(always)]
+fn is_eval_or_arguments(name: &[u8]) -> bool {
+    name == b"eval" || name == b"arguments"
+}
+
+#[inline]
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 0usize;
+    while v > 0 {
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        out.push(buf[i] as char);
+    }
+}
+
+#[inline(always)]
+fn push_field(checksum: &mut u64, value: u64) {
+    *checksum = checksum.wrapping_mul(31).wrapping_add(value);
+}
+
+#[inline]
+fn push_row(out: &mut String, row: [u64; 9]) {
+    push_u64(out, row[0]);
+    let mut i = 1usize;
+    while i < 9 {
+        out.push(' ');
+        push_u64(out, row[i]);
+        i += 1;
+    }
+    out.push('\n');
+}
+
+impl BoundProgram {
+    #[inline]
+    pub fn symbol_of_decl(&self, node_id: u32) -> Option<u32> {
+        let id = self.decl_symbols[node_id as usize];
+        if id == NONE {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
+    #[inline]
+    pub fn lookup(&self, bytes: &[u8], scope_id: u32, name: &[u8]) -> Option<u32> {
+        let scope = &self.scopes[scope_id as usize];
+        if scope.table_mask == 0 {
+            return None;
+        }
+        let hash = hash_bytes(name);
+        self.lookup_with_hash(bytes, scope_id, name, hash)
+    }
+
+    #[inline]
+    pub fn lookup_with_hash(
+        &self,
+        bytes: &[u8],
+        scope_id: u32,
+        name: &[u8],
+        hash: u64,
+    ) -> Option<u32> {
+        let scope = &self.scopes[scope_id as usize];
+        let mask = scope.table_mask;
+        if mask == 0 {
+            return None;
+        }
+        let base = scope.table_offset as usize;
+        let name_len = name.len();
+        let mut idx = (hash as usize) & (mask as usize);
+        loop {
+            let sym_id = self.slot_pool[base + idx];
+            if sym_id == NONE {
+                return None;
+            }
+            let sym = &self.symbols[sym_id as usize];
+            if sym.hash == hash {
+                let s = sym.name_start as usize;
+                let e = sym.name_end as usize;
+                if e - s == name_len && &bytes[s..e] == name {
+                    return Some(sym_id);
+                }
+            }
+            idx = (idx + 1) & (mask as usize);
+        }
+    }
+
+    #[inline]
+    pub fn resolve(&self, bytes: &[u8], mut scope_id: u32, name: &[u8]) -> Option<u32> {
+        let hash = hash_bytes(name);
+        while scope_id != NONE {
+            if let Some(sym_id) = self.lookup_with_hash(bytes, scope_id, name, hash) {
+                return Some(sym_id);
+            }
+            scope_id = self.scopes[scope_id as usize].parent;
+        }
+        None
+    }
+
+    #[inline]
+    fn verify_owner_lookup(&self, bytes: &[u8], sym_id: u32) -> bool {
+        let sym = &self.symbols[sym_id as usize];
+        let name = &bytes[sym.name_start as usize..sym.name_end as usize];
+        self.lookup(bytes, sym.scope_id, name) == Some(sym_id)
+    }
+
+    #[inline]
+    fn row_for_decl(&self, ast: &Ast, decl_id: u32) -> [u64; 9] {
+        let decl_node = ast.node(decl_id);
+        let name_node = ast.node(decl_node.first_child);
+        let sym_id = self.decl_symbols[decl_id as usize];
+        let sym = &self.symbols[sym_id as usize];
+        let scope = &self.scopes[sym.scope_id as usize];
+        [
+            decl_node.kind as u64,
+            name_node.pos as u64,
+            name_node.end as u64,
+            scope.kind as u64,
+            scope.pos as u64,
+            scope.end as u64,
+            sym.flags as u64,
+            sym.name_pos as u64,
+            sym.decl_count as u64,
+        ]
+    }
+
+    pub fn format_diagnostics(&self, out: &mut String) {
+        let mut i = 0usize;
+        while i < self.diagnostics.len() {
+            let d = self.diagnostics[i];
+            out.push_str("TS");
+            push_u64(out, d.code as u64);
+            out.push(' ');
+            push_u64(out, d.start as u64);
+            out.push(' ');
+            push_u64(out, d.length as u64);
+            out.push('\n');
+            i += 1;
+        }
+    }
+
+    /// Preorder dump of named `FunctionDeclaration`, `Parameter`, and
+    /// `VariableDeclaration` rows (9 space-delimited unsigned decimal fields).
+    /// Verifies each declaration's symbol via its owner scope table lookup.
+    pub fn dump(&self, bytes: &[u8], ast: &Ast, out: &mut String) -> Result<(), &'static str> {
+        if ast.root == NONE {
+            return Ok(());
+        }
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(ast.node(ast.root).first_child);
+        while let Some(mut cur) = stack.pop() {
+            while cur != NONE {
+                let n = ast.node(cur);
+                let next = n.next_sibling;
+                if n.kind == NODE_FUNCTION_DECLARATION {
+                    if !self.verify_owner_lookup(bytes, self.decl_symbols[cur as usize]) {
+                        return Err("owner scope table mismatch for FunctionDeclaration");
+                    }
+                    push_row(out, self.row_for_decl(ast, cur));
+                    // Children: name, Parameter*, optional return type, Block.
+                    let mut child = ast.node(n.first_child).next_sibling;
+                    let mut body_first = NONE;
+                    while child != NONE {
+                        let cn = ast.node(child);
+                        if cn.kind == NODE_PARAMETER {
+                            if !self.verify_owner_lookup(bytes, self.decl_symbols[child as usize]) {
+                                return Err("owner scope table mismatch for Parameter");
+                            }
+                            push_row(out, self.row_for_decl(ast, child));
+                        } else if cn.kind == NODE_BLOCK {
+                            body_first = cn.first_child;
+                            break;
+                        }
+                        child = cn.next_sibling;
+                    }
+                    if body_first != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = body_first;
+                        continue;
+                    }
+                } else if n.kind == NODE_VARIABLE_STATEMENT {
+                    let list_id = n.first_child;
+                    if list_id != NONE {
+                        let mut decl = ast.node(list_id).first_child;
+                        while decl != NONE {
+                            let dn = ast.node(decl);
+                            if dn.kind == NODE_VARIABLE_DECLARATION {
+                                if !self
+                                    .verify_owner_lookup(bytes, self.decl_symbols[decl as usize])
+                                {
+                                    return Err(
+                                        "owner scope table mismatch for VariableDeclaration",
+                                    );
+                                }
+                                push_row(out, self.row_for_decl(ast, decl));
+                            }
+                            decl = dn.next_sibling;
+                        }
+                    }
+                } else if n.kind == NODE_BLOCK {
+                    if n.first_child != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = n.first_child;
+                        continue;
+                    }
+                }
+                cur = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Accumulate `(total_rows, checksum)` in AST preorder over named
+    /// `FunctionDeclaration`, `Parameter`, and `VariableDeclaration` rows.
+    /// Verifies each declaration's symbol via its owner scope table lookup.
+    pub fn traverse_checksum(
+        &self,
+        bytes: &[u8],
+        ast: &Ast,
+        stack: &mut Vec<u32>,
+        total: &mut u64,
+        checksum: &mut u64,
+    ) -> Result<(), &'static str> {
+        if ast.root == NONE {
+            return Ok(());
+        }
+        stack.clear();
+        let nodes = ast.nodes.as_slice();
+        let symbols = self.symbols.as_slice();
+        let scopes = self.scopes.as_slice();
+        let decl_symbols = self.decl_symbols.as_slice();
+        let mut t = *total;
+        let mut c = *checksum;
+        stack.push(nodes[ast.root as usize].first_child);
+        while let Some(mut cur) = stack.pop() {
+            while cur != NONE {
+                let n = &nodes[cur as usize];
+                let next = n.next_sibling;
+                let kind = n.kind;
+                if kind == NODE_FUNCTION_DECLARATION {
+                    let sym_id = decl_symbols[cur as usize];
+                    if !self.verify_owner_lookup(bytes, sym_id) {
+                        return Err("owner scope table mismatch for FunctionDeclaration");
+                    }
+                    let name_node = &nodes[n.first_child as usize];
+                    let sym = &symbols[sym_id as usize];
+                    let scope = &scopes[sym.scope_id as usize];
+                    t = t.wrapping_add(1);
+                    push_field(&mut c, kind as u64);
+                    push_field(&mut c, name_node.pos as u64);
+                    push_field(&mut c, name_node.end as u64);
+                    push_field(&mut c, scope.kind as u64);
+                    push_field(&mut c, scope.pos as u64);
+                    push_field(&mut c, scope.end as u64);
+                    push_field(&mut c, sym.flags as u64);
+                    push_field(&mut c, sym.name_pos as u64);
+                    push_field(&mut c, sym.decl_count as u64);
+
+                    let mut child = name_node.next_sibling;
+                    let mut body_first = NONE;
+                    while child != NONE {
+                        let cn = &nodes[child as usize];
+                        if cn.kind == NODE_PARAMETER {
+                            let psym_id = decl_symbols[child as usize];
+                            if !self.verify_owner_lookup(bytes, psym_id) {
+                                return Err("owner scope table mismatch for Parameter");
+                            }
+                            let pname = &nodes[cn.first_child as usize];
+                            let psym = &symbols[psym_id as usize];
+                            let pscope = &scopes[psym.scope_id as usize];
+                            t = t.wrapping_add(1);
+                            push_field(&mut c, NODE_PARAMETER as u64);
+                            push_field(&mut c, pname.pos as u64);
+                            push_field(&mut c, pname.end as u64);
+                            push_field(&mut c, pscope.kind as u64);
+                            push_field(&mut c, pscope.pos as u64);
+                            push_field(&mut c, pscope.end as u64);
+                            push_field(&mut c, psym.flags as u64);
+                            push_field(&mut c, psym.name_pos as u64);
+                            push_field(&mut c, psym.decl_count as u64);
+                        } else if cn.kind == NODE_BLOCK {
+                            body_first = cn.first_child;
+                            break;
+                        }
+                        child = cn.next_sibling;
+                    }
+                    if body_first != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = body_first;
+                        continue;
+                    }
+                } else if kind == NODE_VARIABLE_STATEMENT {
+                    let list_id = n.first_child;
+                    if list_id != NONE {
+                        let mut decl = nodes[list_id as usize].first_child;
+                        while decl != NONE {
+                            let dn = &nodes[decl as usize];
+                            if dn.kind == NODE_VARIABLE_DECLARATION {
+                                let dsym_id = decl_symbols[decl as usize];
+                                if !self.verify_owner_lookup(bytes, dsym_id) {
+                                    return Err(
+                                        "owner scope table mismatch for VariableDeclaration",
+                                    );
+                                }
+                                let dname = &nodes[dn.first_child as usize];
+                                let dsym = &symbols[dsym_id as usize];
+                                let dscope = &scopes[dsym.scope_id as usize];
+                                t = t.wrapping_add(1);
+                                push_field(&mut c, NODE_VARIABLE_DECLARATION as u64);
+                                push_field(&mut c, dname.pos as u64);
+                                push_field(&mut c, dname.end as u64);
+                                push_field(&mut c, dscope.kind as u64);
+                                push_field(&mut c, dscope.pos as u64);
+                                push_field(&mut c, dscope.end as u64);
+                                push_field(&mut c, dsym.flags as u64);
+                                push_field(&mut c, dsym.name_pos as u64);
+                                push_field(&mut c, dsym.decl_count as u64);
+                            }
+                            decl = dn.next_sibling;
+                        }
+                    }
+                } else if kind == NODE_BLOCK {
+                    if n.first_child != NONE {
+                        if next != NONE {
+                            stack.push(next);
+                        }
+                        cur = n.first_child;
+                        continue;
+                    }
+                }
+                cur = next;
+            }
+        }
+        *total = t;
+        *checksum = c;
+        Ok(())
+    }
+}
+
+struct Binder<'a> {
+    bytes: &'a [u8],
+    ast: &'a Ast,
+    scopes: Vec<Scope>,
+    symbols: Vec<Symbol>,
+    slot_pool: Vec<u32>,
+    extra_decls: Vec<DeclLink>,
+    decl_symbols: Vec<u32>,
+    diagnostics: Vec<BindDiagnostic>,
+    // Stack-disciplined scratch buffer for pass-2 statements in `bind_each_statement_functions_first`.
+    deferred_stmts: Vec<u32>,
+    container: u32,
+    block_scope_container: u32,
+    root_table_hint: usize,
+}
+
+impl<'a> Binder<'a> {
+    fn new(source: &'a str, ast: &'a Ast) -> Binder<'a> {
+        let node_count = ast.nodes.len();
+        let sym_cap = node_count / 12 + 16;
+        let scope_cap = node_count / 32 + 8;
+        let mut root_hint = next_pow2(node_count / 8 + 8);
+        if root_hint < INITIAL_ROOT_TABLE_MIN {
+            root_hint = INITIAL_ROOT_TABLE_MIN;
+        } else if root_hint > INITIAL_ROOT_TABLE_MAX {
+            root_hint = INITIAL_ROOT_TABLE_MAX;
+        }
+        Binder {
+            bytes: source.as_bytes(),
+            ast,
+            scopes: Vec::with_capacity(scope_cap),
+            symbols: Vec::with_capacity(sym_cap),
+            slot_pool: Vec::with_capacity(root_hint),
+            extra_decls: Vec::new(),
+            decl_symbols: vec![NONE; node_count],
+            diagnostics: Vec::new(),
+            deferred_stmts: Vec::with_capacity(64),
+            container: NONE,
+            block_scope_container: NONE,
+            root_table_hint: root_hint,
+        }
+    }
+
+    #[inline(always)]
+    fn push_scope(&mut self, node_id: u32, parent: u32) -> u32 {
+        let n = self.ast.node(node_id);
+        let id = self.scopes.len() as u32;
+        self.scopes.push(Scope {
+            node_id,
+            parent,
+            kind: n.kind,
+            pos: n.pos,
+            end: n.end,
+            table_offset: 0,
+            table_mask: 0,
+            entry_count: 0,
+            first_symbol: NONE,
+        });
+        id
+    }
+
+    #[inline]
+    fn ensure_scope_table(&mut self, scope_id: u32) {
+        let (table_mask, entry_count, is_root) = {
+            let s = &self.scopes[scope_id as usize];
+            (s.table_mask, s.entry_count, s.kind == NODE_SOURCE_FILE)
+        };
+        if table_mask == 0 {
+            let cap = if is_root {
+                self.root_table_hint
+            } else {
+                INITIAL_LOCAL_TABLE_CAP
+            };
+            let offset = self.slot_pool.len();
+            self.slot_pool.resize(offset + cap, NONE);
+            let s = &mut self.scopes[scope_id as usize];
+            s.table_offset = offset as u32;
+            s.table_mask = (cap - 1) as u32;
+            return;
+        }
+        let cap = (table_mask as usize) + 1;
+        if (entry_count as usize + 1) * 2 <= cap {
+            return;
+        }
+        self.grow_scope_table(scope_id, cap * 2);
+    }
+
+    #[inline(never)]
+    fn grow_scope_table(&mut self, scope_id: u32, new_cap: usize) {
+        let new_offset = self.slot_pool.len();
+        self.slot_pool.resize(new_offset + new_cap, NONE);
+        let new_mask = new_cap - 1;
+        let mut sym_id = self.scopes[scope_id as usize].first_symbol;
+        while sym_id != NONE {
+            let sym = &self.symbols[sym_id as usize];
+            let mut idx = (sym.hash as usize) & new_mask;
+            while self.slot_pool[new_offset + idx] != NONE {
+                idx = (idx + 1) & new_mask;
+            }
+            self.slot_pool[new_offset + idx] = sym_id;
+            sym_id = sym.next_in_scope;
+        }
+        let s = &mut self.scopes[scope_id as usize];
+        s.table_offset = new_offset as u32;
+        s.table_mask = new_mask as u32;
+    }
+
+    #[inline(always)]
+    fn new_symbol(
+        &mut self,
+        scope_id: u32,
+        hash: u64,
+        name_start: u32,
+        name_end: u32,
+        name_pos: u32,
+    ) -> u32 {
+        let id = self.symbols.len() as u32;
+        self.symbols.push(Symbol {
+            flags: SYMBOL_NONE,
+            hash,
+            name_start,
+            name_end,
+            name_pos,
+            first_decl: NONE,
+            decl_count: 0,
+            scope_id,
+            next_in_scope: NONE,
+            extra_head: NONE,
+            extra_tail: NONE,
+        });
+        id
+    }
+
+    #[inline]
+    fn add_declaration_to_symbol(&mut self, sym_id: u32, decl_id: u32, includes: u32) {
+        let sym = &mut self.symbols[sym_id as usize];
+        sym.flags |= includes;
+        self.decl_symbols[decl_id as usize] = sym_id;
+        if sym.decl_count == 0 {
+            let name_node = self.ast.node(self.ast.node(decl_id).first_child);
+            sym.first_decl = decl_id;
+            sym.name_pos = name_node.pos;
+            sym.decl_count = 1;
+        } else {
+            let link_id = self.extra_decls.len() as u32;
+            self.extra_decls.push(DeclLink {
+                node_id: decl_id,
+                next: NONE,
+            });
+            if sym.extra_head == NONE {
+                sym.extra_head = link_id;
+                sym.extra_tail = link_id;
+            } else {
+                let tail = sym.extra_tail;
+                self.extra_decls[tail as usize].next = link_id;
+                sym.extra_tail = link_id;
+            }
+            sym.decl_count += 1;
+        }
+    }
+
+    #[cold]
+    fn check_strict_mode_eval_or_arguments(&mut self, name_start: u32, name_end: u32) {
+        let name = &self.bytes[name_start as usize..name_end as usize];
+        if is_eval_or_arguments(name) {
+            self.diagnostics.push(BindDiagnostic {
+                code: DIAG_INVALID_USE_IN_STRICT_MODE,
+                start: name_start,
+                length: name_end - name_start,
+            });
+        }
+    }
+
+    #[cold]
+    fn report_duplicate_declaration(
+        &mut self,
+        scope_id: u32,
+        existing_sym_id: u32,
+        hash: u64,
+        name_start: u32,
+        name_end: u32,
+        name_pos: u32,
+    ) -> u32 {
+        let existing_flags = self.symbols[existing_sym_id as usize].flags;
+        let code = if (existing_flags & SYMBOL_BLOCK_SCOPED_VARIABLE) != 0 {
+            DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE
+        } else {
+            DIAG_DUPLICATE_IDENTIFIER
+        };
+        // TSRS reports diagnostics on every previously recorded declaration in
+        // bind order first, then on the new conflicting declaration.
+        let first_decl = self.symbols[existing_sym_id as usize].first_decl;
+        if first_decl != NONE {
+            let fn_name = self.ast.node(self.ast.node(first_decl).first_child);
+            self.diagnostics.push(BindDiagnostic {
+                code,
+                start: fn_name.data,
+                length: fn_name.end - fn_name.data,
+            });
+            let mut link = self.symbols[existing_sym_id as usize].extra_head;
+            while link != NONE {
+                let d_id = self.extra_decls[link as usize].node_id;
+                let dn = self.ast.node(self.ast.node(d_id).first_child);
+                self.diagnostics.push(BindDiagnostic {
+                    code,
+                    start: dn.data,
+                    length: dn.end - dn.data,
+                });
+                link = self.extra_decls[link as usize].next;
+            }
+        }
+        self.diagnostics.push(BindDiagnostic {
+            code,
+            start: name_start,
+            length: name_end - name_start,
+        });
+        // Conflicting declaration gets a fresh symbol NOT inserted into the scope table.
+        self.new_symbol(scope_id, hash, name_start, name_end, name_pos)
+    }
+
+    fn declare_symbol(&mut self, scope_id: u32, decl_id: u32, includes: u32, excludes: u32) {
+        let name_node = self.ast.node(self.ast.node(decl_id).first_child);
+        let name_start = name_node.data;
+        let name_end = name_node.end;
+        let name_pos = name_node.pos;
+        let name = &self.bytes[name_start as usize..name_end as usize];
+        let hash = hash_bytes(name);
+
+        self.ensure_scope_table(scope_id);
+
+        let (base, mask) = {
+            let s = &self.scopes[scope_id as usize];
+            (s.table_offset as usize, s.table_mask as usize)
+        };
+        let name_len = name.len();
+        let mut idx = (hash as usize) & mask;
+        let mut existing = NONE;
+        loop {
+            let slot_sym = self.slot_pool[base + idx];
+            if slot_sym == NONE {
+                break;
+            }
+            let sym = &self.symbols[slot_sym as usize];
+            if sym.hash == hash {
+                let s = sym.name_start as usize;
+                let e = sym.name_end as usize;
+                if e - s == name_len && &self.bytes[s..e] == name {
+                    existing = slot_sym;
+                    break;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+
+        let target_sym = if existing == NONE {
+            let sym_id = self.new_symbol(scope_id, hash, name_start, name_end, name_pos);
+            self.slot_pool[base + idx] = sym_id;
+            let scope = &mut self.scopes[scope_id as usize];
+            self.symbols[sym_id as usize].next_in_scope = scope.first_symbol;
+            scope.first_symbol = sym_id;
+            scope.entry_count += 1;
+            sym_id
+        } else if (self.symbols[existing as usize].flags & excludes) != 0 {
+            self.report_duplicate_declaration(
+                scope_id,
+                existing,
+                hash,
+                name_start,
+                name_end,
+                name_pos,
+            )
+        } else {
+            existing
+        };
+        self.add_declaration_to_symbol(target_sym, decl_id, includes);
+    }
+
+    fn bind_function_declaration(&mut self, fn_id: u32) {
+        let name_node = self.ast.node(self.ast.node(fn_id).first_child);
+        if name_node.end - name_node.data == 4 || name_node.end - name_node.data == 9 {
+            self.check_strict_mode_eval_or_arguments(name_node.data, name_node.end);
+        }
+        // `bind_function_declaration` calls `bind_block_scoped_declaration`.
+        self.declare_symbol(
+            self.block_scope_container,
+            fn_id,
+            SYMBOL_FUNCTION,
+            SYMBOL_FUNCTION_EXCLUDES,
+        );
+
+        let save_container = self.container;
+        let save_block = self.block_scope_container;
+        let fn_scope = self.push_scope(fn_id, save_block);
+        self.container = fn_scope;
+        self.block_scope_container = fn_scope;
+
+        let mut child = self.ast.node(self.ast.node(fn_id).first_child).next_sibling;
+        let mut body_id = NONE;
+        while child != NONE {
+            let cn = self.ast.node(child);
+            if cn.kind == NODE_PARAMETER {
+                let pname = self.ast.node(cn.first_child);
+                if pname.end - pname.data == 4 || pname.end - pname.data == 9 {
+                    self.check_strict_mode_eval_or_arguments(pname.data, pname.end);
+                }
+                self.declare_symbol(
+                    fn_scope,
+                    child,
+                    SYMBOL_FUNCTION_SCOPED_VARIABLE,
+                    SYMBOL_PARAMETER_EXCLUDES,
+                );
+            } else if cn.kind == NODE_BLOCK {
+                body_id = child;
+                break;
+            }
+            child = cn.next_sibling;
+        }
+        // Function body `Block` has `ContainerFlags::None` in TSRS, so its direct
+        // declarations bind straight into `fn_scope`.
+        if body_id != NONE {
+            self.bind_each_statement_functions_first(self.ast.node(body_id).first_child);
+        }
+
+        self.container = save_container;
+        self.block_scope_container = save_block;
+    }
+
+    fn bind_variable_statement(&mut self, stmt_id: u32) {
+        let list_id = self.ast.node(stmt_id).first_child;
+        if list_id == NONE {
+            return;
+        }
+        let list_node = self.ast.node(list_id);
+        let list_flags = list_node.flags;
+        let is_block_scoped = list_flags == NODE_FLAG_LET || list_flags == NODE_FLAG_CONST;
+        let target_scope = if is_block_scoped {
+            self.block_scope_container
+        } else {
+            self.container
+        };
+        let (includes, excludes) = if is_block_scoped {
+            (
+                SYMBOL_BLOCK_SCOPED_VARIABLE,
+                SYMBOL_BLOCK_SCOPED_VARIABLE_EXCLUDES,
+            )
+        } else {
+            (
+                SYMBOL_FUNCTION_SCOPED_VARIABLE,
+                SYMBOL_FUNCTION_SCOPED_VARIABLE_EXCLUDES,
+            )
+        };
+        let mut decl = list_node.first_child;
+        while decl != NONE {
+            let dn = self.ast.node(decl);
+            if dn.kind == NODE_VARIABLE_DECLARATION {
+                let dname = self.ast.node(dn.first_child);
+                if dname.end - dname.data == 4 || dname.end - dname.data == 9 {
+                    self.check_strict_mode_eval_or_arguments(dname.data, dname.end);
+                }
+                self.declare_symbol(target_scope, decl, includes, excludes);
+            }
+            decl = dn.next_sibling;
+        }
+    }
+
+    fn bind_nested_block(&mut self, block_id: u32) {
+        let first_stmt = self.ast.node(block_id).first_child;
+        if first_stmt == NONE {
+            return;
+        }
+        let save_block = self.block_scope_container;
+        let block_scope = self.push_scope(block_id, save_block);
+        self.block_scope_container = block_scope;
+        self.bind_each_statement_functions_first(first_stmt);
+        self.block_scope_container = save_block;
+    }
+
+    fn bind_each_statement_functions_first(&mut self, first_stmt: u32) {
+        let deferred_start = self.deferred_stmts.len();
+        let mut cur = first_stmt;
+        while cur != NONE {
+            let n = self.ast.node(cur);
+            let kind = n.kind;
+            let next = n.next_sibling;
+            if kind == NODE_FUNCTION_DECLARATION {
+                self.bind_function_declaration(cur);
+            } else if kind == NODE_VARIABLE_STATEMENT || kind == NODE_BLOCK {
+                self.deferred_stmts.push(cur);
+            }
+            cur = next;
+        }
+        let deferred_end = self.deferred_stmts.len();
+        let mut i = deferred_start;
+        while i < deferred_end {
+            let stmt_id = self.deferred_stmts[i];
+            let kind = self.ast.node(stmt_id).kind;
+            if kind == NODE_VARIABLE_STATEMENT {
+                self.bind_variable_statement(stmt_id);
+            } else {
+                self.bind_nested_block(stmt_id);
+            }
+            i += 1;
+        }
+        self.deferred_stmts.truncate(deferred_start);
+    }
+
+    fn bind_source_file(mut self) -> BoundProgram {
+        if self.ast.root != NONE {
+            let root_scope = self.push_scope(self.ast.root, NONE);
+            self.container = root_scope;
+            self.block_scope_container = root_scope;
+            self.bind_each_statement_functions_first(self.ast.node(self.ast.root).first_child);
+        }
+        BoundProgram {
+            scopes: self.scopes,
+            symbols: self.symbols,
+            slot_pool: self.slot_pool,
+            extra_decls: self.extra_decls,
+            decl_symbols: self.decl_symbols,
+            diagnostics: self.diagnostics,
+        }
+    }
+}
+
+/// Bind a freshly parsed `Ast` into real per-scope symbol tables, symbols,
+/// declaration identities, and bind diagnostics. Separated from file IO,
+/// scanning, parsing, and output formatting so binding can be timed directly.
+pub fn bind(source: &str, ast: &Ast) -> BoundProgram {
+    Binder::new(source, ast).bind_source_file()
+}
