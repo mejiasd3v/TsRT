@@ -240,49 +240,60 @@ def main() -> int:
                     raise AssertionError(f"FAIL [{name}] vs error-ref: got={got!r} ref={ref!r}")
             checks += 1
 
-        # 4. Preceding-line-break and division semantics in compiler mode.
+        # 4. Preceding-line-break ASI and division semantics in compiler mode (exact tsc 7.1.2 parity).
         #    Note: U+2028/U+2029 inside comments are intentionally not asserted in
-        #    compiler mode because src/main.rt's advance_line_col only tracks ASCII LF/CR.
-        compiler_cases: list[tuple[str, str, int, bytes]] = [
-            ("ret_same_line_block", "function f(): number { return /* c */ 1; }\n", 0, b""),
+        #    compiler mode because scanner::line_and_column only tracks ASCII LF/CR.
+        compiler_cases: list[tuple[str, str, int, bytes, bytes]] = [
+            (
+                "ret_same_line_block",
+                "function f(): number { return /* c */ 1; }\n",
+                0,
+                b'"use strict";\nfunction f() { return /* c */ 1; }\n',
+                b"",
+            ),
             (
                 "ret_multiline_block",
                 "function f(): number { return /* \n */ 1; }\n",
-                1,
-                b"1:24 unsupported: newline after return",
+                2,
+                b'"use strict";\nfunction f() {\n    return; /*\n     */\n    1;\n}\n',
+                b"1:24 TS2322\n",
             ),
             (
                 "ret_crlf_block",
                 "function f(): number { return /* \r\n */ 1; }\n",
-                1,
-                b"1:24 unsupported: newline after return",
+                2,
+                b'"use strict";\nfunction f() {\n    return; /*\n     */\n    1;\n}\n',
+                b"1:24 TS2322\n",
             ),
             (
                 "ret_cr_block",
                 "function f(): number { return /* \r */ 1; }\n",
-                1,
-                b"1:24 unsupported: newline after return",
+                2,
+                b'"use strict";\nfunction f() {\n    return; /*\n     */\n    1;\n}\n',
+                b"1:24 TS2322\n",
             ),
             (
                 "ret_line_comment",
                 "function f(): number { return // c\n1; }\n",
-                1,
-                b"1:24 unsupported: newline after return",
+                2,
+                b'"use strict";\nfunction f() {\n    return; // c\n    1;\n}\n',
+                b"1:24 TS2322\n",
             ),
             (
                 "div_and_comments",
                 "let a: number = 10 / 2; // div\nlet b: number = /* x */ a / 5;\n",
                 0,
+                b'"use strict";\nlet a = 10 / 2; // div\nlet b = /* x */ a / 5;\n',
                 b"",
             ),
         ]
-        for name, text, want_rc, want_err in compiler_cases:
+        for name, text, want_rc, want_js, want_err in compiler_cases:
             f = tmp / f"{name}.ts"
-            f.write_text(text, encoding="utf-8")
+            f.write_bytes(text.encode("utf-8"))
             got = run_cmd(args.engine, [str(f)])
-            if got[0] != want_rc or (want_err and want_err not in got[2]):
+            if got != (want_rc, want_js, want_err):
                 raise AssertionError(
-                    f"FAIL [compiler {name}]: expected rc={want_rc} err~={want_err!r}, got {got!r}"
+                    f"FAIL [compiler {name}]: expected {(want_rc, want_js, want_err)!r}, got {got!r}"
                 )
             checks += 1
 
