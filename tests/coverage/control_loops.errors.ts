@@ -1,0 +1,29 @@
+function flowErrors(flag: boolean, invalid: number | undefined): number {
+    for (let i = 0; i < 10; i++) {}
+    const missing = i;
+    while (invalid < 3) break;
+    for (const value of [1, 2]) {
+        value++;
+        const wrong: string = value;
+    }
+    do {
+        if (flag) return 4;
+        break;
+    } while (true);
+    return "bad";
+}
+
+function iterationErrors(items: number[], flag: boolean, record: {p: number}): void {
+    for (var item of items) {}
+    const later: number = item;
+    for (let value: number of items) {}
+    for (let name: string in record) {}
+    for (const bad of 12) {}
+    for (const key in 12) {}
+    let value = "text";
+    for (value of items) {}
+    const fixed = 1;
+    for (fixed of items) {}
+    for (let local = 1; flag; ++local) {}
+    const missing = local;
+}

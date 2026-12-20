@@ -2563,7 +2563,6 @@ impl<'a> Parser<'a> {
     fn parse_while_statement(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "while statement");
         self.next_token();
         let condition = self.parse_loop_condition();
         if self.error.is_some() {
@@ -2580,7 +2579,6 @@ impl<'a> Parser<'a> {
     fn parse_do_statement(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "do statement");
         self.next_token();
         let body = self.parse_loop_body();
         if self.error.is_some() || !self.parse_expected(Kind::WhileKeyword, "expected while after do body") {
@@ -2621,7 +2619,6 @@ impl<'a> Parser<'a> {
     fn parse_for_statement(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "for statement");
         self.next_token();
         if self.token == Kind::AwaitKeyword {
             return self.set_error(self.token_start(), "for await of");
@@ -2871,7 +2868,6 @@ impl<'a> Parser<'a> {
         let pos = self.node_pos();
         let mut expr = self.parse_assignment_expression();
         while self.error.is_none() && self.token == Kind::CommaToken {
-            self.require_type_semantics(self.token_start(), "comma expression");
             let operator = self.parse_token_node();
             let right = self.parse_assignment_expression();
             if self.error.is_some() {
@@ -2930,9 +2926,6 @@ impl<'a> Parser<'a> {
         if is_assignment_operator(self.token) {
             if !self.is_assignment_target(left) {
                 return self.set_error(self.token_start(), "assignment target");
-            }
-            if self.token != Kind::EqualsToken {
-                self.require_type_semantics(self.token_start(), "compound assignment");
             }
             let operator = self.parse_token_node();
             let right = self.parse_assignment_or_arrow(allow_arrow_result);
@@ -3206,7 +3199,6 @@ impl<'a> Parser<'a> {
                 if !self.is_assignment_target(operand) {
                     return self.set_error(start, "increment or decrement target");
                 }
-                self.require_type_semantics(start, "increment or decrement");
                 self.alloc_node(NODE_PREFIX_UNARY_EXPRESSION, operator, pos, self.node_pos(), operand, start)
             }
             _ => {
@@ -3220,7 +3212,6 @@ impl<'a> Parser<'a> {
                 if !self.is_assignment_target(operand) {
                     return self.set_error(start, "increment or decrement target");
                 }
-                self.require_type_semantics(start, "increment or decrement");
                 self.next_token();
                 self.alloc_node(NODE_POSTFIX_UNARY_EXPRESSION, operator, pos, self.node_pos(), operand, start)
             }

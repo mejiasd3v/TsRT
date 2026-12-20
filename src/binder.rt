@@ -19,7 +19,8 @@
 use crate::parser::{
     Ast, NODE_BLOCK, NODE_CASE_CLAUSE, NODE_ENUM_DECLARATION, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
     NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
-    NODE_SWITCH_STATEMENT, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+    NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT, NODE_SWITCH_STATEMENT,
+    NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
 
@@ -145,6 +146,30 @@ pub struct BoundProgram {
     exported_decl_scopes: Vec<u32>,
     pub namespace_depth_error: Option<u32>,
     pub diagnostics: Vec<BindDiagnostic>,
+}
+
+/// The declaration-list initializer, if present, and body of a loop.
+pub fn loop_parts(ast: &Ast, id: u32) -> Option<(u32, u32)> {
+    let n = ast.node(id);
+    let (initializer, body) = match n.kind {
+        NODE_FOR_STATEMENT => {
+            let parts = ast.for_statement_parts(id);
+            (parts.initializer, parts.body)
+        }
+        NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT => {
+            let rhs = ast.node(n.first_child).next_sibling;
+            (n.first_child, ast.node(rhs).next_sibling)
+        }
+        NODE_WHILE_STATEMENT => (NONE, ast.node(n.first_child).next_sibling),
+        NODE_DO_STATEMENT => (NONE, n.first_child),
+        _ => return None,
+    };
+    let list = if initializer != NONE && ast.node(initializer).kind == NODE_VARIABLE_DECLARATION_LIST {
+        initializer
+    } else {
+        NONE
+    };
+    Some((list, body))
 }
 
 #[inline]
@@ -465,13 +490,16 @@ impl BoundProgram {
                         cur = body_first;
                         continue;
                     }
-                } else if n.kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = declaration_head(ast, cur);
+                } else if n.kind == NODE_VARIABLE_STATEMENT || n.kind == NODE_VARIABLE_DECLARATION_LIST {
+                    let list_id = if n.kind == NODE_VARIABLE_DECLARATION_LIST { cur } else { declaration_head(ast, cur) };
                     if list_id != NONE {
                         let mut decl = ast.node(list_id).first_child;
                         while decl != NONE {
                             let dn = ast.node(decl);
                             if dn.kind == NODE_VARIABLE_DECLARATION {
+                                if n.kind == NODE_VARIABLE_DECLARATION_LIST && ast.node(dn.first_child).kind != Kind::Identifier as u16 {
+                                    return Err("unsupported loop binding pattern");
+                                }
                                 if !self
                                     .verify_owner_lookup(bytes, self.decl_symbols[decl as usize])
                                 {
@@ -484,6 +512,17 @@ impl BoundProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if let Some((list, body)) = loop_parts(ast, cur) {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    if list != NONE {
+                        stack.push(body);
+                        cur = list;
+                    } else {
+                        cur = body;
+                    }
+                    continue;
                 } else if n.kind == NODE_IF_STATEMENT {
                     if next != NONE {
                         stack.push(next);
@@ -505,7 +544,7 @@ impl BoundProgram {
                         continue;
                     }
                 }
-                cur = next;
+                cur = if n.kind == NODE_VARIABLE_DECLARATION_LIST { NONE } else { next };
             }
         }
         Ok(())
@@ -595,13 +634,16 @@ impl BoundProgram {
                         cur = body_first;
                         continue;
                     }
-                } else if kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = declaration_head(ast, cur);
+                } else if kind == NODE_VARIABLE_STATEMENT || kind == NODE_VARIABLE_DECLARATION_LIST {
+                    let list_id = if kind == NODE_VARIABLE_DECLARATION_LIST { cur } else { declaration_head(ast, cur) };
                     if list_id != NONE {
                         let mut decl = nodes[list_id as usize].first_child;
                         while decl != NONE {
                             let dn = &nodes[decl as usize];
                             if dn.kind == NODE_VARIABLE_DECLARATION {
+                                if kind == NODE_VARIABLE_DECLARATION_LIST && nodes[dn.first_child as usize].kind != Kind::Identifier as u16 {
+                                    return Err("unsupported loop binding pattern");
+                                }
                                 let dsym_id = decl_symbols[decl as usize];
                                 if !self.verify_owner_lookup(bytes, dsym_id) {
                                     return Err(
@@ -625,6 +667,17 @@ impl BoundProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if let Some((list, body)) = loop_parts(ast, cur) {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    if list != NONE {
+                        stack.push(body);
+                        cur = list;
+                    } else {
+                        cur = body;
+                    }
+                    continue;
                 } else if kind == NODE_IF_STATEMENT {
                     if next != NONE {
                         stack.push(next);
@@ -646,7 +699,7 @@ impl BoundProgram {
                         continue;
                     }
                 }
-                cur = next;
+                cur = if kind == NODE_VARIABLE_DECLARATION_LIST { NONE } else { next };
             }
         }
         *total = t;
@@ -1234,6 +1287,10 @@ impl<'a> Binder<'a> {
     fn bind_variable_statement(&mut self, stmt_id: u32) {
         let list_id = declaration_head(self.ast, stmt_id);
         let ambient = ambient_declaration(self.ast, stmt_id);
+        self.bind_variable_list(list_id, Some(stmt_id), ambient);
+    }
+
+    fn bind_variable_list(&mut self, list_id: u32, statement: Option<u32>, ambient: bool) {
         if list_id == NONE {
             return;
         }
@@ -1245,7 +1302,7 @@ impl<'a> Binder<'a> {
         } else {
             self.container
         };
-        let target_scope = self.namespace_target(stmt_id, local);
+        let target_scope = statement.map_or(local, |id| self.namespace_target(id, local));
         let (includes, excludes) = if is_block_scoped {
             (
                 SYMBOL_BLOCK_SCOPED_VARIABLE,
@@ -1262,6 +1319,10 @@ impl<'a> Binder<'a> {
             let dn = self.ast.node(decl);
             if dn.kind == NODE_VARIABLE_DECLARATION {
                 let dname = self.ast.node(dn.first_child);
+                if statement.is_none() && dname.kind != Kind::Identifier as u16 {
+                    decl = dn.next_sibling;
+                    continue;
+                }
                 if dname.end - dname.data == 4 || dname.end - dname.data == 9 {
                     self.check_strict_mode_eval_or_arguments(dname.data, dname.end);
                 }
@@ -1304,6 +1365,8 @@ impl<'a> Binder<'a> {
                 || kind == NODE_INTERFACE_DECLARATION
                 || kind == NODE_TYPE_ALIAS_DECLARATION
                 || kind == NODE_MODULE_DECLARATION || kind == NODE_ENUM_DECLARATION || kind == NODE_SWITCH_STATEMENT
+                || matches!(kind, NODE_FOR_STATEMENT | NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT
+                    | NODE_WHILE_STATEMENT | NODE_DO_STATEMENT)
             {
                 self.deferred_stmts.push(cur);
             }
@@ -1340,6 +1403,14 @@ impl<'a> Binder<'a> {
             self.bind_enum_declaration(stmt_id);
         } else if n.kind == NODE_SWITCH_STATEMENT {
             self.bind_switch_statement(stmt_id);
+        } else if let Some((list, body)) = loop_parts(self.ast, stmt_id) {
+            let previous = self.block_scope_container;
+            if matches!(n.kind, NODE_FOR_STATEMENT | NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT) {
+                self.block_scope_container = self.push_scope(stmt_id, previous);
+            }
+            self.bind_variable_list(list, None, false);
+            self.bind_statement(body);
+            self.block_scope_container = previous;
         } else if n.kind == NODE_BLOCK {
             self.bind_nested_block(stmt_id);
         } else if n.kind == NODE_IF_STATEMENT {

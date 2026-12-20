@@ -16,7 +16,7 @@
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
 use crate::binder::{
-    ambient_declaration, declaration_head, hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER,
+    ambient_declaration, declaration_head, hash_bytes, loop_parts, BoundProgram, DIAG_DUPLICATE_IDENTIFIER,
     DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_CONST_ENUM, SYMBOL_ENUM,
     SYMBOL_ENUM_MEMBER, SYMBOL_FUNCTION, SYMBOL_INTERFACE,
     SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
@@ -33,7 +33,10 @@ use crate::parser::{
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
     NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
-    NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+    NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
+    NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
+    NODE_POSTFIX_UNARY_EXPRESSION, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT,
+    NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::{
     self, Kind, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING, FLAG_CONTAINS_ESCAPE,
@@ -170,6 +173,13 @@ pub const DIAG_NO_MATCHING_OVERLOAD: u32 = 2769;
 pub const DIAG_UNTYPED_CALL_TYPE_ARGS: u32 = 2347;
 pub const DIAG_NOT_CALLABLE: u32 = 2349;
 pub const DIAG_EXCESS_PROPERTY: u32 = 2353;
+const DIAG_FOR_IN_OBJECT: u32 = 2407;
+const DIAG_FOR_IN_TARGET: u32 = 2405;
+const DIAG_OPERATOR_SYMBOL: u32 = 2469;
+const DIAG_FOR_IN_ANNOTATION: u32 = 2404;
+const DIAG_FOR_OF_ANNOTATION: u32 = 2483;
+const DIAG_FOR_OF_ITERATOR: u32 = 2488;
+const DIAG_UPDATE_ARITHMETIC: u32 = 2356;
 pub const DIAG_LHS_ARITHMETIC: u32 = 2362;
 pub const DIAG_RHS_ARITHMETIC: u32 = 2363;
 pub const DIAG_OPERATOR_TYPES: u32 = 2365;
@@ -967,8 +977,8 @@ impl CheckedProgram {
                         cur = body_first;
                         continue;
                     }
-                } else if kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = declaration_head(ast, cur);
+                } else if kind == NODE_VARIABLE_STATEMENT || kind == NODE_VARIABLE_DECLARATION_LIST {
+                    let list_id = if kind == NODE_VARIABLE_DECLARATION_LIST { cur } else { declaration_head(ast, cur) };
                     if list_id != NONE {
                         let mut decl = nodes[list_id as usize].first_child;
                         while decl != NONE {
@@ -1003,6 +1013,17 @@ impl CheckedProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if let Some((list, body)) = loop_parts(ast, cur) {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    if list != NONE {
+                        stack.push(body);
+                        cur = list;
+                    } else {
+                        cur = body;
+                    }
+                    continue;
                 } else if kind == NODE_IF_STATEMENT {
                     if next != NONE {
                         stack.push(next);
@@ -1024,7 +1045,7 @@ impl CheckedProgram {
                         continue;
                     }
                 }
-                cur = next;
+                cur = if kind == NODE_VARIABLE_DECLARATION_LIST { NONE } else { next };
             }
         }
         Ok(())
@@ -1120,8 +1141,8 @@ impl CheckedProgram {
                         cur = body_first;
                         continue;
                     }
-                } else if kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = declaration_head(ast, cur);
+                } else if kind == NODE_VARIABLE_STATEMENT || kind == NODE_VARIABLE_DECLARATION_LIST {
+                    let list_id = if kind == NODE_VARIABLE_DECLARATION_LIST { cur } else { declaration_head(ast, cur) };
                     if list_id != NONE {
                         let mut decl = nodes[list_id as usize].first_child;
                         while decl != NONE {
@@ -1154,6 +1175,17 @@ impl CheckedProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if let Some((list, body)) = loop_parts(ast, cur) {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    if list != NONE {
+                        stack.push(body);
+                        cur = list;
+                    } else {
+                        cur = body;
+                    }
+                    continue;
                 } else if kind == NODE_IF_STATEMENT {
                     if next != NONE {
                         stack.push(next);
@@ -1175,7 +1207,7 @@ impl CheckedProgram {
                         continue;
                     }
                 }
-                cur = next;
+                cur = if kind == NODE_VARIABLE_DECLARATION_LIST { NONE } else { next };
             }
         }
         *total = t;
@@ -1207,6 +1239,17 @@ struct SwitchFrame {
     clause_start: u32,
     clause_end: u32,
     has_exit: bool,
+}
+
+struct LoopFrame {
+    fn_id: u32,
+    switch_depth: usize,
+    entry: usize,
+    entry_pos: u32,
+    body_start: u32,
+    body_end: u32,
+    breaks: bool,
+    continues: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1580,6 +1623,8 @@ struct Checker<'a> {
     flow_facts: Vec<FlowFact>,
     flow_joins: Vec<FlowFact>,
     switch_frames: Vec<SwitchFrame>,
+    loop_frames: Vec<LoopFrame>,
+    loop_initializer: Option<(u32, u32)>,
     switch_exits: Vec<FlowFact>,
     flow_floor: usize,
     has_property_flow: bool,
@@ -1683,6 +1728,8 @@ impl<'a> Checker<'a> {
             flow_facts: Vec::new(),
             flow_joins: Vec::new(),
             switch_frames: Vec::new(),
+            loop_frames: Vec::new(),
+            loop_initializer: None,
             switch_exits: Vec::new(),
             flow_floor: 0,
             has_property_flow: false,
@@ -2025,7 +2072,30 @@ impl<'a> Checker<'a> {
             return Some(Guard { key: g.key, when_true: g.when_false, when_false: g.when_true });
         }
         if n.kind != NODE_BINARY_EXPRESSION {
-            return None;
+            if !matches!(n.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
+                && n.kind != Kind::Identifier as u16
+            {
+                return None;
+            }
+            let key = self.flow_key(id)?;
+            let ty = self.guard_value_type(key, self.ast.first_token_start(id))?;
+            let (start, end) = self.union_range(ty)?;
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let arm = self.type_list[i];
+                if !matches!(arm, TY_NULL | TY_UNDEFINED | TY_VOID | TY_FALSE) {
+                    self.push_union_arm(arm);
+                }
+            }
+            let when_true = self.finish_union(scratch);
+            for i in start..end {
+                let arm = self.type_list[i];
+                if !matches!(arm, TY_TRUE | TY_SYMBOL) {
+                    self.push_union_arm(arm);
+                }
+            }
+            let when_false = self.finish_union(scratch);
+            return if when_true != ty || when_false != ty { Some(Guard { key, when_true, when_false }) } else { None };
         }
         let left = n.first_child;
         let op = self.ast.node(left).next_sibling;
@@ -6951,6 +7021,20 @@ impl<'a> Checker<'a> {
 
     /// Collect all `FunctionDeclaration` nodes in scope order (top-level and nested)
     /// so forward calls and mutual references resolve through binder symbols directly.
+    fn collect_const_declarations(&mut self, list: u32) {
+        let list = self.ast.node(list);
+        if list.flags == NODE_FLAG_CONST {
+            let mut decl = list.first_child;
+            while decl != NONE {
+                let sym = self.bound.decl_symbols[decl as usize];
+                if sym != NONE {
+                    self.sym_flags_ext[sym as usize] |= EXT_IS_CONST;
+                }
+                decl = self.ast.node(decl).next_sibling;
+            }
+        }
+    }
+
     fn collect_functions_in_list(&mut self, first_stmt: u32, stop: u32) -> Result<(), CheckError> {
         let mut stmt = first_stmt;
         while stmt != stop {
@@ -7060,16 +7144,23 @@ impl<'a> Checker<'a> {
                 }
                 self.current_scope = save_scope;
             } else if sn.kind == NODE_VARIABLE_STATEMENT {
-                let list = self.ast.node(declaration_head(self.ast, stmt));
-                if list.flags == NODE_FLAG_CONST {
-                    let mut decl = list.first_child;
-                    while decl != NONE {
-                        let sym = self.bound.decl_symbols[decl as usize];
-                        if sym != NONE {
-                            self.sym_flags_ext[sym as usize] |= EXT_IS_CONST;
-                        }
-                        decl = self.ast.node(decl).next_sibling;
+                self.collect_const_declarations(declaration_head(self.ast, stmt));
+            } else if let Some((list, body)) = loop_parts(self.ast, stmt) {
+                if list != NONE {
+                    self.collect_const_declarations(list);
+                }
+                // A block or if body can contain functions, and only this embedded statement
+                // belongs to the loop (a do-body's next sibling is its condition).
+                let kind = self.ast.node(body).kind;
+                if kind == NODE_BLOCK || kind == NODE_IF_STATEMENT || kind == NODE_SWITCH_STATEMENT
+                    || loop_parts(self.ast, body).is_some()
+                {
+                    let saved = self.current_scope;
+                    if self.node_scope[stmt as usize] != NONE {
+                        self.current_scope = self.node_scope[stmt as usize];
                     }
+                    self.collect_functions_in_list(body, self.ast.node(body).next_sibling)?;
+                    self.current_scope = saved;
                 }
             } else if sn.kind == NODE_MODULE_DECLARATION {
                 let save_scope = self.current_scope;
@@ -7262,6 +7353,9 @@ impl<'a> Checker<'a> {
     }
 
     fn read_variable_value(&mut self, sym_id: u32, pos: u32, for_call: bool) -> Result<u32, CheckError> {
+        if self.loop_initializer == Some((sym_id, self.current_fn_id)) {
+            return Err(CheckError { pos, reason: "loop initializer refers to its own binding" });
+        }
         if self.default_fn != NONE {
             if let Some(ty) = self.read_parameter_in_initializer(sym_id, pos)? {
                 return Ok(ty);
@@ -9108,7 +9202,9 @@ impl<'a> Checker<'a> {
         Ok(TY_ERROR)
     }
 
-    fn check_property_access_mode(&mut self, access_id: u32, writing: bool) -> Result<u32, CheckError> {
+    fn check_property_access_mode(
+        &mut self, access_id: u32, writing: bool, modifying: bool,
+    ) -> Result<u32, CheckError> {
         let n = *self.ast.node(access_id);
         let obj_id = n.first_child;
         let prop_id = self.ast.node(obj_id).next_sibling;
@@ -9130,6 +9226,9 @@ impl<'a> Checker<'a> {
             }
         }
         let obj_ty = self.check_expr(obj_id)?;
+        if modifying && self.union_range(obj_ty).is_some() {
+            return Err(CheckError { pos: obj_pos, reason: "read-modify-write through a union receiver" });
+        }
         if obj_ty == TY_ANY || obj_ty == TY_ERROR {
             return Ok(obj_ty);
         }
@@ -9155,7 +9254,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_property_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
-        self.check_property_access_mode(access_id, false)
+        self.check_property_access_mode(access_id, false, false)
     }
 
     fn has_readonly_property(&self, ty: u32, name: &[u8], hash: u64) -> bool {
@@ -9381,7 +9480,9 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn check_element_access_mode(&mut self, access_id: u32, writing: bool) -> Result<u32, CheckError> {
+    fn check_element_access_mode(
+        &mut self, access_id: u32, writing: bool, modifying: bool,
+    ) -> Result<u32, CheckError> {
         let n = *self.ast.node(access_id);
         let base_id = n.first_child;
         let idx_id = self.ast.node(base_id).next_sibling;
@@ -9415,6 +9516,9 @@ impl<'a> Checker<'a> {
         }
         let base_ty = self.check_expr(base_id)?;
         let idx_ty = self.check_expr(idx_id)?;
+        if modifying && self.union_range(base_ty).is_some() {
+            return Err(CheckError { pos: base_pos, reason: "read-modify-write through a union receiver" });
+        }
         if self.has_indexed_types && self.index_type_parts(self.effective_constraint(idx_ty), STRUCT_KEYOF).is_some() {
             if writing {
                 return Err(CheckError { pos: idx_pos, reason: "write through a generic indexed key" });
@@ -9451,6 +9555,9 @@ impl<'a> Checker<'a> {
             return Ok(ty);
         }
         if self.has_tuple_arm(base_ty) {
+            if modifying {
+                return Err(CheckError { pos: idx_pos, reason: "read-modify-write through a tuple index" });
+            }
             return Ok(self.check_tuple_index(base_ty, idx_ty, idx_id, base_pos));
         }
         if let Some(elem_ty) = self.read_array_element(base_ty) {
@@ -9495,7 +9602,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_element_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
-        self.check_element_access_mode(access_id, false)
+        self.check_element_access_mode(access_id, false, false)
     }
 
     fn check_tuple_index(&mut self, base: u32, index_ty: u32, index_node: u32, base_pos: u32) -> u32 {
@@ -9674,7 +9781,9 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn check_assignment(&mut self, left_id: u32, right_id: u32) -> Result<u32, CheckError> {
+    fn assignment_target(
+        &mut self, left_id: u32, modifying: bool,
+    ) -> Result<(u32, u32, Option<FlowKey>), CheckError> {
         let lhs = unwrap_parens(self.ast, left_id);
         let node = *self.ast.node(lhs);
         let pos = self.ast.first_token_start(left_id);
@@ -9682,6 +9791,9 @@ impl<'a> Checker<'a> {
         let want = if node.kind == Kind::Identifier as u16 {
             let name = self.node_bytes(lhs);
             if let Some(symbol) = self.bound.resolve(self.bytes, self.current_scope, name) {
+                if self.loop_initializer == Some((symbol, self.current_fn_id)) {
+                    return Err(CheckError { pos, reason: "loop initializer refers to its own binding" });
+                }
                 let sym = &self.bound.symbols[symbol as usize];
                 if self.default_fn != NONE && sym.scope_id == self.functions[self.default_fn as usize].scope_id
                     && sym.value_decl != NONE && self.ast.node(sym.value_decl).kind == NODE_PARAMETER
@@ -9689,7 +9801,8 @@ impl<'a> Checker<'a> {
                     return Err(CheckError { pos, reason: "assignment to a parameter in a default initializer" });
                 }
                 let flags = self.sym_flags_ext[symbol as usize];
-                if sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
+                if (!modifying || flags & EXT_IS_CONST != 0)
+                    && sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
                     && self.variable_used_before_declaration(symbol, node.data)
                 {
                     self.error_at(node.data, DIAG_BLOCK_SCOPED_USED_BEFORE_DECL);
@@ -9714,18 +9827,45 @@ impl<'a> Checker<'a> {
                 self.resolve_identifier(name, node.data, false)?.0
             }
         } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            let ty = self.check_property_access_mode(lhs, true)?;
+            let ty = self.check_property_access_mode(lhs, true, modifying)?;
             flow = self.flow_key(lhs);
             ty
         } else if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
-            let ty = self.check_element_access_mode(lhs, true)?;
+            let ty = self.check_element_access_mode(lhs, true, modifying)?;
             flow = self.flow_key(lhs);
             ty
         } else {
             return Err(CheckError { pos, reason: "assignment target" });
         };
+        if want != TY_ERROR && flow.is_none() && self.active_loop() {
+            return Err(CheckError { pos, reason: "untracked assignment target in a loop" });
+        }
+        let actual = if !modifying || want == TY_ERROR {
+            want
+        } else if let Some(key) = flow {
+            if node.kind == Kind::Identifier as u16 {
+                self.read_variable_value(key.symbol, node.data, false)?
+            } else {
+                self.flow_type(key, want)
+            }
+        } else {
+            want
+        };
+        Ok((want, actual, flow))
+    }
+
+    fn check_assignment(&mut self, left_id: u32, right_id: u32) -> Result<u32, CheckError> {
+        let pos = self.ast.first_token_start(left_id);
+        let (want, _, flow) = self.assignment_target(left_id, false)?;
         let before = self.diagnostics.len();
         let got = self.check_expr_assignable_to(right_id, want, pos, DIAG_NOT_ASSIGNABLE)?;
+        self.finish_assignment(flow, want, got, pos, before)?;
+        Ok(got)
+    }
+
+    fn finish_assignment(
+        &mut self, flow: Option<FlowKey>, want: u32, got: u32, pos: u32, before: usize,
+    ) -> Result<(), CheckError> {
         if let Some(key) = flow {
             if want != TY_ERROR {
                 let assigned = if before == self.diagnostics.len() {
@@ -9740,10 +9880,103 @@ impl<'a> Checker<'a> {
                 } else {
                     assigned
                 };
+                self.check_loop_write(key, assigned, pos)?;
                 self.record_assignment_flow(key, assigned);
             }
         }
-        Ok(got)
+        Ok(())
+    }
+
+    fn check_update(&mut self, operand: u32) -> Result<u32, CheckError> {
+        let (_, actual, flow) = self.assignment_target(operand, true)?;
+        let pos = self.ast.first_token_start(operand);
+        let family = self.operator_family(actual);
+        if family == TY_ERROR {
+            return Ok(TY_ERROR);
+        }
+        if family == TY_UNKNOWN {
+            self.error_at(pos, DIAG_TYPE_UNKNOWN);
+        } else if !self.report_nullish_operand(operand, family) && !self.is_assignable(TY_NUMBER, family) {
+            self.error_at(pos, DIAG_UPDATE_ARITHMETIC);
+        }
+        self.record_compound_write(flow, actual, pos)?;
+        Ok(TY_NUMBER)
+    }
+
+    fn compound_base_type(&mut self, ty: u32) -> u32 {
+        if let Some(member) = self.enum_member_type(ty) {
+            return self.type_sym_types[member.type_sym_id as usize];
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let part = self.type_list[i];
+                let base = if let Some(member) = self.enum_member_type(part) {
+                    self.type_sym_types[member.type_sym_id as usize]
+                } else {
+                    self.literal_base(part)
+                };
+                self.push_union_arm(base);
+            }
+            return self.finish_union(scratch);
+        }
+        self.literal_base(ty)
+    }
+
+    fn record_compound_write(&mut self, flow: Option<FlowKey>, actual: u32, pos: u32) -> Result<(), CheckError> {
+        if let Some(key) = flow {
+            let assigned = self.compound_base_type(actual);
+            self.check_loop_write(key, assigned, pos)?;
+            self.record_assignment_flow(key, assigned);
+        }
+        Ok(())
+    }
+
+    fn check_compound_assignment(
+        &mut self, left: u32, right: u32, operator: u16, op_pos: u32,
+    ) -> Result<u32, CheckError> {
+        let category = match operator {
+            x if x == Kind::PlusEqualsToken as u16 => 3,
+            x if x >= Kind::MinusEqualsToken as u16 && x <= Kind::GreaterThanGreaterThanGreaterThanEqualsToken as u16 => 4,
+            x if x == Kind::AmpersandEqualsToken as u16 || x == Kind::BarEqualsToken as u16
+                || x == Kind::CaretEqualsToken as u16 => 5,
+            _ => return Err(CheckError { pos: op_pos, reason: "logical compound assignment" }),
+        };
+        let pos = self.ast.first_token_start(left);
+        let (want, original, flow) = self.assignment_target(left, true)?;
+        let rhs_start = self.flow_facts.len();
+        let right_ty = self.check_expr(right)?;
+        if let Some(key) = flow {
+            if self.flow_facts[rhs_start..].iter().any(|fact| fact.assignment && fact.key.symbol == key.symbol) {
+                return Err(CheckError { pos: op_pos, reason: "compound assignment changes its receiver in the right operand" });
+            }
+        }
+        if want == TY_ERROR {
+            return Ok(TY_ERROR);
+        }
+        let before = self.diagnostics.len();
+        let left_ty = self.operator_family(original);
+        let right_ty = self.operator_family(right_ty);
+        if category == 3 && (left_ty == TY_STRING || right_ty == TY_STRING || left_ty == TY_ANY || right_ty == TY_ANY) {
+            let symbol_operand = if self.includes_type(left_ty, TY_SYMBOL) {
+                left
+            } else if self.includes_type(right_ty, TY_SYMBOL) {
+                right
+            } else {
+                NONE
+            };
+            if symbol_operand != NONE {
+                self.error_at(self.ast.first_token_start(symbol_operand), DIAG_OPERATOR_SYMBOL);
+                return Ok(TY_ERROR);
+            }
+        }
+        let result = self.check_arithmetic(left, right, left_ty, right_ty, category, op_pos);
+        if before == self.diagnostics.len() {
+            let target = self.compound_base_type(original);
+            self.check_assignable(pos, target, result, DIAG_NOT_ASSIGNABLE);
+        }
+        self.record_compound_write(flow, original, pos)?;
+        Ok(result)
     }
 
     fn assertion_types_overlap(&mut self, target: u32, source: u32) -> bool {
@@ -9797,6 +10030,75 @@ impl<'a> Checker<'a> {
         Ok(target)
     }
 
+    fn discarded_comma_value(&self, id: u32) -> bool {
+        let n = self.ast.node(unwrap_parens(self.ast, id));
+        if n.kind == NODE_CALL_EXPRESSION || n.kind == NODE_POSTFIX_UNARY_EXPRESSION
+            || n.kind == NODE_PREFIX_UNARY_EXPRESSION
+                && (n.flags == Kind::PlusPlusToken as u16 || n.flags == Kind::MinusMinusToken as u16)
+        {
+            return true;
+        }
+        if n.kind == NODE_BINARY_EXPRESSION {
+            let operator = self.ast.node(self.ast.node(n.first_child).next_sibling);
+            if operator.kind == Kind::CommaToken as u16 {
+                return self.discarded_comma_value(operator.next_sibling);
+            }
+            return operator.kind >= Kind::EqualsToken as u16 && operator.kind <= Kind::CaretEqualsToken as u16;
+        }
+        false
+    }
+
+    fn check_arithmetic(
+        &mut self, left_id: u32, right_id: u32, left: u32, right: u32, cat: u8, op_pos: u32,
+    ) -> u32 {
+        let left_pos = self.ast.first_token_start(left_id);
+        let right_pos = self.ast.first_token_start(right_id);
+        if cat == 3 {
+            // `+`: fast path for the common numeric / string cases.
+            if left == TY_NUMBER && right == TY_NUMBER {
+                return TY_NUMBER;
+            }
+            let left_nullish = self.report_nullish_operand(left_id, left);
+            let right_nullish = self.report_nullish_operand(right_id, right);
+            if left_nullish || right_nullish {
+                return TY_ERROR;
+            }
+            if left == TY_STRING || right == TY_STRING {
+                return TY_STRING;
+            }
+            if left == TY_UNKNOWN || right == TY_UNKNOWN {
+                if left == TY_UNKNOWN {
+                    self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
+                }
+                if right == TY_UNKNOWN {
+                    self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
+                }
+                return TY_ANY;
+            }
+            if left == TY_ANY || right == TY_ANY || left == TY_ERROR || right == TY_ERROR {
+                return TY_ANY;
+            }
+            self.error_at(left_pos, DIAG_OPERATOR_TYPES);
+            return TY_ANY;
+        }
+        // Arithmetic and bitwise operators.
+        if cat == 5 && left == TY_BOOLEAN && right == TY_BOOLEAN {
+            self.error_at(op_pos, DIAG_BITWISE_BOOLEAN);
+            return TY_NUMBER;
+        }
+        if left == TY_UNKNOWN {
+            self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
+        } else if !self.report_nullish_operand(left_id, left) && !self.is_assignable(TY_NUMBER, left) {
+            self.error_at(left_pos, DIAG_LHS_ARITHMETIC);
+        }
+        if right == TY_UNKNOWN {
+            self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
+        } else if !self.report_nullish_operand(right_id, right) && !self.is_assignable(TY_NUMBER, right) {
+            self.error_at(right_pos, DIAG_RHS_ARITHMETIC);
+        }
+        TY_NUMBER
+    }
+
     fn check_expr(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
@@ -9809,6 +10111,12 @@ impl<'a> Checker<'a> {
         if k == NODE_CONDITIONAL_EXPRESSION {
             return self.check_conditional_expression(id, TY_UNRESOLVED);
         }
+        if !self.opts.reject_extended_syntax
+            && (k == NODE_PREFIX_UNARY_EXPRESSION || k == NODE_POSTFIX_UNARY_EXPRESSION)
+            && (n.flags == Kind::PlusPlusToken as u16 || n.flags == Kind::MinusMinusToken as u16)
+        {
+            return self.check_update(n.first_child);
+        }
         if k == NODE_BINARY_EXPRESSION {
             let left_id = n.first_child;
             let op_id = self.ast.node(left_id).next_sibling;
@@ -9817,6 +10125,18 @@ impl<'a> Checker<'a> {
             let op_pos = self.ast.node(op_id).data;
             if op_kind == Kind::EqualsToken as u16 && !self.opts.reject_extended_syntax {
                 return self.check_assignment(left_id, right_id);
+            }
+            if !self.opts.reject_extended_syntax {
+                if op_kind == Kind::CommaToken as u16 {
+                    if !self.discarded_comma_value(left_id) {
+                        return Err(CheckError { pos: op_pos, reason: "comma operator left operand" });
+                    }
+                    self.check_expr(left_id)?;
+                    return self.check_expr(right_id);
+                }
+                if op_kind >= Kind::PlusEqualsToken as u16 && op_kind <= Kind::CaretEqualsToken as u16 {
+                    return self.check_compound_assignment(left_id, right_id, op_kind, op_pos);
+                }
             }
             let cat = op_category(op_kind);
             if cat == 0 || (self.opts.reject_extended_syntax && !is_op_supported_in_compiler(op_kind)) {
@@ -9854,51 +10174,8 @@ impl<'a> Checker<'a> {
             }
             let left = self.operator_family(left);
             let right = self.operator_family(right);
-            if cat == 3 {
-                // `+`: fast path for the common numeric / string cases.
-                if left == TY_NUMBER && right == TY_NUMBER {
-                    return Ok(TY_NUMBER);
-                }
-                let left_nullish = self.report_nullish_operand(left_id, left);
-                let right_nullish = self.report_nullish_operand(right_id, right);
-                if left_nullish || right_nullish {
-                    return Ok(TY_ERROR);
-                }
-                if left == TY_STRING || right == TY_STRING {
-                    return Ok(TY_STRING);
-                }
-                if left == TY_UNKNOWN || right == TY_UNKNOWN {
-                    if left == TY_UNKNOWN {
-                        self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
-                    }
-                    if right == TY_UNKNOWN {
-                        self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
-                    }
-                    return Ok(TY_ANY);
-                }
-                if left == TY_ANY || right == TY_ANY || left == TY_ERROR || right == TY_ERROR {
-                    return Ok(TY_ANY);
-                }
-                self.error_at(left_pos, DIAG_OPERATOR_TYPES);
-                return Ok(TY_ANY);
-            }
-            if cat == 4 || cat == 5 {
-                // Arithmetic and bitwise operators.
-                if cat == 5 && left == TY_BOOLEAN && right == TY_BOOLEAN {
-                    self.error_at(op_pos, DIAG_BITWISE_BOOLEAN);
-                    return Ok(TY_NUMBER);
-                }
-                if left == TY_UNKNOWN {
-                    self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
-                } else if !self.report_nullish_operand(left_id, left) && !self.is_assignable(TY_NUMBER, left) {
-                    self.error_at(left_pos, DIAG_LHS_ARITHMETIC);
-                }
-                if right == TY_UNKNOWN {
-                    self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
-                } else if !self.report_nullish_operand(right_id, right) && !self.is_assignable(TY_NUMBER, right) {
-                    self.error_at(right_pos, DIAG_RHS_ARITHMETIC);
-                }
-                return Ok(TY_NUMBER);
+            if (3..=5).contains(&cat) {
+                return Ok(self.check_arithmetic(left_id, right_id, left, right, cat, op_pos));
             }
             if cat == 2 {
                 // Relational (< <= > >=).
@@ -10055,6 +10332,12 @@ impl<'a> Checker<'a> {
         if ambient {
             self.check_declaration_directives(stmt_id)?;
         }
+        self.check_variable_list(list_id, Some(stmt_id), ambient)
+    }
+
+    fn check_variable_list(
+        &mut self, list_id: u32, statement: Option<u32>, ambient: bool,
+    ) -> Result<(), CheckError> {
         let list_node = *self.ast.node(list_id);
         let is_const = list_node.flags == NODE_FLAG_CONST;
         let is_let = list_node.flags == NODE_FLAG_LET;
@@ -10082,6 +10365,9 @@ impl<'a> Checker<'a> {
             }
             let (name_id, type_id, init_id) = split_var_decl(self.ast, decl_id);
             let name_pos = self.ast.node(name_id).data;
+            if !is_const && !is_let && self.active_loop() {
+                return Err(CheckError { pos: name_pos, reason: "var declaration in a repeated loop body" });
+            }
             let sym_id = self.bound.decl_symbols[decl_id as usize];
             if sym_id == NONE {
                 return Err(CheckError {
@@ -10107,10 +10393,12 @@ impl<'a> Checker<'a> {
                 }
             }
             if self.opts.reject_merged_vars && self.bound.symbols[sym_id as usize].decl_count > 1 {
-                if self.has_unsupported_var_merge(sym_id) {
+                if statement.is_none() || self.has_unsupported_var_merge(sym_id) {
                     return Err(CheckError { pos: name_pos, reason: "duplicate declaration" });
                 }
-                self.check_declaration_directives(stmt_id)?;
+                if let Some(stmt_id) = statement {
+                    self.check_declaration_directives(stmt_id)?;
+                }
             }
             if self.opts.reject_extended_syntax && init_id == NONE && !ambient {
                 let err_pos = if type_id != NONE {
@@ -10145,6 +10433,10 @@ impl<'a> Checker<'a> {
                 self.sym_flags_ext[sym_id as usize] |= EXT_VAR_SEEN_IN_SCOPE;
                 decl_id = decl_node.next_sibling;
                 continue;
+            }
+            let saved_initializer = self.loop_initializer;
+            if statement.is_none() && init_id != NONE {
+                self.loop_initializer = Some((sym_id, self.current_fn_id));
             }
             if is_first_decl && self.sym_types[sym_id as usize] == TY_UNRESOLVED {
                 if is_const && init_id == NONE {
@@ -10232,6 +10524,7 @@ impl<'a> Checker<'a> {
                 }
                 let _ = is_let;
             }
+            self.loop_initializer = saved_initializer;
             decl_id = decl_node.next_sibling;
         }
         Ok(())
@@ -10828,6 +11121,254 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn active_loop(&self) -> bool {
+        self.loop_frames.last().map(|frame| frame.fn_id) == Some(self.current_fn_id)
+    }
+
+    fn check_loop_write(&mut self, key: FlowKey, assigned: u32, pos: u32) -> Result<(), CheckError> {
+        for i in (0..self.loop_frames.len()).rev() {
+            let frame = &self.loop_frames[i];
+            if frame.fn_id != self.current_fn_id {
+                break;
+            }
+            let symbol = &self.bound.symbols[key.symbol as usize];
+            if symbol.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
+                && (frame.body_start..frame.body_end).contains(&symbol.name_start)
+            {
+                continue;
+            }
+            // This checker visits each loop once. Writes that change an incoming fact
+            // need a fixed point across the entry and back edges.
+            let entry = frame.entry;
+            let entry_pos = frame.entry_pos;
+            let before = self.guard_value_type_before(key, entry_pos, entry);
+            if before != Some(assigned) {
+                return Err(CheckError { pos, reason: "loop assignment changes entry flow type" });
+            }
+            if key.property == NONE && self.has_property_flow {
+                let mut fact = self.flow_heads[key.symbol as usize];
+                while fact != NONE && (fact as usize) >= self.flow_floor {
+                    let flow = self.flow_facts[fact as usize];
+                    if flow.key.property != NONE {
+                        return Err(CheckError { pos, reason: "loop assignment resets property flow" });
+                    }
+                    fact = flow.previous;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_for_in_object(&self, ty: u32) -> bool {
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().all(|&arm| self.is_for_in_object(arm));
+        }
+        self.is_struct_object(ty) || self.is_struct_array(ty) || self.tuple_range(ty).is_some()
+            || self.boxed_family(ty).is_some()
+            || matches!(ty, TY_ANY | TY_ERROR | TY_EMPTY_ARRAY | TY_FUNCTION)
+            || ty >= TY_STRUCT_BASE && matches!(
+                self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind, STRUCT_CALLABLE | STRUCT_OVERLOAD,
+            )
+    }
+
+    fn iteration_element(&mut self, ty: u32, pos: u32) -> Result<u32, CheckError> {
+        if let Some((start, end)) = self.union_range(ty) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let arm = self.type_list[i];
+                let elem = self.iteration_element(arm, pos)?;
+                self.push_union_arm(elem);
+            }
+            return Ok(self.finish_union(scratch));
+        }
+        if ty == TY_ANY || ty == TY_ERROR || ty == TY_NEVER {
+            return Ok(ty);
+        }
+        if self.literal_base(ty) == TY_STRING {
+            return Ok(TY_STRING);
+        }
+        if ty == TY_EMPTY_ARRAY {
+            return Err(CheckError { pos, reason: "evolving empty array in for-of" });
+        }
+        if let Some(ty) = self.read_array_element(ty) {
+            return Ok(ty);
+        }
+        if self.is_struct_object(ty) || ty >= TY_STRUCT_BASE && self.literal_base(ty) == ty {
+            return Err(CheckError { pos, reason: "custom iterable protocol" });
+        }
+        self.error_at(pos, DIAG_FOR_OF_ITERATOR);
+        Ok(TY_ERROR)
+    }
+
+    fn without_nullish(&mut self, ty: u32) -> u32 {
+        if ty == TY_UNDEFINED || ty == TY_NULL {
+            return TY_NEVER;
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let arm = self.type_list[i];
+                if arm != TY_UNDEFINED && arm != TY_NULL {
+                    self.push_union_arm(arm);
+                }
+            }
+            return self.finish_union(scratch);
+        }
+        ty
+    }
+
+    fn check_iteration_header(&mut self, id: u32, list: u32) -> Result<usize, CheckError> {
+        let node = *self.ast.node(id);
+        let lhs = node.first_child;
+        let rhs = self.ast.node(lhs).next_sibling;
+        let in_loop = node.kind == NODE_FOR_IN_STATEMENT;
+        let declaration = if list == NONE { NONE } else { self.ast.node(list).first_child };
+        let mut symbol = NONE;
+        let mut annotation = NONE;
+        if declaration != NONE {
+            let (name, ann, initializer) = split_var_decl(self.ast, declaration);
+            let name_pos = self.ast.first_token_start(name);
+            if initializer != NONE {
+                return Err(CheckError { pos: name_pos, reason: "initializer in an iteration declaration" });
+            }
+            if self.ast.node(list).flags == parser::NODE_FLAG_VAR && self.active_loop() {
+                return Err(CheckError { pos: name_pos, reason: "var declaration in a repeated loop body" });
+            }
+            symbol = self.bound.decl_symbols[declaration as usize];
+            if symbol == NONE || self.bound.symbols[symbol as usize].decl_count != 1
+                || self.sym_types[symbol as usize] != TY_UNRESOLVED
+            {
+                return Err(CheckError { pos: name_pos, reason: "merged or forward-referenced iteration declaration" });
+            }
+            if ann != NONE {
+                self.error_at(name_pos, if in_loop { DIAG_FOR_IN_ANNOTATION } else { DIAG_FOR_OF_ANNOTATION });
+                annotation = self.parse_annotation(ann)?;
+            }
+        }
+        let saved = self.loop_initializer;
+        if symbol != NONE {
+            self.loop_initializer = Some((symbol, self.current_fn_id));
+        }
+        let source = self.check_expr(rhs)?;
+        self.loop_initializer = saved;
+        let rhs_pos = self.ast.first_token_start(rhs);
+        let rhs_flow = self.flow_facts.len();
+        let inner_source = self.ast.node(unwrap_parens(self.ast, rhs));
+        let actual = if in_loop {
+            let object = self.without_nullish(source);
+            if !self.is_for_in_object(object) {
+                self.error_at(rhs_pos, DIAG_FOR_IN_OBJECT);
+            } else if list != NONE && object != source {
+                if let Some(key) = self.flow_key(rhs) {
+                    self.record_flow(key, object);
+                }
+            }
+            TY_STRING
+        } else if inner_source.kind == NODE_ARRAY_LITERAL_EXPRESSION && inner_source.first_child == NONE {
+            TY_NEVER
+        } else if source != TY_NULL && source != TY_UNDEFINED && self.report_nullish_operand(rhs, source) {
+            let defined = self.without_nullish(source);
+            self.iteration_element(defined, rhs_pos)?
+        } else {
+            self.iteration_element(source, rhs_pos)?
+        };
+        if symbol != NONE {
+            let ty = if annotation == NONE { actual } else { annotation };
+            self.sym_types[symbol as usize] = ty;
+            self.sym_flags_ext[symbol as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
+            if self.ast.node(list).flags == parser::NODE_FLAG_VAR {
+                self.sym_flags_ext[symbol as usize] |= EXT_UNINIT;
+            }
+            self.record_assignment_flow(FlowKey { symbol, property: NONE }, ty);
+        } else {
+            let pos = self.ast.first_token_start(lhs);
+            let (want, _, flow) = self.assignment_target(lhs, false)?;
+            if flow.is_none() && want != TY_ERROR {
+                return Err(CheckError { pos, reason: "untracked iteration assignment target" });
+            }
+            let before = self.diagnostics.len();
+            self.check_assignable(pos, want, actual, if in_loop { DIAG_FOR_IN_TARGET } else { DIAG_NOT_ASSIGNABLE });
+            self.finish_assignment(flow, want, actual, pos, before)?;
+        }
+        Ok(rhs_flow)
+    }
+
+    fn check_loop_statement(&mut self, id: u32, list: u32, body: u32) -> Result<(), CheckError> {
+        let node = *self.ast.node(id);
+        let save_scope = self.current_scope;
+        let was_reachable = self.reachable;
+        let scope = self.node_scope[id as usize];
+        if scope != NONE {
+            self.current_scope = scope;
+        }
+        let is_do = node.kind == NODE_DO_STATEMENT;
+        let (condition, increment) = match node.kind {
+            NODE_FOR_STATEMENT => {
+                let parts = self.ast.for_statement_parts(id);
+                if list != NONE {
+                    self.check_variable_list(list, None, false)?;
+                } else if parts.initializer != NONE {
+                    self.check_expr(parts.initializer)?;
+                }
+                (parts.condition, parts.incrementor)
+            }
+            NODE_WHILE_STATEMENT => (node.first_child, NONE),
+            NODE_DO_STATEMENT => (self.ast.node(body).next_sibling, NONE),
+            _ => (NONE, NONE),
+        };
+        let iteration = node.kind == NODE_FOR_IN_STATEMENT || node.kind == NODE_FOR_OF_STATEMENT;
+        let after_initializer = if iteration {
+            self.check_iteration_header(id, list)?
+        } else {
+            self.flow_facts.len()
+        };
+        let start = self.flow_facts.len();
+        let body_node = self.ast.node(body);
+        let entry_node = if !is_do && condition != NONE { condition } else { body };
+        self.loop_frames.push(LoopFrame {
+            fn_id: self.current_fn_id,
+            switch_depth: self.switch_frames.len(),
+            entry: start,
+            entry_pos: self.ast.first_token_start(entry_node),
+            body_start: body_node.pos,
+            body_end: body_node.end,
+            breaks: false,
+            continues: false,
+        });
+        let mut condition_kind = Kind::TrueKeyword as u16;
+        let mut guard = None;
+        if condition != NONE && !is_do {
+            condition_kind = self.check_condition(condition)?;
+            guard = self.condition_guard(condition);
+            self.apply_guard(guard, true);
+            self.reachable = was_reachable && condition_kind != Kind::FalseKeyword as u16;
+        }
+        self.check_statement(body)?;
+        let frame = self.loop_frames.last().unwrap();
+        let reaches_back_edge = self.reachable || frame.continues;
+        // The loop's accepted writes preserve incoming facts. Body-local facts
+        // do not survive continue, break or normal fallthrough.
+        self.rewind_flow(start);
+        self.reachable = reaches_back_edge;
+        if increment != NONE {
+            self.apply_guard(guard, true);
+            self.check_expr(increment)?;
+        }
+        if is_do {
+            condition_kind = self.check_condition(condition)?;
+            guard = self.condition_guard(condition);
+        }
+        let frame = self.loop_frames.pop().unwrap();
+        self.rewind_flow(if iteration { after_initializer } else { start });
+        let condition_exit = condition_kind != Kind::TrueKeyword as u16 && (!is_do || reaches_back_edge);
+        self.reachable = was_reachable && (iteration || condition_exit || frame.breaks);
+        if condition_exit && !frame.breaks {
+            self.apply_guard(guard, false);
+        }
+        self.current_scope = save_scope;
+        Ok(())
+    }
+
     fn check_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
         let sn = *self.ast.node(stmt_id);
         let kind = sn.kind;
@@ -10875,7 +11416,25 @@ impl<'a> Checker<'a> {
         if kind == NODE_SWITCH_STATEMENT {
             return self.check_switch_statement(stmt_id);
         }
+        if let Some((list, body)) = loop_parts(self.ast, stmt_id) {
+            if !self.opts.reject_extended_syntax {
+                return self.check_loop_statement(stmt_id, list, body);
+            }
+        }
+        if kind == NODE_CONTINUE_STATEMENT {
+            if !self.active_loop() {
+                return Err(CheckError { pos: sn.data, reason: "continue outside loop" });
+            }
+            self.loop_frames.last_mut().unwrap().continues |= self.reachable;
+            self.reachable = false;
+            return Ok(());
+        }
         if kind == NODE_BREAK_STATEMENT {
+            if self.active_loop() && self.loop_frames.last().unwrap().switch_depth == self.switch_frames.len() {
+                self.loop_frames.last_mut().unwrap().breaks |= self.reachable;
+                self.reachable = false;
+                return Ok(());
+            }
             if self.switch_frames.last().map(|frame| frame.fn_id) != Some(self.current_fn_id) {
                 return Err(CheckError { pos: sn.data, reason: "break outside switch" });
             }
