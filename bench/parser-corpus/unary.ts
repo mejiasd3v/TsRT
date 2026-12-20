@@ -1,0 +1,14 @@
+const un_base: number = 5;
+const un_flag: boolean = true;
+const un_neg: number = -1;
+const un_pos: number = +2;
+const un_neg_var: number = -un_base;
+const un_pos_var: number = +un_base;
+const un_not: boolean = !un_flag;
+const un_not_cmp: boolean = !(un_base >= 10);
+const un_not_eq: boolean = !(un_base === 4);
+const un_dbl_neg: number = - -1;
+const un_dbl_pos: number = + +2;
+const un_expr: number = -(un_base + 3) * -un_pos;
+const un_rhs: number = 1 + -2;
+const un_dbl_not: boolean = !!un_flag;

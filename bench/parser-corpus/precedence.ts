@@ -1,0 +1,14 @@
+const pr_a: number = 1 + 2 * 3 - 4 / 2 + 7 % 3;
+const pr_b: number = (1 + 2) * (3 - 4) / (2 + 1);
+const pr_c: number = 10 - 3 - 2;
+const pr_d: number = 24 / 6 * 2;
+const pr_e: number = ((pr_a + pr_b) * (pr_c + 1)) % (pr_d + 5);
+const pr_eq: boolean = pr_a + 1 === pr_b + 2;
+const pr_neq: boolean = pr_a * 2 !== pr_c + 4;
+const pr_leq: boolean = pr_a == pr_c;
+const pr_lneq: boolean = pr_b != pr_d;
+const pr_lt: boolean = pr_a < pr_b;
+const pr_le: boolean = pr_a <= pr_c;
+const pr_gt: boolean = pr_d > pr_c;
+const pr_ge: boolean = pr_d >= pr_b;
+const pr_cmp_eq: boolean = (pr_a < pr_b) === (pr_c >= pr_d);
