@@ -980,7 +980,6 @@ impl<'a> Parser<'a> {
         {
             return ty;
         }
-        self.require_type_semantics(self.token_start(), "conditional type");
         self.next_token(); // extends
         let extends_type = self.parse_type_in_context(false);
         if self.error.is_some() || !self.parse_expected(Kind::QuestionToken, "expected ? in conditional type") {
@@ -1065,7 +1064,6 @@ impl<'a> Parser<'a> {
     fn parse_infer_type(&mut self, allow_conditional: bool) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "infer type");
         self.next_token();
         let parameter_pos = self.node_pos();
         let name = self.parse_binding_identifier();
@@ -2685,6 +2683,15 @@ impl<'a> Parser<'a> {
         }
         if context == ParameterContext::MethodSignature && type_node == NONE {
             return self.set_error(self.token_start(), "expected method parameter type");
+        }
+        if rest {
+            let mut annotation = type_node;
+            while annotation != NONE && self.nodes[annotation as usize].kind == NODE_PARENTHESIZED_TYPE {
+                annotation = self.nodes[annotation as usize].first_child;
+            }
+            if annotation != NONE && self.nodes[annotation as usize].kind == NODE_INFER_TYPE {
+                self.require_type_semantics(self.nodes[annotation as usize].data, "conditional rest tuple capture");
+            }
         }
         self.link_child(&mut first, &mut last, type_node);
 

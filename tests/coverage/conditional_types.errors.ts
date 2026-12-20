@@ -1,0 +1,20 @@
+type OnlyStrings<T> = T extends string ? T : never;
+type Wrapped<T> = [T] extends [string] ? true : false;
+type Tag<T> = T extends true ? "enabled" : "disabled";
+type FromReturn<T> = T extends (...args: any) => infer Result ? Result : 0;
+type Payload<T, Result = number> = T extends { value: infer Result } ? Result : Result;
+type LocalThis<T> = T extends (this: infer U, ...args: never) => any ? U : unknown;
+type InvalidBranch = string extends string ? string : MissingType;
+type Misplaced = infer Missing;
+
+const badMember: OnlyStrings<"a" | 2> = 2;
+const empty: OnlyStrings<never> = "a";
+const whole: Wrapped<"a" | 2> = true;
+const anyTag: Tag<any> = "invalid";
+const badResult: FromReturn<(value: number) => string> = 42;
+const badFallback: FromReturn<number> = 42;
+const badPayload: Payload<{ value: boolean }> = "text";
+const badDefault: Payload<string> = "text";
+const wrongReceiver: LocalThis<(this: { label: string }, value: number) => void> = { label: 1 };
+declare const unknownReceiver: LocalThis<(value: number) => string>;
+const wrongUnknown: number = unknownReceiver;

@@ -1,0 +1,386 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::parser::{NODE_CONDITIONAL_TYPE, NODE_INFER_TYPE};
+
+const DIAG_INFER_OUTSIDE_CONDITIONAL: u32 = 1338;
+const MAX_CONDITIONAL_STEPS: u32 = 4096;
+const MAX_INFER_PARAMETERS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConditionalType {
+    check: u32,
+    pattern: u32,
+    when_true: u32,
+    when_false: u32,
+    distribute: u32,
+    infer_start: usize,
+    infer_end: usize,
+    pos: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Conditionals {
+    types: Vec<ConditionalType>,
+    active_infers: Vec<(u32, u32)>,
+    pub(super) never_pattern_rests: Vec<u32>,
+    inferred: Vec<u32>,
+    pub(super) declarations: Vec<u32>,
+    pub(super) references: Vec<(u32, u32)>,
+    pub(super) resolving: u32,
+    evaluating: u32,
+    steps: u32,
+    pub(super) matching: Option<u32>,
+    pub(super) inference_error: Option<CheckError>,
+    pub(super) relation_error: Option<CheckError>,
+}
+
+impl<'a> Checker<'a> {
+    fn conditional_type(&self, ty: u32) -> Option<ConditionalType> {
+        let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+        if slot.kind == STRUCT_CONDITIONAL {
+            Some(self.conditionals.types[slot.prop_start as usize])
+        } else {
+            None
+        }
+    }
+
+    fn defer_conditional(&mut self, shape: ConditionalType) -> u32 {
+        let ty = self.alloc_struct_slot(STRUCT_CONDITIONAL, NONE);
+        self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start = self.conditionals.types.len() as u32;
+        self.conditionals.types.push(shape);
+        ty
+    }
+
+    pub(super) fn check_conditional_relation(&mut self, target: u32, source: u32) -> bool {
+        if self.conditionals.types.is_empty() {
+            return false;
+        }
+        let Some(shape) = self.conditional_type(target).or_else(|| self.conditional_type(source)) else {
+            return false;
+        };
+        if self.conditionals.relation_error.is_none() {
+            self.conditionals.relation_error = Some(CheckError { pos: shape.pos, reason: "relation with an unresolved conditional type" });
+        }
+        true
+    }
+
+    pub(super) fn require_reduced_conditional(&self, ty: u32, pos: u32) -> Result<u32, CheckError> {
+        if self.conditionals.types.is_empty() || ty < TY_STRUCT_BASE {
+            return Ok(ty);
+        }
+        if self.conditional_type(ty).is_some() || self.union_range(ty).is_some_and(|(start, end)| {
+            self.type_list[start..end].iter().any(|&arm| self.conditional_type(arm).is_some())
+        }) {
+            return Err(CheckError { pos, reason: "use of an unresolved conditional type" });
+        }
+        Ok(ty)
+    }
+
+    fn collect_conditional_infers(&mut self, pattern: u32, group: u32, start: usize) -> Result<(), CheckError> {
+        let mut pending = vec![(pattern, false)];
+        while let Some((id, within_union)) = pending.pop() {
+            let node = *self.ast.node(id);
+            if node.kind == NODE_CONDITIONAL_TYPE {
+                continue;
+            }
+            if node.kind == NODE_INFER_TYPE {
+                let decl = node.first_child;
+                let name = self.ast.node(decl).first_child;
+                if within_union {
+                    return Err(CheckError { pos: node.data, reason: "infer within a union pattern" });
+                }
+                if self.conditionals.active_infers[start..].iter().any(|&(other, _)| {
+                    let other_name = self.ast.node(self.ast.node(other).first_child).first_child;
+                    self.node_bytes(other_name) == self.node_bytes(name)
+                }) {
+                    return Err(CheckError { pos: node.data, reason: "multiple captures of one infer parameter" });
+                }
+                if self.conditionals.active_infers.len() - start >= MAX_INFER_PARAMETERS {
+                    return Err(CheckError { pos: node.data, reason: "conditional inference parameter limit" });
+                }
+                let ty = self.allocate_type_parameter(decl, NONE, group);
+                self.conditionals.active_infers.push((id, ty));
+                continue;
+            }
+            if node.kind == NODE_PARAMETER {
+                let parts = self.ast.parameter_parts(id);
+                let mut annotation = parts.type_node;
+                while self.ast.node(annotation).kind == NODE_PARENTHESIZED_TYPE {
+                    annotation = self.ast.node(annotation).first_child;
+                }
+                if parts.rest != NONE && self.ast.node(annotation).kind == Kind::NeverKeyword as u16 {
+                    self.conditionals.never_pattern_rests.push(parts.rest);
+                }
+            }
+            let mut child = node.first_child;
+            while child != NONE {
+                pending.push((child, within_union || node.kind == NODE_UNION_TYPE));
+                child = self.ast.node(child).next_sibling;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_infer_type(&mut self, id: u32) -> Result<u32, CheckError> {
+        let Some((_, ty)) = self.conditionals.active_infers.iter().find(|&&(node, _)| node == id).copied() else {
+            self.error_at(self.ast.node(id).data, DIAG_INFER_OUTSIDE_CONDITIONAL);
+            return Ok(TY_ERROR);
+        };
+        let decl = self.ast.node(id).first_child;
+        self.resolve_type_parameter_clauses(decl, ty)?;
+        Ok(ty)
+    }
+
+    pub(super) fn is_conditional_capture(&self, ty: u32) -> bool {
+        self.conditionals.active_infers.iter().any(|&(_, parameter)| parameter == ty)
+            || self.conditionals.inferred.contains(&ty)
+    }
+
+    pub(super) fn resolve_conditional_type(&mut self, id: u32) -> Result<u32, CheckError> {
+        let pos = self.ast.first_token_start(id);
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "conditional type nesting depth exceeded" });
+        }
+        self.struct_depth += 1;
+        self.conditionals.resolving += 1;
+        let result = self.resolve_conditional_template(id, pos);
+        self.conditionals.resolving -= 1;
+        self.struct_depth -= 1;
+        result
+    }
+
+    fn resolve_conditional_template(&mut self, id: u32, pos: u32) -> Result<u32, CheckError> {
+        let check_node = self.ast.node(id).first_child;
+        let pattern_node = self.ast.node(check_node).next_sibling;
+        let yes_node = self.ast.node(pattern_node).next_sibling;
+        let no_node = self.ast.node(yes_node).next_sibling;
+        let check = self.resolve_type_node(check_node)?;
+        let active = self.conditionals.active_infers.len();
+        let never_rests = self.conditionals.never_pattern_rests.len();
+        self.collect_conditional_infers(pattern_node, id, active)?;
+        let pattern = self.resolve_type_node(pattern_node)?;
+        self.conditionals.never_pattern_rests.truncate(never_rests);
+        let names = self.method_params.len();
+        let infer_start = self.conditionals.inferred.len();
+        for &(infer, ty) in &self.conditionals.active_infers[active..] {
+            let decl = self.ast.node(infer).first_child;
+            let name = self.ast.node(decl).first_child;
+            self.method_params.push((name, ty));
+            self.conditionals.inferred.push(ty);
+            if self.opts.no_unused_parameters {
+                self.conditionals.declarations.push(decl);
+            }
+        }
+        self.conditionals.active_infers.truncate(active);
+        let infer_end = self.conditionals.inferred.len();
+        let before_true = self.diagnostics.len();
+        let when_true = self.resolve_type_node(yes_node);
+        self.method_params.truncate(names);
+        let when_true = when_true?;
+        if self.is_type_parameter(check) && self.diagnostics[before_true..].iter()
+            .any(|diagnostic| diagnostic.code == DIAG_TYPE_CANNOT_INDEX)
+        {
+            return Err(CheckError { pos, reason: "conditional branch requires a refined type parameter constraint" });
+        }
+        let when_false = self.resolve_type_node(no_node)?;
+        let mut shape = ConditionalType {
+            check, pattern, when_true, when_false, distribute: NONE, infer_start, infer_end, pos,
+        };
+        if self.is_type_parameter(check) {
+            // The distributive binding is local to this conditional. An outer
+            // substitution can replace its input without replacing the arm type.
+            let parameter = self.allocate_type_parameter(check_node, NONE, id);
+            let start = self.bindings.len();
+            self.bindings.push(TypeBinding { parameter: check, argument: parameter });
+            let substitute = self.substitute_conditional_parts(shape, start, pos, 0);
+            self.bindings.truncate(start);
+            shape = substitute?;
+            shape.check = check;
+            shape.distribute = parameter;
+        }
+        self.reduce_conditional(shape, NONE, 0)
+    }
+
+    fn substitute_conditional_parts(&mut self, shape: ConditionalType, start: usize, pos: u32, depth: u32)
+        -> Result<ConditionalType, CheckError>
+    {
+        Ok(ConditionalType {
+            check: self.substitute_type(shape.check, start, pos, depth + 1)?,
+            pattern: self.substitute_type(shape.pattern, start, pos, depth + 1)?,
+            when_true: self.substitute_type(shape.when_true, start, pos, depth + 1)?,
+            when_false: self.substitute_type(shape.when_false, start, pos, depth + 1)?,
+            ..shape
+        })
+    }
+
+    pub(super) fn substitute_conditional(&mut self, ty: u32, start: usize, pos: u32, depth: u32) -> Result<u32, CheckError> {
+        let shape = self.conditional_type(ty).unwrap();
+        let mapped = self.substitute_conditional_parts(shape, start, pos, depth)?;
+        if mapped == shape {
+            return Ok(ty);
+        }
+        self.reduce_conditional(mapped, ty, depth)
+    }
+
+    fn conditional_input_pending(&self, input: u32, shape: ConditionalType, pattern: bool) -> Result<bool, CheckError> {
+        if input < TY_STRUCT_BASE {
+            return Ok(false);
+        }
+        let mut pending = vec![input];
+        let mut seen = Vec::new();
+        while let Some(ty) = pending.pop() {
+            if ty == NONE || ty < TY_STRUCT_BASE || seen.contains(&ty) {
+                continue;
+            }
+            if seen.len() >= (MAX_STRUCT_DEPTH as usize) * 8 {
+                return Err(CheckError { pos: shape.pos, reason: "conditional operand structure limit" });
+            }
+            seen.push(ty);
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            let first = slot.prop_start as usize;
+            match slot.kind {
+                STRUCT_TYPE_PARAMETER => {
+                    if !pattern || (ty != shape.distribute
+                        && !self.conditionals.inferred[shape.infer_start..shape.infer_end].contains(&ty))
+                    {
+                        return Ok(true);
+                    }
+                }
+                STRUCT_CONDITIONAL | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => return Ok(true),
+                STRUCT_ARRAY => pending.push(slot.prop_start),
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER => {
+                    pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
+                    if matches!(slot.kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER) {
+                        pending.push(slot.type_sym_id);
+                    }
+                }
+                STRUCT_OBJECT => {
+                    pending.extend(self.props[first..first + slot.prop_count as usize].iter().map(|property| property.ty));
+                    pending.extend(self.indexes(ty).iter().map(|index| index.ty));
+                    let signatures = self.object_signatures(ty);
+                    pending.push(signatures.call);
+                    pending.push(signatures.construct);
+                }
+                STRUCT_CLASS_VALUE => pending.push(slot.prop_start),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn reduce_conditional(&mut self, shape: ConditionalType, previous: u32, depth: u32) -> Result<u32, CheckError> {
+        if shape.check == TY_ERROR || shape.pattern == TY_ERROR {
+            return Ok(TY_ERROR);
+        }
+        if shape.distribute != NONE && shape.check == TY_NEVER {
+            return Ok(TY_NEVER);
+        }
+        if self.conditional_input_pending(shape.check, shape, false)?
+            || self.conditional_input_pending(shape.pattern, shape, true)?
+        {
+            if previous != NONE && self.conditional_type(previous) == Some(shape) {
+                return Ok(previous);
+            }
+            return Ok(self.defer_conditional(shape));
+        }
+        if self.conditionals.evaluating == 0 {
+            self.conditionals.steps = 0;
+        }
+        self.conditionals.evaluating += 1;
+        let result = self.reduce_conditional_inputs(shape, depth);
+        self.conditionals.evaluating -= 1;
+        result
+    }
+
+    fn reduce_conditional_inputs(&mut self, shape: ConditionalType, depth: u32) -> Result<u32, CheckError> {
+        if shape.distribute != NONE {
+            let scratch = self.union_scratch.len();
+            if let Some((start, end)) = self.union_range(shape.check) {
+                for index in start..end {
+                    self.push_distributed_conditional(shape, self.type_list[index], depth)?;
+                }
+                return Ok(self.finish_union(scratch));
+            }
+            if shape.check == TY_BOOLEAN {
+                self.push_distributed_conditional(shape, TY_BOOLEAN, depth)?;
+                return Ok(self.finish_union(scratch));
+            }
+        }
+        self.reduce_conditional_arm(shape, shape.check, depth)
+    }
+
+    fn push_distributed_conditional(&mut self, shape: ConditionalType, arm: u32, depth: u32)
+        -> Result<(), CheckError>
+    {
+        if arm == TY_BOOLEAN {
+            let yes = self.reduce_conditional_arm(shape, TY_TRUE, depth)?;
+            let no = self.reduce_conditional_arm(shape, TY_FALSE, depth)?;
+            self.push_union_arm(yes);
+            self.push_union_arm(no);
+        } else {
+            let result = self.reduce_conditional_arm(shape, arm, depth)?;
+            self.push_union_arm(result);
+        }
+        Ok(())
+    }
+
+    fn reduce_conditional_arm(&mut self, shape: ConditionalType, check: u32, depth: u32) -> Result<u32, CheckError> {
+        if depth >= MAX_STRUCT_DEPTH || self.conditionals.steps >= MAX_CONDITIONAL_STEPS {
+            return Err(CheckError { pos: shape.pos, reason: "conditional type instantiation limit" });
+        }
+        self.conditionals.steps += 1;
+        let start = self.bindings.len();
+        if shape.distribute != NONE {
+            self.bindings.push(TypeBinding { parameter: shape.distribute, argument: check });
+        }
+        let result = self.reduce_bound_conditional_arm(shape, check, start, depth);
+        self.bindings.truncate(start);
+        result
+    }
+
+    fn reduce_bound_conditional_arm(&mut self, shape: ConditionalType, check: u32, start: usize, depth: u32)
+        -> Result<u32, CheckError>
+    {
+        let pattern = self.substitute_type(shape.pattern, start, shape.pos, depth + 1)?;
+        let captures = self.bindings.len();
+        for &parameter in &self.conditionals.inferred[shape.infer_start..shape.infer_end] {
+            self.bindings.push(TypeBinding { parameter, argument: TY_UNRESOLVED });
+        }
+        if captures != self.bindings.len() {
+            let actual = if self.callable_type(pattern).is_some() { self.call_target(check) } else { check };
+            if actual != NONE && self.overload_slot(actual).is_some() {
+                return Err(CheckError { pos: shape.pos, reason: "conditional inference from an overload set" });
+            }
+            let matching = self.conditionals.matching;
+            self.conditionals.matching = Some(shape.pos);
+            self.infer_type_argument(pattern, actual, captures, 0, false);
+            self.conditionals.matching = matching;
+            if let Some(error) = self.conditionals.inference_error.take() {
+                return Err(error);
+            }
+            for index in captures..self.bindings.len() {
+                let binding = self.bindings[index];
+                let constraint = self.type_parameter_constraint(binding.parameter);
+                if constraint != TY_UNRESOLVED {
+                    return Err(CheckError { pos: shape.pos, reason: "constrained conditional inference" });
+                }
+                if binding.argument == TY_UNRESOLVED {
+                    self.bindings[index].argument = TY_UNKNOWN;
+                }
+            }
+        }
+        let bound = if captures == self.bindings.len() {
+            pattern
+        } else {
+            self.substitute_type(pattern, captures, shape.pos, depth + 1)?
+        };
+        if check == TY_ANY && bound != TY_ANY && bound != TY_UNKNOWN {
+            let when_true = self.substitute_type(shape.when_true, start, shape.pos, depth + 1)?;
+            let when_false = self.substitute_type(shape.when_false, start, shape.pos, depth + 1)?;
+            return Ok(self.union_of(when_true, when_false));
+        }
+        let branch = if self.is_assignable(bound, check) { shape.when_true } else { shape.when_false };
+        self.substitute_type(branch, start, shape.pos, depth + 1)
+    }
+}

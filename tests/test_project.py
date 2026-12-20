@@ -150,6 +150,31 @@ declare namespace AmbientShapes {
     assert DIAGNOSTIC.findall(check(["--skipLibCheck", "false"], 2)) == expected_merge
 
 
+def check_conditional_infer_usage(compiler, oracles, directory):
+    put(directory / "globals.d.ts", GLOBALS)
+    put(directory / "tsconfig.json", json.dumps({
+        "compilerOptions": {"noLib": True, "noUnusedParameters": True},
+        "files": ["globals.d.ts", "source.ts"],
+    }))
+    put(directory / "source.ts", """\
+type Shadow<T, U> = T extends { value: infer U } ? U : 0;
+type Unused<T> = T extends { value: infer R } ? 1 : 0;
+type Kept<T, U> = T extends { value: infer R } ? R : U;
+type Ignored<T> = T extends { value: infer _R } ? 1 : 0;
+const shadow: Shadow<string, number> = 0;
+const unused: Unused<string> = 0;
+const kept: Kept<string, number> = 0;
+const ignored: Ignored<string> = 0;
+""")
+    native = run(compiler, directory, "-p", ".", *FLAGS)
+    for oracle in oracles:
+        compare(native, run(oracle, directory, "-p", ".", *FLAGS), 2)
+    assert DIAGNOSTIC.findall(native.stdout) == [
+        "source.ts(1,16): error TS6196",
+        "source.ts(2,43): error TS6196",
+    ]
+
+
 def check_strictness_overrides(compiler, oracles, directory):
     libraries = directory / "libraries"
     put(libraries / "lib.es5.d.ts", GLOBALS)
@@ -444,6 +469,7 @@ def main():
         assert skipped.returncode == 0 and skipped.stdout == skipped.stderr == "", skipped
 
         check_declaration_policy(compiler, oracles, root / "declaration-policy")
+        check_conditional_infer_usage(compiler, oracles, root / "conditional-infer-usage")
         check_strictness_overrides(compiler, oracles, root / "strictness-overrides")
         check_unused_options(compiler, oracles, root / "unused-options")
 

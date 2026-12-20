@@ -16,6 +16,7 @@
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
 mod classes;
+mod conditionals;
 mod unused;
 
 pub use unused::{
@@ -25,6 +26,7 @@ pub use unused::{
 mod signatures;
 
 use signatures::{ObjectSignatures, NO_SIGNATURES};
+use conditionals::Conditionals;
 
 use crate::binder::{
     ambient_declaration, callable_expression_head, declaration_head, hash_bytes, is_callable_expression, is_callable_scope,
@@ -128,6 +130,7 @@ const STRUCT_KEYOF: u8 = 11;
 const STRUCT_INDEXED_ACCESS: u8 = 12;
 const STRUCT_CLASS_VALUE: u8 = 13;
 const STRUCT_CALLABLE_RECEIVER: u8 = 14;
+const STRUCT_CONDITIONAL: u8 = 15;
 const METHOD_CALLABLE: u32 = 1 << 31;
 const REST_PARAMETER: u32 = 1 << 30;
 const OPTIONAL_PARAMETER_SHIFT: u32 = 16;
@@ -740,6 +743,8 @@ fn is_type_node_kind(kind: u16) -> bool {
         || kind == NODE_PARENTHESIZED_TYPE
         || kind == NODE_FUNCTION_TYPE
         || kind == NODE_CONSTRUCTOR_TYPE
+        || kind == parser::NODE_CONDITIONAL_TYPE
+        || kind == parser::NODE_INFER_TYPE
         || kind == NODE_LITERAL_TYPE
         || kind == NODE_THIS_TYPE
         || kind == Kind::StringKeyword as u16
@@ -1707,6 +1712,7 @@ struct Checker<'a> {
     type_slots: Vec<u32>,
     type_slot_count: usize,
     bindings: Vec<TypeBinding>,
+    conditionals: Conditionals,
     instance_args: Vec<u32>,
     has_generic_clauses: bool,
     has_indexed_types: bool,
@@ -1829,6 +1835,7 @@ impl<'a> Checker<'a> {
             type_slots: Vec::new(),
             type_slot_count: 0,
             bindings: Vec::new(),
+            conditionals: Conditionals::default(),
             instance_args: Vec::new(),
             has_generic_clauses: false,
             has_indexed_types: false,
@@ -4184,6 +4191,9 @@ impl<'a> Checker<'a> {
         if source == TY_ANY {
             return target != TY_NEVER;
         }
+        if self.check_conditional_relation(target, source) {
+            return false;
+        }
         if let Some((start, end)) = self.union_range(source) {
             let mut i = start;
             while i < end {
@@ -5293,6 +5303,9 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos, reason: "generic substitution depth exceeded" });
         }
         let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        if slot.kind == STRUCT_CONDITIONAL {
+            return self.substitute_conditional(ty, start, pos, depth);
+        }
         if slot.kind == STRUCT_TYPE_PARAMETER {
             let mut i = start;
             while i < self.bindings.len() {
@@ -5577,6 +5590,8 @@ impl<'a> Checker<'a> {
         if object == TY_ERROR || key == TY_ERROR {
             return Ok(TY_ERROR);
         }
+        self.require_reduced_conditional(object, pos)?;
+        self.require_reduced_conditional(key, key_pos)?;
         if is_nullish(key) {
             self.error_at(key_pos, DIAG_CANNOT_USE_AS_INDEX);
             return Ok(TY_ERROR);
@@ -5727,6 +5742,7 @@ impl<'a> Checker<'a> {
         if depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "keyof nesting depth exceeded" });
         }
+        self.require_reduced_conditional(ty, pos)?;
         if ty == TY_ANY || ty == TY_NEVER {
             return Ok(self.property_key_type());
         }
@@ -5812,6 +5828,12 @@ impl<'a> Checker<'a> {
     fn resolve_type_node(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
+        if k == parser::NODE_CONDITIONAL_TYPE {
+            return self.resolve_conditional_type(id);
+        }
+        if k == parser::NODE_INFER_TYPE {
+            return self.resolve_infer_type(id);
+        }
         if k == NODE_THIS_TYPE {
             if self.interface_member {
                 return Err(CheckError { pos: n.data, reason: "polymorphic this outside a direct method return" });
@@ -5936,6 +5958,10 @@ impl<'a> Checker<'a> {
                 i -= 1;
                 let (name, ty) = self.method_params[i];
                 if self.node_bytes(name) == name_bytes {
+                    if (self.opts.no_unused_locals || self.opts.no_unused_parameters) && self.is_conditional_capture(ty) {
+                        let decl = self.struct_types[(ty - TY_STRUCT_BASE) as usize].table_offset;
+                        self.conditionals.references.push((name_id, decl));
+                    }
                     if name_node.next_sibling != NONE {
                         self.error_at(name_node.data, DIAG_TYPE_NOT_GENERIC);
                         return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
@@ -6196,6 +6222,14 @@ impl<'a> Checker<'a> {
             TY_ANY
         };
         if declaration.rest != NONE {
+            if self.is_conditional_capture(typed) {
+                return Err(CheckError { pos, reason: "conditional capture of a rest tuple" });
+            }
+            if typed == TY_NEVER && self.conditionals.never_pattern_rests.contains(&declaration.rest) {
+                // In an extends pattern the never element permits matching an
+                // arbitrary parameter list through contravariance.
+                return Ok((TY_NEVER, TY_NEVER));
+            }
             if self.has_generic_clauses && self.is_type_parameter(typed) {
                 return Err(CheckError { pos, reason: "type parameter rest type" });
             }
@@ -7317,6 +7351,9 @@ impl<'a> Checker<'a> {
             return Ok(cur_ty);
         }
         if cur_ty == TY_RESOLVING {
+            if self.conditionals.resolving != 0 && self.bound.symbols[sym_id as usize].flags & SYMBOL_TYPE_ALIAS != 0 {
+                return Err(CheckError { pos: self.bound.symbols[sym_id as usize].name_start, reason: "recursive conditional type alias" });
+            }
             if self.bound.symbols[sym_id as usize].flags & SYMBOL_ENUM != 0 {
                 return Err(CheckError { pos: self.bound.symbols[sym_id as usize].name_start, reason: "forward or circular enum initializer" });
             }
@@ -8667,6 +8704,7 @@ impl<'a> Checker<'a> {
             });
         };
 
+        self.require_reduced_conditional(callee_ty, outer_callee_pos)?;
         let result = if fn_id != NONE {
             let fid = fn_id as usize;
             if self.functions[fid].default_state != 0 {
@@ -8795,7 +8833,7 @@ impl<'a> Checker<'a> {
             }
         };
         self.direct_self_call = save_direct_self;
-        Ok(result)
+        self.require_reduced_conditional(result, outer_callee_pos)
     }
 
     fn matching_binding(&self, parameter: u32, start: usize) -> Option<usize> {
@@ -8818,11 +8856,27 @@ impl<'a> Checker<'a> {
                 let old = self.bindings[i].argument;
                 if old == TY_UNRESOLVED {
                     self.bindings[i].argument = actual;
+                } else if old != actual && self.conditionals.matching.is_some() {
+                    self.conditionals.inference_error = self.conditionals.matching.map(|pos| {
+                        CheckError { pos, reason: "multiple candidates for a conditional inference parameter" }
+                    });
                 } else if merge && old != actual && self.operator_family(old) == self.literal_base(actual) {
                     self.bindings[i].argument = self.union_of(old, actual);
                 }
             }
             return;
+        }
+        if let Some(pos) = self.conditionals.matching {
+            let pattern_union = self.union_range(pattern);
+            let optional_capture = pattern_union.is_some_and(|(first, end)| {
+                end == first + 2 && self.type_list[first] == TY_UNDEFINED
+                    && self.matching_binding(self.type_list[first + 1], start).is_some()
+            });
+            let unsupported_union = !optional_capture && (pattern_union.is_some() || self.union_range(actual).is_some());
+            if unsupported_union || self.overload_slot(self.call_target(actual)).is_some() {
+                self.conditionals.inference_error = Some(CheckError { pos, reason: "conditional inference through a union or overload" });
+                return;
+            }
         }
         let signatures = self.object_signatures(pattern);
         if signatures.call != NONE {
@@ -8866,6 +8920,13 @@ impl<'a> Checker<'a> {
         }
         if let Some(p) = self.callable_type(pattern) {
             if let Some(a) = self.callable_type(self.call_target(actual)) {
+                if self.conditionals.matching.is_some() {
+                    let wanted = self.signature_receiver(p);
+                    let offered = self.signature_receiver(a);
+                    if wanted != TY_UNRESOLVED && offered != TY_UNRESOLVED {
+                        self.infer_type_argument(wanted, offered, start, depth + 1, merge);
+                    }
+                }
                 self.infer_type_argument(p.type_sym_id, a.type_sym_id, start, depth + 1, merge);
                 let from = p.table_mask & CALLABLE_TYPE_COUNT_MASK;
                 let got = a.table_mask & CALLABLE_TYPE_COUNT_MASK;
@@ -11628,7 +11689,7 @@ impl<'a> Checker<'a> {
             if ty == TY_FUNCTION {
                 return self.function_value(sym_id);
             }
-            return Ok(ty);
+            return self.require_reduced_conditional(ty, n.data);
         }
         if k == NODE_CALL_EXPRESSION {
             return self.check_call(id, TY_UNRESOLVED);
@@ -11658,10 +11719,12 @@ impl<'a> Checker<'a> {
             return self.check_array_literal(id, TY_UNRESOLVED);
         }
         if k == NODE_PROPERTY_ACCESS_EXPRESSION {
-            return self.check_property_access(id);
+            let ty = self.check_property_access(id)?;
+            return self.require_reduced_conditional(ty, n.data);
         }
         if k == NODE_ELEMENT_ACCESS_EXPRESSION {
-            return self.check_element_access(id);
+            let ty = self.check_element_access(id)?;
+            return self.require_reduced_conditional(ty, n.data);
         }
         if k == NODE_PREFIX_UNARY_EXPRESSION {
             let op_kind = n.flags;
@@ -13510,7 +13573,7 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn run(mut self) -> Result<CheckedProgram, CheckError> {
+    fn run(mut self, source: &str) -> Result<CheckedProgram, CheckError> {
         self.ingest_bind_diagnostics()?;
         if self.ast.root == NONE {
             return Ok(CheckedProgram {
@@ -13554,6 +13617,15 @@ impl<'a> Checker<'a> {
                 fi += 1;
             }
         }
+        if let Some(error) = self.conditionals.relation_error {
+            return Err(error);
+        }
+        if self.opts.no_unused_locals || self.opts.no_unused_parameters {
+            self.conditionals.declarations.sort_unstable();
+            self.conditionals.references.sort_unstable();
+            unused::check(source, self.ast, self.bound, self.opts, &self.conditionals.declarations,
+                &self.conditionals.references, &mut self.diagnostics);
+        }
         Ok(CheckedProgram {
             sym_types: self.sym_types,
             sym_fn_id: self.sym_fn_id,
@@ -13596,9 +13668,5 @@ pub fn check(
     if let Some(unsupported) = ast.unsupported_type_semantics {
         return Err(CheckError { pos: unsupported.pos, reason: unsupported.reason });
     }
-    let mut checked = Checker::new(source, ast, bound, opts).run()?;
-    if opts.no_unused_locals || opts.no_unused_parameters {
-        unused::check(source, ast, bound, opts, &mut checked.diagnostics);
-    }
-    Ok(checked)
+    Checker::new(source, ast, bound, opts).run(source)
 }

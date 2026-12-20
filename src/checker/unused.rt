@@ -11,7 +11,7 @@ use crate::parser::{
     NODE_CALL_SIGNATURE, NODE_CLASS_DECLARATION, NODE_CONSTRUCTOR_TYPE, NODE_CONSTRUCT_SIGNATURE,
     NODE_CONTINUE_STATEMENT, NODE_CONSTRUCTOR, NODE_ENUM_DECLARATION, NODE_ENUM_MEMBER, NODE_FOR_IN_STATEMENT,
     NODE_FOR_OF_STATEMENT, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_EXPRESSION, NODE_FUNCTION_TYPE,
-    NODE_GET_ACCESSOR, NODE_INTERFACE_DECLARATION, NODE_LABELED_STATEMENT, NODE_METHOD_DECLARATION,
+    NODE_GET_ACCESSOR, NODE_INFER_TYPE, NODE_INTERFACE_DECLARATION, NODE_LABELED_STATEMENT, NODE_METHOD_DECLARATION,
     NODE_METHOD_SIGNATURE, NODE_MODULE_DECLARATION, NODE_NON_NULL_EXPRESSION,
     NODE_OBJECT_BINDING_PATTERN, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_DECLARATION,
@@ -56,6 +56,9 @@ struct Usage<'a> {
     uses: Vec<u8>,
     signature_params: Vec<(u32, &'a [u8], u32)>,
     signature_uses: Vec<bool>,
+    infer_declarations: &'a [u32],
+    infer_references: &'a [(u32, u32)],
+    referenced_infers: Vec<u32>,
     binding_usage: Vec<u8>,
     parameter_triggers: Vec<bool>,
     last_child: Vec<u32>,
@@ -68,12 +71,16 @@ pub fn check(
     ast: &Ast,
     bound: &BoundProgram,
     options: CheckOptions,
+    infer_declarations: &[u32],
+    infer_references: &[(u32, u32)],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
     if ast.root == NONE {
         return;
     }
     let empty = Context { parent: NONE, scope: NONE, signature: NONE, ambient: false };
+    let mut referenced_infers: Vec<u32> = infer_references.iter().map(|&(_, declaration)| declaration).collect();
+    referenced_infers.sort_unstable();
     let mut usage = Usage {
         bytes: source.as_bytes(),
         ast,
@@ -84,6 +91,9 @@ pub fn check(
         uses: vec![0; bound.symbols.len()],
         signature_params: Vec::new(),
         signature_uses: Vec::new(),
+        infer_declarations,
+        infer_references,
+        referenced_infers,
         binding_usage: vec![0; ast.nodes.len()],
         parameter_triggers: vec![false; ast.nodes.len()],
         last_child: vec![NONE; ast.nodes.len()],
@@ -300,6 +310,9 @@ impl<'a> Usage<'a> {
         }
         let name = self.name(id);
         if meaning == SYMBOL_TYPE {
+            if self.infer_references.binary_search_by_key(&id, |reference| reference.0).is_ok() {
+                return None;
+            }
             let mut scope = context.signature;
             while scope != NONE {
                 if let Ok(index) = self.signature_params.binary_search_by(|key|
@@ -389,7 +402,17 @@ impl<'a> Usage<'a> {
                 self.report_declaration(id, diagnostics);
             }
             if self.options.no_unused_parameters && !self.context[id as usize].ambient {
-                self.report_type_parameters(id, diagnostics);
+                if n.kind == NODE_INFER_TYPE {
+                    let decl = n.first_child;
+                    let name = self.ast.node(decl).first_child;
+                    if self.infer_declarations.binary_search(&decl).is_ok()
+                        && self.referenced_infers.binary_search(&decl).is_err() && !self.name(name).starts_with(b"_")
+                    {
+                        diagnostics.push(CheckDiagnostic { pos: self.ast.node(name).data, code: DIAG_UNUSED_TYPE });
+                    }
+                } else {
+                    self.report_type_parameters(id, diagnostics);
+                }
             }
         }
     }
