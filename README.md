@@ -7,10 +7,10 @@ use Microsoft's TypeScript 7.1.2 compiler as an independent reference.
 
 ## Current scope
 
-The compiler lives in [src/main.rt](src/main.rt), [src/checker.rt](src/checker.rt),
-[src/binder.rt](src/binder.rt), [src/parser.rt](src/parser.rt) and
-[src/scanner.rt](src/scanner.rt), using Rattle's Rust dialect with no TypeScript
-runtime dependency:
+The compiler lives in [src/main.rt](src/main.rt), [src/emitter.rt](src/emitter.rt),
+[src/checker.rt](src/checker.rt), [src/binder.rt](src/binder.rt),
+[src/parser.rt](src/parser.rt) and [src/scanner.rt](src/scanner.rt), using
+Rattle's Rust dialect with no TypeScript runtime dependency:
 
 - `src/scanner.rt` is a bounded ASCII port of upstream `tsrs`'s plain scanner.
 - `src/parser.rt` is a compact flat-arena recursive-descent / precedence-climbing
@@ -20,69 +20,124 @@ runtime dependency:
 - `src/checker.rt` is a compact flat-array port of core `tsrs_checker` built
   directly atop `src/parser.rt` and `src/binder.rt`, reusing bound scopes and
   declaration identities with no re-binding or JS serialization.
-- `src/main.rt` runs `parser::parse`, `binder::bind`, and `checker::check`
-  before a pure JavaScript emitter pass (no duplicate semantic pass or separate
-  `lex()`), and dispatches the `--check`, `--check-time`, `--bind`,
+- `src/emitter.rt` is a writer-based native JavaScript emitter and printer port
+  of core `tsrs_printer`/`tsrs_transformers` built directly atop `src/parser.rt`
+  (single pre-sized `String` buffer, type erasure, strict prologue, comment
+  preservation, and LF normalization).
+- `src/main.rt` runs `parser::parse`, `binder::bind`, `checker::check`, and
+  `emitter::emit` (no duplicate semantic pass or separate `lex()`), and
+  dispatches the `--emit`, `--emit-time`, `--check`, `--check-time`, `--bind`,
   `--bind-time`, `--parse`, and scanner CLI modes.
 
 ### Compiler mode (`build/rts FILE.ts`)
 
 Run `build/rts path.ts` (or `build/rts-o3 path.ts`) on a trusted local fixture
 (single-argument mode requires a `.ts` suffix). JavaScript goes to stdout.
-Semantic errors go to stderr as `line:column TSnumber` and exit with status 2
-after emission. Success returns 0. Unsupported syntax or a CLI error returns 1
-with no JavaScript.
+Semantic errors go to stderr as `line:column TSnumber` (1-based, sorted and
+deduplicated) and exit with status 2 after emission. Success returns 0. Syntax
+errors, unsupported constructs, or invalid CLI return 1 with empty stdout and
+non-empty stderr.
 
 Supported compiler checking and emit subset:
 
-- Single initialized `const`, `let` and `var` declarations with optional
-  `number`, `boolean` or `string` types.
-- Named functions with a single `return` statement (no newline after `return`),
-  primitive parameters (optional annotations; trailing commas allowed),
-  inferred or annotated return types (including forward calls to unannotated
-  single-return functions), direct self-calls returning `never`, circular
-  unannotated return chains (`TS7023`), nested calls (trailing commas allowed),
-  and primitive expressions.
-- Simple decimal numbers (no leading zero, no leading/trailing dot, no
-  separators, exponents, radix prefixes or `n` suffix), unescaped printable
-  ASCII strings, booleans, grouping, prefix `! - +`, arithmetic (`+ - * / %`),
-  comparisons (`< <= > >= == != === !==`), and string concatenation.
-- ES2026 `Error.isError(value)` calls, including arity and boolean result checks.
-- Line comments (`//`), block comments (`/* ... */`), leading `#!` shebangs,
-  semicolons, and ASI as handled by the scanner and parser.
+- Single or multi-declarator `const`, `let`, and `var` declarations (initialized
+  and uninitialized, with `TS1155`/`TS2454` checks) with optional `number`,
+  `boolean`, `string`, `void`, `any`, `never`, or `unknown` annotations.
+- Named functions (including multi-statement bodies, locals, nested functions,
+  empty bodies, bare or expression `return`, and trailing commas in parameters
+  and calls), inferred or annotated return types (including forward calls to
+  unannotated functions), direct self-calls returning `never`, and circular
+  unannotated return chains (`TS7023`).
+- Nested lexical `Block` statements (with block shadowing and `var` hoisting)
+  and empty statements (`;`).
+- Numeric literals (decimal, fractional, exponent, `0x`/`0b`/`0o`, and `_`
+  separators), printable ASCII strings (including standard, `\x`, `\u`, and
+  `\u{...}` escapes; raw non-ASCII bytes inside strings are rejected),
+  `true`/`false`/`null`/`undefined`, grouping, prefix `! - + ~` (with
+  `TS1345` for `!` on `void`), binary `||`, `??`, `&&`, `|`, `^`, `&`, `==`,
+  `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<<`, `>>`, `>>>`, `+`, `-`, `*`,
+  `/`, `%`, and `**`, identifier and ES2026 `Error.isError(value)` calls
+  (including parenthesized call targets such as `(f)(x)` and `(Error.isError)(x)`,
+  with `TS2571` for parenthesized `unknown` callees and `TS18046` otherwise).
+- Formatting and trivia: `"use strict";` prologue (preserving leading `#!`
+  shebang before `"use strict";` and preserving existing `'use strict'` /
+  `"use strict"` directives plus comments before them), type erasure preserving
+  comments before `:` and after type end, leading/trailing/inline/detached
+  comments with multi-line block comment re-indentation and LF normalization,
+  single- vs multi-line function and block formatting (keeping single-line
+  bodies containing comment-like strings such as `"//"` or `"/*"` on one line,
+  dropping same-line opening-brace trailing comments on function bodies while
+  keeping them on standalone blocks), `+ +` / `- -` separation to avoid
+  accidental `++`/`--`, and exact `Error /* c1 */. /* c2 */isError(...)` dot
+  spacing.
 
-**Checker, binder, parser, and scanner support are broader than normal JS
-emission.** Compiler mode runs `binder::bind` and `checker::check` on the parsed
-AST before emitting JavaScript, resolves lookups through the bound per-scope
-tables, and emits selected binder diagnostics directly as semantic errors (exit
+Selected binder diagnostics are emitted directly as semantic errors (exit
 status 2 after JavaScript emission, matching `tsc 7.1.2`):
 
-- Simple top-level duplicate `let`/`const` declarations and `let` followed by
-  `var` (`TS2451`, first declaration's type wins for downstream checks).
+- Simple duplicate `let`/`const` declarations and `let` followed by `var`
+  (`TS2451`, first declaration's type wins for downstream checks).
 - `var` followed by `let` and duplicate function parameters (`TS2300`, first
   parameter's type wins in the body; positional call checking and `TS7006`
   still apply; repeated `(line, column, code)` diagnostics are deduplicated).
 
-Other bind diagnostics and merges remain explicitly rejected as `unsupported`
-with exit status 1 and no partial JavaScript in normal compiler mode: strict-mode
+**Normal compiler mode still gates several checker/parser constructs** as
+`unsupported` with exit status 1 and no partial JavaScript: strict-mode
 `eval`/`arguments` names (`TS1100`, where `tsc` also reports lib conflicts),
-merged `var` declarations (`var`+`var`, `TS2403`), duplicate `function`
-implementations (`TS2393`), and `function` conflicting with `var`/`let`/`const`
-in either order. Constructs parsed into the AST or tokenized outside the
-compiler emit subset (such as nested blocks, multi-statement function bodies,
-extra binary operators like `**`, shifts, bitwise or logical operators, prefix
-`~`, `null`, `TypeReference` annotations, additional keyword types beyond
-`number`/`boolean`/`string`, empty statements, multi-declarator lists,
-uninitialized variable declarations, bare `return`, general property access, and
-tokens outside the parser grammar) are likewise rejected as `unsupported` with
-exit status 1 and no partial JavaScript. Forward calls to unannotated
-single-return functions and bare/parenthesized direct self-recursion are
-supported (no return annotation required); non-trivial unannotated return cycles
-report `TS7023` on every participating frame and resolve to `any`. TsRT has no
-standard library (only a minimal `Error.isError` hook), no general control-flow
-narrowing, no union or full literal types (only direct-literal disjoint
-equality checks for `TS2367`), no syntax error recovery, and no general
-formatter. Only use trusted test files.
+merged `var` declarations (`var`+`var`, `TS2403`, still gated by
+`reject_merged_vars: true`), duplicate `function` implementations (`TS2393`),
+`function` conflicting with `var`/`let`/`const` in either order, keyword type
+annotations beyond `number`/`boolean`/`string`/`void`/`any`/`never`/`unknown`
+(`undefined`, `bigint`, `symbol`, `object` under `allow_extended_types: false`,
+and `null` which the parser does not emit), `TypeReference` annotations,
+general property access beyond `Error.isError`, non-identifier/non-`Error.isError`
+(and non-parenthesized forms thereof) call targets, raw non-ASCII Unicode bytes
+inside string literals, legacy octal (`010`) and leading-zero decimal (`08`)
+literals, union return types, and mixed-type logical expressions
+(`&&`/`||`/`??`).
+Malformed numeric exponents/radix literals (`1e`, `1e+`, `0x`, `0b`, `0o`) and
+invalid `\x`/`\u`/`\u{...}` string escapes are flagged by the scanner and
+rejected unrecovered by the parser (exit status 1, empty stdout) rather than
+emitting `tsc`'s recoverable `TS1124`/`TS1125`/`TS1177`/`TS1178`/`TS1198`/`TS1199`
+diagnostics with exit status 2. TsRT has no standard library (only the minimal
+`Error.isError` hook), no general control-flow narrowing, no union or full
+literal types (only direct-literal disjoint equality checks for `TS2367`), and
+no syntax error recovery. Only use trusted test files.
+
+### Emitter CLI (`build/rts --emit FILE.ts REPEATS` / `--emit-time`)
+
+The binary exposes emitter modes using `src/emitter.rt` after `parser::parse`,
+`binder::bind`, and `checker::check` (matching the upstream driver contract):
+
+```sh
+build/rts FILE.ts                      # one-shot compile, print exact JS bytes to stdout
+build/rts --emit FILE.ts 0             # same output and exit codes as single-argument mode
+build/rts --emit FILE.ts REPEATS       # REPEATS >= 1: read once, run REPEATS fresh
+                                       # parse + bind + check + emit + checksum + teardown
+                                       # iterations (no timer calls), print:
+                                       # "<total_js_bytes> <wrapping_u64_checksum>"
+build/rts --emit-time FILE.ts REPEATS  # REPEATS >= 1 only; same stdout as --emit, times only
+                                       # emitter::emit per iteration with std::time::Instant
+                                       # (CLOCK_MONOTONIC) and prints "emit_ns <total>" on
+                                       # stderr on success only
+```
+
+Positive `REPEATS` seeds `checksum = 0u64` once and accumulates
+`checksum = checksum.wrapping_mul(31).wrapping_add(byte as u64)` for every
+unsigned byte in exact output order continuously across iterations. On semantic
+or binder errors, one-shot and `--emit ... 0` emit JS on stdout plus sorted
+deduplicated `line:column TS<code>\n` on stderr and exit `2`; for `REPEATS >= 1`,
+both `--emit` and `--emit-time` stop and exit `2` with empty stdout, the same
+diagnostics on stderr, and no `emit_ns`. On syntax errors, unsupported
+constructs, or invalid CLI (including `--emit-time` with `REPEATS = 0`), all
+emitter modes exit `1` with empty stdout and non-empty stderr (no `emit_ns`).
+
+Use `./bench/build-tsrs-emitter.sh --fetch` on a fresh checkout to prefetch
+locked dependencies and build the upstream reference driver (`build/tsrs-emit`;
+plain `./bench/build-tsrs-emitter.sh` runs offline thereafter). See
+[bench/EMITTER.md](bench/EMITTER.md) for the emitter differential harness,
+corpus, and measurements, and [tests/README.md](tests/README.md) for the sparse
+upstream TypeScript 7.1.2 comparison (`tests/conformance.py`). No performance
+conclusions are reported here.
 
 ### Checker CLI (`build/rts --check FILE.ts REPEATS` / `--check-time`)
 
@@ -226,13 +281,17 @@ corpus, differential runner and measurement methodology.
 ## TSRS port and attribution
 
 [src/scanner.rt](src/scanner.rt), [src/parser.rt](src/parser.rt),
-[src/binder.rt](src/binder.rt), and [src/checker.rt](src/checker.rt) are adapted
-from [oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
+[src/binder.rt](src/binder.rt), [src/checker.rt](src/checker.rt), and
+[src/emitter.rt](src/emitter.rt) are adapted from
+[oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
 [`9551cbe0ec390411cd563b46068ea008ab336dfb`](https://github.com/oxc-project/tsrs/tree/9551cbe0ec390411cd563b46068ea008ab336dfb)
 (`crates/tsrs_scanner/src/scanner.rs`,
 `crates/tsrs_parser/src/parser_{1,2,3}.rs`,
 `crates/tsrs_binder/src/binder.rs`,
 `crates/tsrs_checker/src/{checker_02.rs,checker_03.rs,checker_04.rs,checker_06.rs,checker_10.rs}`,
+`crates/tsrs_printer/src/{textwriter.rs,printer_1.rs,printer_2.rs,printer_3.rs}`,
+`crates/tsrs_transformers/src/tstransforms/typeeraser.rs`,
+`crates/tsrs_transformers/src/estransforms/usestrict.rs`,
 `crates/tsrs_diagnostics/src/generated.rs`, and
 `crates/tsrs_ast/src/{kind.rs,precedence.rs,generated.rs,symbolflags.rs}`,
 Apache-2.0). Upstream license and notices are kept in
@@ -264,7 +323,8 @@ Ported core script checker (`src/checker.rt`):
   bodies, nested lexical blocks, shadowing, `var` hoisting, `var` merging
   (`TS2403`), duplicate functions (`TS2393`), uninitialized `const` (`TS1155`)
   and reads (`TS2454`), `TS1100` strict-mode names, and `null`/`undefined`
-  values. Normal JS emission stays narrower as described above.
+  values. Normal JS emission still gates those conflicts and `undefined`/`null`
+  type annotations as described above.
 
 Limitations relative to TSRS:
 
@@ -277,10 +337,15 @@ Limitations relative to TSRS:
   families for observation; only direct-literal `==`/`!=`/`===`/`!==` checks
   compare literal values). Union return types and mixed-type logical
   expressions (`&&`/`||`/`??`) fail explicitly as `unsupported` (exit status 1).
-- Normal compiler mode keeps a narrower JS emit subset (rejecting nested blocks,
-  multi-statement function bodies, multi-declarators, uninitialized variables,
-  merged `var`, duplicate functions, `TS1100`, extra keyword types, `~`, and
-  extended binary operators as `unsupported`).
+- Normal compiler mode sets `reject_extended_syntax: false` (enabling
+  multi-statement function bodies, nested blocks, multi-declarators,
+  uninitialized variables, empty statements, `null`/`undefined`, `~`, and
+  extended binary operators) and accepts `void`/`any`/`never`/`unknown`
+  annotations plus parenthesized identifier/`Error.isError` call targets (with
+  `TS1345` and `TS2571`), while keeping `allow_extended_types: false`
+  (rejecting `undefined`/`null` type annotations) and rejecting merged `var`
+  (`reject_merged_vars: true`), duplicate functions, `function`/variable
+  conflicts, and `TS1100` as `unsupported`.
 
 ### Binder scope and limitations
 
@@ -315,12 +380,12 @@ Limitations relative to TSRS:
 - TSRS performs substantially more work per bind (CFG nodes, parent pointers,
   full AST/symbol metadata, module/export/member tables, and expression-subtree
   checks), so binder comparisons cover only the matched script subset.
-- Compiler mode remains narrower than the binder: nested blocks, multi-declarator
-  lists, uninitialized variables, `eval`/`arguments` (`TS1100`), merged `var`
-  and `function` redeclarations, and `function`/variable conflicts are rejected
-  as `unsupported` rather than compiled. Simple top-level `let`/`const`/`var`
-  conflicts (`TS2451`/`TS2300`) and duplicate parameters (`TS2300`) are emitted
-  as semantic errors (exit status 2) after JS output.
+- Compiler mode remains narrower than the binder for conflicts:
+  `eval`/`arguments` (`TS1100`), merged `var` and `function` redeclarations,
+  and `function`/variable conflicts are rejected as `unsupported` rather than
+  compiled. Simple `let`/`const`/`var` conflicts (`TS2451`/`TS2300`) and
+  duplicate parameters (`TS2300`) are emitted as semantic errors (exit status 2)
+  after JS output.
 
 ### Parser scope and limitations
 
@@ -344,8 +409,9 @@ Ported core grammar (`src/parser.rt`):
   keywords), numeric/string literals, and `true`/`false`/`null`.
 - Trivia/ASI: comments, whitespace, line breaks, semicolons, and ASI matching
   TSRS `can_parse_semicolon()`. Rejects unparenthesized prefix unary on the left
-  of `**`, unterminated strings, `++`/`--`, and syntax outside the subset with
-  no error-recovery swallowing.
+  of `**`, unterminated strings, incomplete exponent/radix literals (`1e`,
+  `1e+`, `0x`, `0b`, `0o`), invalid `\x`/`\u`/`\u{...}` string escapes,
+  `++`/`--`, and syntax outside the subset with no error-recovery swallowing.
 
 Limitations relative to TSRS:
 
@@ -377,12 +443,13 @@ Ported scope (plain `scan`, `skip_trivia = true`, `Standard` variant):
   (called only by the parser, not scanner bench mode); lazy line/column helper.
 
 Explicit scanner limits: returns `ScanError` (`unsupported`) for non-ASCII
-bytes outside comments (other than U+2028/U+2029 line breaks), template
-literals (`` ` ``), Unicode identifier escapes (`\`), unterminated `/* ... */`
-comments, lone `#`, `#!` after byte 0, invalid/control ASCII bytes, and sources
-larger than `u32::MAX` bytes. Omits cooked values, JSX/JSDoc/regex rescanning,
-conflict markers, `@ts-*` directives, `mark`/`rewind`, remaining `re_scan_*` /
-`skip_trivia_ex` helpers, and SIMD scanning.
+bytes outside comments (other than U+2028/U+2029 line breaks, including raw
+Unicode bytes inside string literals), template literals (`` ` ``), Unicode
+identifier escapes (`\`), unterminated `/* ... */` comments, lone `#`, `#!`
+after byte 0, invalid/control ASCII bytes, and sources larger than `u32::MAX`
+bytes. Omits cooked values, JSX/JSDoc/regex rescanning, conflict markers,
+`@ts-*` directives, `mark`/`rewind`, remaining `re_scan_*` / `skip_trivia_ex`
+helpers, and SIMD scanning.
 
 ## Build and tests
 
@@ -395,19 +462,22 @@ and a space-free checkout path.
 `scripts/build.sh` fetches the pinned Rattle revision, builds AnTT with the
 upstream nightly and musl target, and runs the stage 0 compiler to produce
 `build/rts`. Allow substantial time and disk space (cached under `.tools/`).
-Once an `-O3`-capable Rattle compiler is available under `.tools/rattle`,
-`scripts/build-o3.sh` builds `build/rts-o3` at whole-program `-O3`:
+Once an `-O3`-capable Rattle compiler is available under `.tools/rattle` (for
+example `stage5` / `stage5-installed`), `scripts/build-o3.sh` builds
+`build/rts-o3` with `--unproved -O3 --whole-program --no-fallback`:
 
 ```sh
 ./scripts/build.sh
 THREADS=2 ./scripts/build-o3.sh
 ./build/rts-o3 tests/fixtures/functions.ts
-./build/rts-o3 bench/checker-corpus/valid/recursion_and_forward_chain.ts
-./build/rts-o3 bench/checker-corpus/errors/cycles_and_nested_calls.errors.ts
+./build/rts-o3 --emit tests/fixtures/functions.ts 0
+./build/rts-o3 --emit tests/fixtures/functions.ts 1
+./build/rts-o3 --emit-time tests/fixtures/functions.ts 1
+./build/rts-o3 bench/emitter-corpus/valid/printer_edge_cases.ts
+./build/rts-o3 bench/emitter-corpus/valid/nested_scopes_and_shadowing.ts
+./build/rts-o3 bench/emitter-corpus/errors/deleted_comment_redecl.errors.ts
 ./build/rts-o3 --check tests/fixtures/functions.ts 0
 ./build/rts-o3 --check-time tests/fixtures/functions.ts 1
-./build/rts-o3 --check bench/checker-corpus/valid/recursion_and_forward_chain.ts 0
-./build/rts-o3 --check bench/checker-corpus/errors/cycles_and_nested_calls.errors.ts 0
 ./build/rts-o3 --bind tests/fixtures/functions.ts 0
 ./build/rts-o3 --bind-time tests/fixtures/functions.ts 1
 ./build/rts-o3 --parse tests/fixtures/primitives.ts 0
@@ -422,9 +492,11 @@ THREADS=2 ./scripts/build-o3.sh
 python3 tests/differential.py --compiler build/rts-o3
 python3 tests/test_comments.py
 python3 tests/test_keywords.py
+python3 tests/test_literals.py
 python3 bench/bench_parser.py --diff-only
 python3 bench/bench_binder.py --diff-only --verify-tsc --bind-time
 python3 bench/bench_checker.py --diff-only --verify-tsc --check-time
+python3 bench/bench_emitter.py --diff-only --emit-time
 ```
 
 `scripts/test-host.sh` stages `src/*.rt` as `.rs` (stripping
