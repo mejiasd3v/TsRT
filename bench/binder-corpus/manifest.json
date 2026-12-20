@@ -52,5 +52,43 @@
     "let_arguments.ts": { "binder_codes": ["TS1100"], "binder_diags": ["TS1100 4 9"], "tsc_codes": ["TS1100"], "note": "strict-mode arguments check in binder" },
     "fn_eval.ts": { "binder_codes": ["TS1100"], "binder_diags": ["TS1100 9 4"], "tsc_codes": ["TS1100"], "note": "strict-mode function name check in binder" },
     "param_arguments.ts": { "binder_codes": ["TS1100"], "binder_diags": ["TS1100 11 9"], "tsc_codes": ["TS1100"], "note": "strict-mode parameter name check in binder" }
+  },
+  "fixture_conflicts": {
+    "duplicate_params.errors.ts": {
+      "binder_codes": ["TS2300"],
+      "binder_diags": [
+        "TS2300 14 1",
+        "TS2300 25 1",
+        "TS2300 75 1",
+        "TS2300 78 1",
+        "TS2300 110 1",
+        "TS2300 121 1",
+        "TS2300 193 1",
+        "TS2300 204 1",
+        "TS2300 193 1",
+        "TS2300 215 1"
+      ],
+      "tsc_codes": ["TS2300", "TS2322", "TS2345", "TS7006"],
+      "note": "compiler fixture with intentional duplicate parameter binder conflicts; tsc also reports checker-only TS2322/TS2345/TS7006"
+    },
+    "redeclare.errors.ts": {
+      "binder_codes": ["TS2300", "TS2451"],
+      "binder_diags": [
+        "TS2451 4 1",
+        "TS2451 17 1",
+        "TS2451 28 1",
+        "TS2451 39 1",
+        "TS2300 75 1",
+        "TS2300 86 1",
+        "TS2451 97 1",
+        "TS2451 108 1",
+        "TS2451 119 5",
+        "TS2451 134 5",
+        "TS2451 119 5",
+        "TS2451 149 5"
+      ],
+      "tsc_codes": ["TS2300", "TS2322", "TS2451"],
+      "note": "compiler fixture with intentional redeclaration binder conflicts (incl. var/let TS2300 vs let/var TS2451 and 3-way count); tsc also reports checker-only TS2322"
+    }
   }
 }

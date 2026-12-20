@@ -388,7 +388,7 @@ def first_dump_diff(ref_bytes: bytes, got_bytes: bytes, src_bytes: bytes) -> str
 
 def load_manifest() -> dict[str, Any]:
     if not MANIFEST_PATH.is_file():
-        return {"valid": {}, "checker_only": {}, "conflicts": {}}
+        return {"valid": {}, "checker_only": {}, "conflicts": {}, "fixture_conflicts": {}}
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
@@ -688,6 +688,7 @@ def collect_valid_entries(args: argparse.Namespace, manifest: dict[str, Any]) ->
     entries: list[tuple[Path, str, bool]] = []
     valid_meta = manifest.get("valid", {})
     checker_meta = manifest.get("checker_only", {})
+    fixture_conflicts = manifest.get("fixture_conflicts", {})
 
     if VALID_CORPUS_DIR.is_dir():
         for p in sorted(VALID_CORPUS_DIR.glob("*.ts")):
@@ -701,6 +702,8 @@ def collect_valid_entries(args: argparse.Namespace, manifest: dict[str, Any]) ->
 
     if not args.skip_fixtures and sb.DEFAULT_FIXTURES_DIR.is_dir():
         for p in sorted(sb.DEFAULT_FIXTURES_DIR.glob("*.ts")):
+            if p.name in fixture_conflicts:
+                continue
             entries.append((p, "fixture", False))
 
     if not args.skip_parser_corpus and PARSER_CORPUS_DIR.is_dir():
@@ -713,6 +716,32 @@ def collect_valid_entries(args: argparse.Namespace, manifest: dict[str, Any]) ->
         if not p.is_file():
             raise SystemExit(f"error: --extra-corpus file not found: {p}")
         entries.append((p.resolve(), "extra", False))
+    return entries
+
+
+def collect_conflict_entries(
+    args: argparse.Namespace,
+    manifest: dict[str, Any],
+) -> list[tuple[Path, list[str] | None]]:
+    """Return list of (path, expected_binder_diags) for all expected binder conflicts."""
+    entries: list[tuple[Path, list[str] | None]] = []
+    conflict_meta = manifest.get("conflicts", {})
+    fixture_conflicts = manifest.get("fixture_conflicts", {})
+
+    if not args.skip_conflicts and CONFLICTS_DIR.is_dir():
+        for p in sorted(CONFLICTS_DIR.glob("*.ts")):
+            exp = conflict_meta.get(p.name, {}).get("binder_diags")
+            entries.append((p, list(exp) if exp is not None else None))
+
+    if not args.skip_fixtures and fixture_conflicts:
+        for fname in sorted(fixture_conflicts):
+            p = sb.DEFAULT_FIXTURES_DIR / fname
+            if not p.is_file():
+                raise SystemExit(f"error: manifest fixture_conflicts entry not found: {p}")
+            exp = fixture_conflicts[fname].get("binder_diags")
+            if exp is None:
+                raise SystemExit(f"error: manifest fixture_conflicts.{fname} missing binder_diags")
+            entries.append((p, list(exp)))
     return entries
 
 
@@ -740,15 +769,14 @@ def run_differential(
     engines: list[sb.Engine],
     ref_engine: sb.Engine,
     valid_entries: list[tuple[Path, str, bool]],
-    conflict_files: list[Path],
+    conflict_entries: list[tuple[Path, list[str] | None]],
     invalid_files: list[Path],
-    manifest: dict[str, Any],
     *,
     check_bind_time: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     print(
         f"\n=== Binder Differential Check ({len(valid_entries)} valid/checker-only, "
-        f"{len(conflict_files)} conflicts, {len(invalid_files)} syntax-invalid, "
+        f"{len(conflict_entries)} conflicts, {len(invalid_files)} syntax-invalid, "
         f"reference={ref_engine.name}, bind_time_smoke={check_bind_time}) ==="
     )
     ok = True
@@ -846,12 +874,10 @@ def run_differential(
         file_rec["ok"] = file_ok
         valid_details.append(file_rec)
 
-    conflict_meta = manifest.get("conflicts", {})
     conflict_details: list[dict[str, Any]] = []
-    for path in conflict_files:
+    for path, exp_diags in conflict_entries:
         src_bytes = path.read_bytes()
         rel = path.relative_to(sb.REPO_ROOT) if path.is_relative_to(sb.REPO_ROOT) else path
-        exp_diags = conflict_meta.get(path.name, {}).get("binder_diags")
         file_ok = True
         rec: dict[str, Any] = {"file": str(rel), "bytes": len(src_bytes), "engines": {}}
         ref_diags: list[str] | None = None
@@ -1595,7 +1621,14 @@ def main() -> int:
 
     if args.verify_tsc:
         tsc_items: list[tuple[str, Path, list[str]]] = []
-        for group, dirname in (("valid", VALID_CORPUS_DIR), ("checker_only", CHECKER_ONLY_DIR), ("conflicts", CONFLICTS_DIR)):
+        for group, dirname in (
+            ("valid", VALID_CORPUS_DIR),
+            ("checker_only", CHECKER_ONLY_DIR),
+            ("conflicts", CONFLICTS_DIR),
+            ("fixture_conflicts", sb.DEFAULT_FIXTURES_DIR),
+        ):
+            if group == "fixture_conflicts" and args.skip_fixtures:
+                continue
             for fname, meta in sorted(manifest.get(group, {}).items()):
                 tsc_items.append((f"{group}/{fname}", dirname / fname, list(meta.get("tsc_codes", []))))
         for wname, wpath, _wsize, _wsha in workloads:
@@ -1603,8 +1636,6 @@ def main() -> int:
         tsc_ok, tsc_details = verify_with_tsc(tsc_items)
         overall_ok = overall_ok and tsc_ok
         json_data["tsc_verification"] = {"ok": tsc_ok, "files": tsc_details}
-        if args.diff_only and not any((args.tsrs, args.rattle, args.host, args.engine, args.tsrs_only)):
-            return 0 if overall_ok else 1
 
     engines = resolve_engines(args)
     if args.reference:
@@ -1636,11 +1667,7 @@ def main() -> int:
 
         if not args.bench_only:
             valid_entries = collect_valid_entries(args, manifest)
-            conflict_files = (
-                []
-                if args.skip_conflicts or not CONFLICTS_DIR.is_dir()
-                else sorted(CONFLICTS_DIR.glob("*.ts"))
-            )
+            conflict_entries = collect_conflict_entries(args, manifest)
             invalid_files = (
                 []
                 if args.skip_invalid or not INVALID_CORPUS_DIR.is_dir()
@@ -1651,9 +1678,8 @@ def main() -> int:
                 engines,
                 ref_engine,
                 valid_entries,
-                conflict_files,
+                conflict_entries,
                 invalid_files,
-                manifest,
                 check_bind_time=args.bind_time,
             )
             overall_ok = overall_ok and diff_ok
