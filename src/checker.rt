@@ -137,6 +137,7 @@ const STRUCT_CALLABLE_RECEIVER: u8 = 14;
 const STRUCT_CONDITIONAL: u8 = 15;
 const STRUCT_CALLABLE_PREDICATE: u8 = 16;
 const STRUCT_CALLABLE_RECEIVER_PREDICATE: u8 = 17;
+const STRUCT_CONDITIONAL_REST_CALLABLE: u8 = 18;
 
 fn is_callable_type_kind(kind: u8) -> bool {
     matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE)
@@ -5581,6 +5582,9 @@ impl<'a> Checker<'a> {
         if slot.kind == STRUCT_CONDITIONAL {
             return self.substitute_conditional(ty, start, pos, depth);
         }
+        if slot.kind == STRUCT_CONDITIONAL_REST_CALLABLE {
+            return self.substitute_conditional_rest(ty, start, pos, depth);
+        }
         if slot.kind == STRUCT_TYPE_PARAMETER {
             let mut i = start;
             while i < self.bindings.len() {
@@ -6593,6 +6597,7 @@ impl<'a> Checker<'a> {
         }
         let first_param = cur;
         let mut arity = DeclaredArity::default();
+        let mut captured_rest = None;
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
             let parameter = self.ast.parameter_parts(cur);
             let name = parameter.name;
@@ -6610,8 +6615,15 @@ impl<'a> Checker<'a> {
                 prev = self.ast.node(prev).next_sibling;
             }
             self.add_parameter(&parameter, &mut arity);
-            let (_, ty) = self.declared_parameter_types(&parameter)?;
-            self.callable_scratch.push(ty);
+            if let Some(tuple) = self.conditional_rest_parameter(&parameter)? {
+                if cur != first_param || type_params != 0 || method {
+                    return Err(CheckError { pos: self.ast.node(name).data, reason: "conditional capture with fixed or generic parameters" });
+                }
+                captured_rest = Some((tuple, self.ast.first_token_start(parameter.type_node)));
+            } else {
+                let (_, ty) = self.declared_parameter_types(&parameter)?;
+                self.callable_scratch.push(ty);
+            }
             cur = self.ast.node(cur).next_sibling;
         }
         if cur == NONE {
@@ -6639,6 +6651,14 @@ impl<'a> Checker<'a> {
         let mut flags = self.signature_flags(&arity, type_params, self.ast.first_token_start(cur))?;
         if method {
             flags |= METHOD_CALLABLE;
+        }
+        if let Some((tuple, pos)) = captured_rest {
+            if predicate.is_some() {
+                return Err(CheckError { pos, reason: "predicate on a tuple rest signature" });
+            }
+            self.callable_scratch.truncate(scratch);
+            self.method_params.truncate(names_start);
+            return Ok(self.defer_conditional_rest(tuple, receiver, ret, pos));
         }
         let ty = self.finish_callable_signature(scratch, flags, ret, receiver, predicate);
         self.method_params.truncate(names_start);

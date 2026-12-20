@@ -19,16 +19,26 @@ struct ConditionalType {
     pos: u32,
 }
 
+#[derive(Clone, Copy)]
+struct ConditionalRest {
+    tuple: u32,
+    receiver: u32,
+    result: u32,
+    pos: u32,
+}
+
 #[derive(Default)]
 pub(super) struct Conditionals {
     types: Vec<ConditionalType>,
     active_infers: Vec<(u32, u32)>,
     pub(super) never_pattern_rests: Vec<u32>,
     inferred: Vec<u32>,
+    tuple_captures: Vec<u32>,
     pub(super) declarations: Vec<u32>,
     pub(super) references: Vec<(u32, u32)>,
     pub(super) resolving: u32,
     evaluating: u32,
+    suspending: u32,
     steps: u32,
     pub(super) matching: Option<u32>,
     pub(super) inference_error: Option<CheckError>,
@@ -52,29 +62,109 @@ impl<'a> Checker<'a> {
         ty
     }
 
+    fn conditional_rest_callable(&self, ty: u32) -> Option<ConditionalRest> {
+        let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+        (slot.kind == STRUCT_CONDITIONAL_REST_CALLABLE).then_some(ConditionalRest {
+            tuple: slot.prop_start, receiver: slot.prop_count, result: slot.type_sym_id, pos: slot.table_offset,
+        })
+    }
+
+    fn unresolved_conditional_pos(&self, ty: u32) -> Option<u32> {
+        self.conditional_type(ty).map(|shape| shape.pos)
+            .or_else(|| self.conditional_rest_callable(ty).map(|shape| shape.pos))
+    }
+
     pub(super) fn check_conditional_relation(&mut self, target: u32, source: u32) -> bool {
-        if self.conditionals.types.is_empty() {
+        if self.conditionals.types.is_empty() && self.conditionals.tuple_captures.is_empty() {
             return false;
         }
-        let Some(shape) = self.conditional_type(target).or_else(|| self.conditional_type(source)) else {
+        let Some(pos) = self.unresolved_conditional_pos(target).or_else(|| self.unresolved_conditional_pos(source)) else {
             return false;
         };
         if self.conditionals.relation_error.is_none() {
-            self.conditionals.relation_error = Some(CheckError { pos: shape.pos, reason: "relation with an unresolved conditional type" });
+            self.conditionals.relation_error = Some(CheckError { pos, reason: "relation with an unresolved conditional type" });
         }
         true
     }
 
     pub(super) fn require_reduced_conditional(&self, ty: u32, pos: u32) -> Result<u32, CheckError> {
-        if self.conditionals.types.is_empty() || ty < TY_STRUCT_BASE {
+        if ty < TY_STRUCT_BASE || (self.conditionals.types.is_empty() && self.conditionals.tuple_captures.is_empty()) {
             return Ok(ty);
         }
-        if self.conditional_type(ty).is_some() || self.union_range(ty).is_some_and(|(start, end)| {
-            self.type_list[start..end].iter().any(|&arm| self.conditional_type(arm).is_some())
+        if self.unresolved_conditional_pos(ty).is_some() || self.union_range(ty).is_some_and(|(start, end)| {
+            self.type_list[start..end].iter().any(|&arm| self.unresolved_conditional_pos(arm).is_some())
         }) {
             return Err(CheckError { pos, reason: "use of an unresolved conditional type" });
         }
         Ok(ty)
+    }
+
+    pub(super) fn conditional_rest_parameter(&mut self, parts: &parser::ParameterParts)
+        -> Result<Option<u32>, CheckError>
+    {
+        if parts.rest == NONE || (self.conditionals.active_infers.is_empty() && self.conditionals.tuple_captures.is_empty()) {
+            return Ok(None);
+        }
+        let mut annotation = parts.type_node;
+        while self.ast.node(annotation).kind == NODE_PARENTHESIZED_TYPE {
+            annotation = self.ast.node(annotation).first_child;
+        }
+        if self.ast.node(annotation).kind == NODE_INFER_TYPE
+            && self.conditionals.active_infers.iter().any(|&(node, _)| node == annotation)
+        {
+            let tuple = self.resolve_infer_type(annotation)?;
+            self.conditionals.tuple_captures.push(tuple);
+            return Ok(Some(tuple));
+        }
+        if self.ast.node(annotation).kind == parser::NODE_TYPE_REFERENCE {
+            let name = self.ast.node(annotation).first_child;
+            let reference = self.node_bytes(name);
+            for &(id, ty) in self.method_params[self.method_param_floor..].iter().rev() {
+                if self.node_bytes(id) == reference {
+                    if self.conditionals.tuple_captures.contains(&ty) {
+                        return Ok(Some(self.resolve_type_node(annotation)?));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn defer_conditional_rest(&mut self, tuple: u32, receiver: u32, result: u32, pos: u32) -> u32 {
+        let ty = self.alloc_struct_slot(STRUCT_CONDITIONAL_REST_CALLABLE, result);
+        let slot = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        slot.prop_start = tuple;
+        slot.prop_count = receiver;
+        slot.table_offset = pos;
+        ty
+    }
+
+    pub(super) fn substitute_conditional_rest(&mut self, ty: u32, start: usize, pos: u32, depth: u32)
+        -> Result<u32, CheckError>
+    {
+        let template = self.conditional_rest_callable(ty).unwrap();
+        let tuple = self.substitute_type(template.tuple, start, pos, depth + 1)?;
+        let receiver = self.substitute_type(template.receiver, start, pos, depth + 1)?;
+        let result = self.substitute_type(template.result, start, pos, depth + 1)?;
+        if let Some((first, end)) = self.tuple_range(tuple) {
+            let scratch = self.callable_scratch.len();
+            self.callable_scratch.extend_from_slice(&self.type_list[first..end]);
+            return Ok(self.finish_callable_with_receiver(scratch, 0, result, receiver));
+        }
+        if self.is_struct_array(tuple) {
+            let scratch = self.callable_scratch.len();
+            self.callable_scratch.push(self.array_elem_type(tuple));
+            return Ok(self.finish_callable_with_receiver(scratch, REST_PARAMETER, result, receiver));
+        }
+        if self.is_type_parameter(tuple) {
+            return Ok(if tuple == template.tuple && receiver == template.receiver && result == template.result {
+                ty
+            } else {
+                self.defer_conditional_rest(tuple, receiver, result, template.pos)
+            });
+        }
+        Err(CheckError { pos: template.pos, reason: "rest capture did not produce a fixed tuple or an array" })
     }
 
     fn collect_conditional_infers(&mut self, pattern: u32, group: u32, start: usize) -> Result<(), CheckError> {
@@ -193,13 +283,15 @@ impl<'a> Checker<'a> {
             let parameter = self.allocate_type_parameter(check_node, NONE, id);
             let start = self.bindings.len();
             self.bindings.push(TypeBinding { parameter: check, argument: parameter });
+            self.conditionals.suspending += 1;
             let substitute = self.substitute_conditional_parts(shape, start, pos, 0);
+            self.conditionals.suspending -= 1;
             self.bindings.truncate(start);
             shape = substitute?;
             shape.check = check;
             shape.distribute = parameter;
         }
-        self.reduce_conditional(shape, NONE, 0)
+        self.reduce_conditional(shape, NONE, self.bindings.len(), 0)
     }
 
     fn substitute_conditional_parts(&mut self, shape: ConditionalType, start: usize, pos: u32, depth: u32)
@@ -216,11 +308,12 @@ impl<'a> Checker<'a> {
 
     pub(super) fn substitute_conditional(&mut self, ty: u32, start: usize, pos: u32, depth: u32) -> Result<u32, CheckError> {
         let shape = self.conditional_type(ty).unwrap();
-        let mapped = self.substitute_conditional_parts(shape, start, pos, depth)?;
-        if mapped == shape {
-            return Ok(ty);
-        }
-        self.reduce_conditional(mapped, ty, depth)
+        let mapped = ConditionalType {
+            check: self.substitute_type(shape.check, start, pos, depth + 1)?,
+            pattern: self.substitute_type(shape.pattern, start, pos, depth + 1)?,
+            ..shape
+        };
+        self.reduce_conditional(mapped, ty, start, depth)
     }
 
     fn conditional_input_pending(&self, input: u32, shape: ConditionalType, pattern: bool) -> Result<bool, CheckError> {
@@ -248,6 +341,11 @@ impl<'a> Checker<'a> {
                     }
                 }
                 STRUCT_CONDITIONAL | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => return Ok(true),
+                STRUCT_CONDITIONAL_REST_CALLABLE => {
+                    pending.push(slot.prop_start);
+                    pending.push(slot.prop_count);
+                    pending.push(slot.type_sym_id);
+                }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
                 STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD
                 | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE => {
@@ -270,16 +368,30 @@ impl<'a> Checker<'a> {
         Ok(false)
     }
 
-    fn reduce_conditional(&mut self, shape: ConditionalType, previous: u32, depth: u32) -> Result<u32, CheckError> {
+    fn reduce_conditional(&mut self, mut shape: ConditionalType, previous: u32, bindings: usize, depth: u32)
+        -> Result<u32, CheckError>
+    {
         if shape.check == TY_ERROR || shape.pattern == TY_ERROR {
             return Ok(TY_ERROR);
         }
         if shape.distribute != NONE && shape.check == TY_NEVER {
             return Ok(TY_NEVER);
         }
-        if self.conditional_input_pending(shape.check, shape, false)?
+        if self.conditionals.suspending != 0 || self.conditional_input_pending(shape.check, shape, false)?
             || self.conditional_input_pending(shape.pattern, shape, true)?
         {
+            if bindings != self.bindings.len() {
+                self.conditionals.suspending += 1;
+                let branches = (|| -> Result<(u32, u32), CheckError> {
+                    let when_true = self.substitute_type(shape.when_true, bindings, shape.pos, depth + 1)?;
+                    let when_false = self.substitute_type(shape.when_false, bindings, shape.pos, depth + 1)?;
+                    Ok((when_true, when_false))
+                })();
+                self.conditionals.suspending -= 1;
+                let (when_true, when_false) = branches?;
+                shape.when_true = when_true;
+                shape.when_false = when_false;
+            }
             if previous != NONE && self.conditional_type(previous) == Some(shape) {
                 return Ok(previous);
             }
@@ -289,44 +401,46 @@ impl<'a> Checker<'a> {
             self.conditionals.steps = 0;
         }
         self.conditionals.evaluating += 1;
-        let result = self.reduce_conditional_inputs(shape, depth);
+        let result = self.reduce_conditional_inputs(shape, bindings, depth);
         self.conditionals.evaluating -= 1;
         result
     }
 
-    fn reduce_conditional_inputs(&mut self, shape: ConditionalType, depth: u32) -> Result<u32, CheckError> {
+    fn reduce_conditional_inputs(&mut self, shape: ConditionalType, bindings: usize, depth: u32) -> Result<u32, CheckError> {
         if shape.distribute != NONE {
             let scratch = self.union_scratch.len();
             if let Some((start, end)) = self.union_range(shape.check) {
                 for index in start..end {
-                    self.push_distributed_conditional(shape, self.type_list[index], depth)?;
+                    self.push_distributed_conditional(shape, self.type_list[index], bindings, depth)?;
                 }
                 return Ok(self.finish_union(scratch));
             }
             if shape.check == TY_BOOLEAN {
-                self.push_distributed_conditional(shape, TY_BOOLEAN, depth)?;
+                self.push_distributed_conditional(shape, TY_BOOLEAN, bindings, depth)?;
                 return Ok(self.finish_union(scratch));
             }
         }
-        self.reduce_conditional_arm(shape, shape.check, depth)
+        self.reduce_conditional_arm(shape, shape.check, bindings, depth)
     }
 
-    fn push_distributed_conditional(&mut self, shape: ConditionalType, arm: u32, depth: u32)
+    fn push_distributed_conditional(&mut self, shape: ConditionalType, arm: u32, bindings: usize, depth: u32)
         -> Result<(), CheckError>
     {
         if arm == TY_BOOLEAN {
-            let yes = self.reduce_conditional_arm(shape, TY_TRUE, depth)?;
-            let no = self.reduce_conditional_arm(shape, TY_FALSE, depth)?;
+            let yes = self.reduce_conditional_arm(shape, TY_TRUE, bindings, depth)?;
+            let no = self.reduce_conditional_arm(shape, TY_FALSE, bindings, depth)?;
             self.push_union_arm(yes);
             self.push_union_arm(no);
         } else {
-            let result = self.reduce_conditional_arm(shape, arm, depth)?;
+            let result = self.reduce_conditional_arm(shape, arm, bindings, depth)?;
             self.push_union_arm(result);
         }
         Ok(())
     }
 
-    fn reduce_conditional_arm(&mut self, shape: ConditionalType, check: u32, depth: u32) -> Result<u32, CheckError> {
+    fn reduce_conditional_arm(&mut self, shape: ConditionalType, check: u32, bindings: usize, depth: u32)
+        -> Result<u32, CheckError>
+    {
         if depth >= MAX_STRUCT_DEPTH || self.conditionals.steps >= MAX_CONDITIONAL_STEPS {
             return Err(CheckError { pos: shape.pos, reason: "conditional type instantiation limit" });
         }
@@ -335,12 +449,12 @@ impl<'a> Checker<'a> {
         if shape.distribute != NONE {
             self.bindings.push(TypeBinding { parameter: shape.distribute, argument: check });
         }
-        let result = self.reduce_bound_conditional_arm(shape, check, start, depth);
+        let result = self.reduce_bound_conditional_arm(shape, check, bindings, start, depth);
         self.bindings.truncate(start);
         result
     }
 
-    fn reduce_bound_conditional_arm(&mut self, shape: ConditionalType, check: u32, start: usize, depth: u32)
+    fn reduce_bound_conditional_arm(&mut self, shape: ConditionalType, check: u32, bindings: usize, start: usize, depth: u32)
         -> Result<u32, CheckError>
     {
         let pattern = self.substitute_type(shape.pattern, start, shape.pos, depth + 1)?;
@@ -349,16 +463,25 @@ impl<'a> Checker<'a> {
             self.bindings.push(TypeBinding { parameter, argument: TY_UNRESOLVED });
         }
         if captures != self.bindings.len() {
-            let actual = if self.callable_type(pattern).is_some() { self.call_target(check) } else { check };
+            let rest = self.conditional_rest_callable(pattern);
+            let actual = if rest.is_some() || self.callable_type(pattern).is_some() { self.call_target(check) } else { check };
             if actual != NONE && self.overload_slot(actual).is_some() {
                 return Err(CheckError { pos: shape.pos, reason: "conditional inference from an overload set" });
             }
             let matching = self.conditionals.matching;
             self.conditionals.matching = Some(shape.pos);
-            self.infer_type_argument(pattern, actual, captures, 0, false);
+            let matched = if let Some(signature) = rest {
+                self.infer_fixed_rest(signature, actual, captures, shape.pos)
+            } else {
+                self.infer_type_argument(pattern, actual, captures, 0, false);
+                Ok(true)
+            };
             self.conditionals.matching = matching;
             if let Some(error) = self.conditionals.inference_error.take() {
                 return Err(error);
+            }
+            if !matched? {
+                return self.substitute_type(shape.when_false, bindings, shape.pos, depth + 1);
             }
             for index in captures..self.bindings.len() {
                 let binding = self.bindings[index];
@@ -377,11 +500,41 @@ impl<'a> Checker<'a> {
             self.substitute_type(pattern, captures, shape.pos, depth + 1)?
         };
         if check == TY_ANY && bound != TY_ANY && bound != TY_UNKNOWN {
-            let when_true = self.substitute_type(shape.when_true, start, shape.pos, depth + 1)?;
-            let when_false = self.substitute_type(shape.when_false, start, shape.pos, depth + 1)?;
+            let when_true = self.substitute_type(shape.when_true, bindings, shape.pos, depth + 1)?;
+            let when_false = self.substitute_type(shape.when_false, bindings, shape.pos, depth + 1)?;
             return Ok(self.union_of(when_true, when_false));
         }
         let branch = if self.is_assignable(bound, check) { shape.when_true } else { shape.when_false };
-        self.substitute_type(branch, start, shape.pos, depth + 1)
+        self.substitute_type(branch, bindings, shape.pos, depth + 1)
+    }
+
+    fn infer_fixed_rest(&mut self, pattern: ConditionalRest, actual: u32, captures: usize, pos: u32) -> Result<bool, CheckError> {
+        let Some(binding) = self.matching_binding(pattern.tuple, captures) else {
+            return Err(CheckError { pos, reason: "unresolved tuple pattern outside its conditional capture" });
+        };
+        if actual == TY_ANY {
+            self.bindings[binding].argument = self.get_or_create_array_type(TY_UNKNOWN);
+            return Ok(true);
+        }
+        if actual == TY_NEVER {
+            return Err(CheckError { pos, reason: "non-distributive never with a rest capture" });
+        }
+        let Some(signature) = self.callable_type(actual) else {
+            return Ok(false);
+        };
+        let arity = CallArity::from_signature(signature);
+        if arity.rest || arity.fixed != arity.required || signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 {
+            return Err(CheckError { pos, reason: "conditional capture of an optional, open or generic parameter tuple" });
+        }
+        let scratch = self.tuple_scratch.len();
+        let first = signature.prop_start as usize;
+        self.tuple_scratch.extend_from_slice(&self.type_list[first..first + arity.fixed]);
+        self.bindings[binding].argument = self.finish_tuple(scratch);
+        let receiver = self.signature_receiver(signature);
+        if pattern.receiver != TY_UNRESOLVED && receiver != TY_UNRESOLVED {
+            self.infer_type_argument(pattern.receiver, receiver, captures, 0, false);
+        }
+        self.infer_type_argument(pattern.result, signature.type_sym_id, captures, 0, false);
+        Ok(true)
     }
 }

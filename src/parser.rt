@@ -2624,8 +2624,10 @@ impl<'a> Parser<'a> {
         {
             return;
         }
+        let has_type_parameters = *last != NONE && self.nodes[*last as usize].kind == NODE_TYPE_PARAMETER;
         let mut allow_this = matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType
             | ParameterContext::ObjectSignature);
+        let mut has_runtime_parameter = false;
         loop {
             let rest = self.token == Kind::DotDotDotToken;
             let param = self.parse_parameter(context, allow_this);
@@ -2633,6 +2635,12 @@ impl<'a> Parser<'a> {
             if self.error.is_some() {
                 return;
             }
+            if rest && context == ParameterContext::FunctionType && (has_runtime_parameter || has_type_parameters) {
+                let name = self.nodes[self.nodes[param as usize].first_child as usize].next_sibling;
+                let annotation = self.nodes[name as usize].next_sibling;
+                self.guard_inferred_rest_type(annotation);
+            }
+            has_runtime_parameter |= self.nodes[param as usize].flags & NODE_FLAG_PARAMETER_THIS == 0;
             self.link_child(first, last, param);
             if self.parse_optional(Kind::CloseParenToken) {
                 return;
@@ -2646,6 +2654,15 @@ impl<'a> Parser<'a> {
             {
                 return;
             }
+        }
+    }
+
+    fn guard_inferred_rest_type(&mut self, mut annotation: u32) {
+        while annotation != NONE && self.nodes[annotation as usize].kind == NODE_PARENTHESIZED_TYPE {
+            annotation = self.nodes[annotation as usize].first_child;
+        }
+        if annotation != NONE && self.nodes[annotation as usize].kind == NODE_INFER_TYPE {
+            self.require_type_semantics(self.nodes[annotation as usize].data, "conditional rest tuple capture");
         }
     }
 
@@ -2714,14 +2731,8 @@ impl<'a> Parser<'a> {
         if context == ParameterContext::MethodSignature && type_node == NONE {
             return self.set_error(self.token_start(), "expected method parameter type");
         }
-        if rest {
-            let mut annotation = type_node;
-            while annotation != NONE && self.nodes[annotation as usize].kind == NODE_PARENTHESIZED_TYPE {
-                annotation = self.nodes[annotation as usize].first_child;
-            }
-            if annotation != NONE && self.nodes[annotation as usize].kind == NODE_INFER_TYPE {
-                self.require_type_semantics(self.nodes[annotation as usize].data, "conditional rest tuple capture");
-            }
+        if rest && context != ParameterContext::FunctionType {
+            self.guard_inferred_rest_type(type_node);
         }
         self.link_child(&mut first, &mut last, type_node);
 
