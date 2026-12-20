@@ -35,6 +35,7 @@ pub const NODE_ARRAY_TYPE: u16 = 189;
 pub const NODE_TUPLE_TYPE: u16 = 190;
 pub const NODE_UNION_TYPE: u16 = 193;
 pub const NODE_PARENTHESIZED_TYPE: u16 = 197;
+pub const NODE_THIS_TYPE: u16 = 198;
 pub const NODE_LITERAL_TYPE: u16 = 202;
 pub const NODE_ARRAY_LITERAL_EXPRESSION: u16 = 210;
 pub const NODE_OBJECT_LITERAL_EXPRESSION: u16 = 211;
@@ -759,6 +760,14 @@ impl<'a> Parser<'a> {
         let pos = self.node_pos();
         let token = self.token;
         match token {
+            Kind::ThisKeyword => {
+                let start = self.token_start();
+                self.next_token();
+                if self.token == Kind::IsKeyword && !self.has_preceding_line_break() {
+                    return self.set_error(self.token_start(), "this type predicate");
+                }
+                self.alloc_node(NODE_THIS_TYPE, 0, pos, self.node_pos(), NONE, start)
+            }
             Kind::OpenBraceToken => self.parse_type_literal(),
             Kind::OpenBracketToken => self.parse_tuple_type(),
             Kind::LessThanToken => self.parse_function_type(),
@@ -1885,7 +1894,7 @@ impl<'a> Parser<'a> {
         // newline or a token that does not start the right side of '>'.
         match self.token {
             Kind::LessThanToken | Kind::GreaterThanToken | Kind::PlusToken | Kind::MinusToken => false,
-            Kind::OpenBraceToken | Kind::OpenBracketToken | Kind::TrueKeyword | Kind::FalseKeyword
+            Kind::OpenBraceToken | Kind::OpenBracketToken | Kind::TrueKeyword | Kind::FalseKeyword | Kind::ThisKeyword
             | Kind::NullKeyword | Kind::NumericLiteral | Kind::BigIntLiteral | Kind::StringLiteral
             | Kind::TypeOfKeyword | Kind::TildeToken | Kind::ExclamationToken => self.has_preceding_line_break(),
             kind => self.has_preceding_line_break() || !is_binding_identifier_kind(kind),
@@ -2045,7 +2054,7 @@ impl<'a> Parser<'a> {
             Kind::OpenBracketToken => self.parse_array_literal_expression(),
             Kind::OpenBraceToken => self.parse_object_literal_expression(),
             Kind::NumericLiteral | Kind::StringLiteral => self.parse_literal(),
-            Kind::TrueKeyword | Kind::FalseKeyword | Kind::NullKeyword => self.parse_token_node(),
+            Kind::TrueKeyword | Kind::FalseKeyword | Kind::NullKeyword | Kind::ThisKeyword => self.parse_token_node(),
             Kind::BigIntLiteral => self.set_error(self.token_start(), "bigint literal"),
             Kind::EndOfFile => self.set_error(self.token_start(), "unexpected end of file"),
             kind => {

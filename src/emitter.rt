@@ -1249,6 +1249,7 @@ impl<'a> Emitter<'a> {
         if k == Kind::TrueKeyword as u16
             || k == Kind::FalseKeyword as u16
             || k == Kind::NullKeyword as u16
+            || k == Kind::ThisKeyword as u16
             || k == Kind::StringLiteral as u16
             || k == Kind::Identifier as u16
         {

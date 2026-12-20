@@ -1,6 +1,7 @@
 /* public */ namespace Workspace {
     export const version: number = 1;
     export interface Config<T> { value: T }
+    export interface Chain<T> { add(key: string, value: T): this; }
     export type Name = string;
     export namespace Inner { export type V = number; }
     export declare function environment(flag: boolean): number;
@@ -30,3 +31,6 @@ Workspace.read({ value: 1 });
 
 namespace readonly { export type Key = string; }
 type Contextual = readonly.Key;
+
+const receiver = this;
+const namedProperty = { this: receiver };
