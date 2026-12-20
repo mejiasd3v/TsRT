@@ -21,15 +21,15 @@ use crate::binder::{
     SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
 };
 use crate::parser::{
-    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
-    NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
+    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK,
+    NODE_CALL_EXPRESSION, NODE_CONDITIONAL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
-    NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INTERFACE_DECLARATION, NODE_LITERAL_TYPE,
+    NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
     NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
     NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
-    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION,
+    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
     NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
@@ -99,6 +99,7 @@ const STRUCT_TUPLE: u8 = 5;
 const STRUCT_CALLABLE: u8 = 6;
 const STRUCT_BOXED: u8 = 7;
 const STRUCT_OVERLOAD: u8 = 8;
+const STRUCT_INTERSECTION: u8 = 9;
 const METHOD_CALLABLE: u32 = 1 << 31;
 const REST_PARAMETER: u32 = 1 << 30;
 const OPTIONAL_PARAMETER_SHIFT: u32 = 16;
@@ -120,6 +121,8 @@ const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME;
 const MAX_SAFE_INTEGER: u64 = 9007199254740991;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
+const MAX_INTERSECTION_PARTS: usize = 32;
+const MAX_INTERSECTION_PROPERTIES: usize = 256;
 const MAX_GENERIC_CACHE: usize = 1 << 16;
 
 // Per-symbol checker flags (`sym_flags_ext`).
@@ -144,6 +147,7 @@ pub const DIAG_TYPE_NOT_GENERIC: u32 = 2315;
 pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
 pub const DIAG_PROPERTY_MISSING_ON_TYPE: u32 = 2339;
 pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
+pub const DIAG_INCOMPATIBLE_ASSERTION: u32 = 2352;
 pub const DIAG_NO_MATCHING_OVERLOAD: u32 = 2769;
 pub const DIAG_UNTYPED_CALL_TYPE_ARGS: u32 = 2347;
 pub const DIAG_NOT_CALLABLE: u32 = 2349;
@@ -313,12 +317,12 @@ pub struct StructType {
     pub kind: u8,
     // For `STRUCT_OBJECT`: start index in `props`.
     // For `STRUCT_ARRAY`: element `TypeId`.
-    // For `STRUCT_UNION` and `STRUCT_TUPLE`: range in `type_list`.
+    // For `STRUCT_UNION`, `STRUCT_INTERSECTION` and `STRUCT_TUPLE`: range in `type_list`.
     // For `STRUCT_CALLABLE`: type parameters followed by argument types in `type_list`.
     pub prop_start: u32,
     pub prop_count: u32,
     pub table_offset: u32,
-    // Object lookup mask, or signature flags for `STRUCT_CALLABLE`.
+    // Object lookup mask, callable flags, or the intersection's combined object view.
     pub table_mask: u32,
     pub type_sym_id: u32,
 }
@@ -626,6 +630,7 @@ fn is_type_node_kind(kind: u16) -> bool {
         || kind == NODE_ARRAY_TYPE
         || kind == NODE_TUPLE_TYPE
         || kind == NODE_UNION_TYPE
+        || kind == NODE_INTERSECTION_TYPE
         || kind == NODE_PARENTHESIZED_TYPE
         || kind == NODE_FUNCTION_TYPE
         || kind == NODE_LITERAL_TYPE
@@ -792,6 +797,7 @@ impl CheckedProgram {
                     STRUCT_TUPLE => TAG_TUPLE,
                     STRUCT_CALLABLE | STRUCT_OVERLOAD => TAG_CALLABLE,
                     STRUCT_BOXED => TAG_OBJECT,
+                    STRUCT_INTERSECTION => TAG_OBJECT,
                     _ => TAG_UNRESOLVED,
                 };
             }
@@ -1481,6 +1487,9 @@ struct Checker<'a> {
     array_intern_count: usize,
     type_list: Vec<u32>,
     union_scratch: Vec<u32>,
+    intersection_scratch: Vec<u32>,
+    has_intersections: bool,
+    comparing_assertion: bool,
     tuple_scratch: Vec<u32>,
     callable_scratch: Vec<u32>,
     method_params: Vec<(u32, u32)>,
@@ -1576,6 +1585,9 @@ impl<'a> Checker<'a> {
             array_intern_count: 0,
             type_list: Vec::new(),
             union_scratch: Vec::new(),
+            intersection_scratch: Vec::new(),
+            has_intersections: false,
+            comparing_assertion: false,
             tuple_scratch: Vec::new(),
             callable_scratch: Vec::new(),
             method_params: Vec::new(),
@@ -1750,6 +1762,14 @@ impl<'a> Checker<'a> {
         }
         if typeof_test && target == TY_FUNCTION {
             return self.callable_type(arm).is_some();
+        }
+        if typeof_test && self.has_intersections {
+            if let Some(slot) = self.intersection(arm) {
+                if slot.type_sym_id != NONE {
+                    return self.literal_base(slot.type_sym_id) == target;
+                }
+                return target == TY_NULL && self.intersection_object_context(arm).is_some();
+            }
         }
         typeof_test && target == TY_NULL && (self.is_struct_object(arm)
             || self.is_struct_array(arm) || self.tuple_range(arm).is_some()
@@ -2020,6 +2040,13 @@ impl<'a> Checker<'a> {
             }
             return first;
         }
+        if self.has_intersections {
+            if let Some(slot) = self.intersection(ty) {
+                if slot.type_sym_id != NONE {
+                    return self.literal_base(slot.type_sym_id);
+                }
+            }
+        }
         self.literal_base(ty)
     }
 
@@ -2184,6 +2211,217 @@ impl<'a> Checker<'a> {
             }
         }
         None
+    }
+
+    #[inline]
+    fn intersection(&self, ty: u32) -> Option<StructType> {
+        if ty >= TY_STRUCT_BASE {
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_INTERSECTION {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn object_view(&self, ty: u32) -> u32 {
+        if self.has_intersections {
+            if let Some(slot) = self.intersection(ty) {
+                if slot.table_mask != NONE {
+                    return slot.table_mask;
+                }
+            }
+        }
+        ty
+    }
+
+    fn intersection_object_context(&self, ty: u32) -> Option<u32> {
+        let slot = self.intersection(ty)?;
+        let first = slot.prop_start as usize;
+        if slot.type_sym_id == NONE && slot.table_mask != NONE
+            && self.type_list[first..first + slot.prop_count as usize].iter().all(|&part| self.is_struct_object(part))
+        {
+            return Some(slot.table_mask);
+        }
+        None
+    }
+
+    fn push_intersection_part(&mut self, ty: u32) {
+        if let Some(slot) = self.intersection(ty) {
+            let start = slot.prop_start as usize;
+            self.intersection_scratch.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
+        } else {
+            self.intersection_scratch.push(ty);
+        }
+    }
+
+    fn finish_intersection(&mut self, start: usize, pos: u32) -> Result<u32, CheckError> {
+        let result = self.normalize_intersection(start, pos);
+        self.intersection_scratch.truncate(start);
+        result
+    }
+
+    fn normalize_intersection(&mut self, start: usize, pos: u32) -> Result<u32, CheckError> {
+        let end = self.intersection_scratch.len();
+        if end - start > MAX_INTERSECTION_PARTS || self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "intersection type limit" });
+        }
+        let parts = &self.intersection_scratch[start..end];
+        if parts.contains(&TY_ERROR) {
+            return Ok(TY_ERROR);
+        }
+        if parts.contains(&TY_NEVER) {
+            return Ok(TY_NEVER);
+        }
+        if parts.contains(&TY_ANY) {
+            return Ok(TY_ANY);
+        }
+        self.intersection_scratch[start..end].sort_unstable();
+        let mut primitive = NONE;
+        let mut count = start;
+        let mut previous = NONE;
+        for i in start..end {
+            let part = self.intersection_scratch[i];
+            if part == TY_UNKNOWN || part == previous {
+                continue;
+            }
+            previous = part;
+            let base = self.literal_base(part);
+            if matches!(base, TY_NUMBER | TY_STRING | TY_BOOLEAN | TY_SYMBOL | TY_NULL | TY_UNDEFINED | TY_VOID) {
+                if primitive == NONE || self.is_assignable(primitive, part) {
+                    primitive = part;
+                } else if !self.is_assignable(part, primitive) {
+                    return Ok(TY_NEVER);
+                }
+            } else {
+                self.intersection_scratch[count] = part;
+                count += 1;
+            }
+        }
+        if primitive != NONE {
+            self.intersection_scratch[count] = primitive;
+            count += 1;
+        }
+        if count == start {
+            return Ok(TY_UNKNOWN);
+        }
+        if count == start + 1 {
+            return Ok(self.intersection_scratch[start]);
+        }
+        if matches!(primitive, TY_NULL | TY_UNDEFINED) && (start..count - 1).any(|i| {
+            self.is_struct_object(self.intersection_scratch[i])
+        }) {
+            return Ok(TY_NEVER);
+        }
+        if primitive == TY_VOID || (start..count - usize::from(primitive != NONE)).any(|i| {
+            let part = self.intersection_scratch[i];
+            !self.is_struct_object(part) && !self.is_type_parameter(part)
+        }) {
+            return Err(CheckError { pos, reason: "unsupported intersection constituent" });
+        }
+        self.intersection_scratch.truncate(count);
+        let mut hash = 0xc07b963du32;
+        for &part in &self.intersection_scratch[start..count] {
+            hash = (hash ^ part).wrapping_mul(0x01000193);
+        }
+        let ty = self.intern_type_list(STRUCT_INTERSECTION, start, count, hash, NONE, primitive);
+        self.has_intersections = true;
+        let index = (ty - TY_STRUCT_BASE) as usize;
+        let slot = self.struct_types[index];
+        if slot.table_mask == NONE {
+            self.struct_depth += 1;
+            let view = self.combine_intersection_properties(slot, pos);
+            self.struct_depth -= 1;
+            self.struct_types[index].table_mask = view?;
+        }
+        Ok(ty)
+    }
+
+    fn combine_intersection_properties(&mut self, slot: StructType, pos: u32) -> Result<u32, CheckError> {
+        let scratch = self.prop_scratch.len();
+        let result = self.collect_intersection_properties(slot, pos, scratch);
+        if let Err(error) = result {
+            self.prop_scratch.truncate(scratch);
+            return Err(error);
+        }
+        let view = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+        self.finalize_object_props(view, scratch);
+        Ok(view)
+    }
+
+    fn collect_intersection_properties(&mut self, slot: StructType, pos: u32, scratch: usize) -> Result<(), CheckError> {
+        let start = slot.prop_start as usize;
+        for i in start..start + slot.prop_count as usize {
+            let part = self.type_list[i];
+            if !self.is_struct_object(part) {
+                continue;
+            }
+            let object = self.struct_types[(part - TY_STRUCT_BASE) as usize];
+            if object.table_offset == NONE {
+                return Err(CheckError { pos, reason: "recursive intersection object" });
+            }
+            if self.indexes(part).iter().any(|index| index.node != NONE) {
+                return Err(CheckError { pos, reason: "intersection of index signatures" });
+            }
+            if object.prop_count as usize + self.prop_scratch.len() - scratch > MAX_INTERSECTION_PROPERTIES {
+                return Err(CheckError { pos, reason: "intersection property limit" });
+            }
+            let first = object.prop_start as usize;
+            for j in first..first + object.prop_count as usize {
+                let property = self.props[j];
+                let mut storage = [0; 16];
+                let name = self.property_name(property, &mut storage);
+                if slot.type_sym_id != NONE && self.lookup_prop_on_type(slot.type_sym_id, name, property.hash).is_some() {
+                    return Err(CheckError { pos, reason: "intersection property overlapping primitive member" });
+                }
+                if let Some(index) = self.find_prop_in_scratch(scratch, self.prop_scratch.len(), name, property.hash) {
+                    let old = self.prop_scratch[index];
+                    let ty = self.intersect_property_types(old.ty, property.ty, pos)?;
+                    let common = old.decl_node & property.decl_node & (OPTIONAL_PROP | READONLY_PROP);
+                    if ty == TY_NEVER && old.ty != TY_NEVER && property.ty != TY_NEVER
+                        && common & OPTIONAL_PROP == 0
+                        && (self.literal_base(old.ty) != old.ty || self.literal_base(property.ty) != property.ty)
+                    {
+                        return Err(CheckError { pos, reason: "discriminant intersection reduced to never" });
+                    }
+                    self.prop_scratch[index].ty = ty;
+                    self.prop_scratch[index].decl_node = (old.decl_node & !(OPTIONAL_PROP | READONLY_PROP)) | common;
+                } else {
+                    self.prop_scratch.push(property);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn intersect_property_types(&mut self, a: u32, b: u32, pos: u32) -> Result<u32, CheckError> {
+        if a == b {
+            return Ok(a);
+        }
+        let left = self.union_range(a);
+        let right = self.union_range(b);
+        if left.is_some() || right.is_some() {
+            let left_len = left.map_or(1, |(start, end)| end - start);
+            let right_len = right.map_or(1, |(start, end)| end - start);
+            if left_len.saturating_mul(right_len) > MAX_INTERSECTION_PARTS {
+                return Err(CheckError { pos, reason: "intersection property union limit" });
+            }
+            let start = self.union_scratch.len();
+            for i in 0..left_len {
+                let a = left.map_or(a, |(start, _)| self.type_list[start + i]);
+                for j in 0..right_len {
+                    let b = right.map_or(b, |(start, _)| self.type_list[start + j]);
+                    let ty = self.intersect_property_types(a, b, pos)?;
+                    self.push_union_arm(ty);
+                }
+            }
+            return Ok(self.finish_union(start));
+        }
+        let start = self.intersection_scratch.len();
+        self.push_intersection_part(a);
+        self.push_intersection_part(b);
+        self.finish_intersection(start, pos)
     }
 
     #[inline]
@@ -2441,6 +2679,12 @@ impl<'a> Checker<'a> {
         if let Some((start, end)) = self.union_range(right) {
             return (start..end).any(|i| self.comparison_types_overlap(left, self.type_list[i]));
         }
+        let (left, right) = if self.has_intersections {
+            (self.intersection_object_context(left).unwrap_or(left),
+                self.intersection_object_context(right).unwrap_or(right))
+        } else {
+            (left, right)
+        };
         self.is_struct_object(left) && self.is_struct_object(right)
             && (self.object_types_comparable(left, right) || self.object_types_comparable(right, left))
     }
@@ -2605,6 +2849,8 @@ impl<'a> Checker<'a> {
         self.ensure_type_slots();
         let entries = if kind == STRUCT_UNION {
             &self.union_scratch[start..end]
+        } else if kind == STRUCT_INTERSECTION {
+            &self.intersection_scratch[start..end]
         } else if kind == STRUCT_CALLABLE || kind == STRUCT_OVERLOAD {
             &self.callable_scratch[start..end]
         } else {
@@ -2619,7 +2865,7 @@ impl<'a> Checker<'a> {
             }
             let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             if slot.kind == kind && slot.table_offset == hash && slot.prop_count as usize == end - start
-                && slot.table_mask == flags && slot.type_sym_id == extra
+                && (slot.table_mask == flags || kind == STRUCT_INTERSECTION) && slot.type_sym_id == extra
             {
                 let offset = slot.prop_start as usize;
                 if &self.type_list[offset..offset + end - start] == entries {
@@ -2649,7 +2895,7 @@ impl<'a> Checker<'a> {
             kind,
             prop_start: 0,
             prop_count: 0,
-            table_offset: 0,
+            table_offset: if kind == STRUCT_OBJECT && type_sym_id != NONE { NONE } else { 0 },
             table_mask: 0,
             type_sym_id,
         });
@@ -2892,6 +3138,17 @@ impl<'a> Checker<'a> {
                 }
                 return self.lookup_boxed_member(BOX_OBJECT, name, hash);
             }
+            if st.kind == STRUCT_INTERSECTION {
+                if st.table_mask >= TY_STRUCT_BASE && st.table_mask != NONE {
+                    if let Some((_, property)) = self.lookup_object_prop_with_hash(st.table_mask, name, hash) {
+                        return Some((property.ty, property.is_optional()));
+                    }
+                }
+                if st.type_sym_id != NONE {
+                    return self.lookup_prop_on_type(st.type_sym_id, name, hash);
+                }
+                return self.lookup_boxed_member(BOX_OBJECT, name, hash);
+            }
             if st.kind == STRUCT_BOXED {
                 return self.lookup_boxed_member(st.prop_start as usize, name, hash);
             }
@@ -3104,7 +3361,7 @@ impl<'a> Checker<'a> {
             self.struct_depth -= 1;
             return eq;
         }
-        if sa.kind == STRUCT_UNION {
+        if sa.kind == STRUCT_UNION || sa.kind == STRUCT_INTERSECTION {
             if sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
                 return false;
             }
@@ -3230,12 +3487,38 @@ impl<'a> Checker<'a> {
             }
             return false;
         }
+        if self.has_intersections {
+            if let Some(slot) = self.intersection(target) {
+                if self.struct_depth >= MAX_STRUCT_DEPTH {
+                    return false;
+                }
+                self.struct_depth += 1;
+                let start = slot.prop_start as usize;
+                let result = (start..start + slot.prop_count as usize)
+                    .all(|i| self.is_assignable(self.type_list[i], source));
+                self.struct_depth -= 1;
+                return result;
+            }
+            if let Some(slot) = self.intersection(source) {
+                if !self.is_struct_object(target) {
+                    if self.struct_depth >= MAX_STRUCT_DEPTH {
+                        return false;
+                    }
+                    self.struct_depth += 1;
+                    let start = slot.prop_start as usize;
+                    let result = (start..start + slot.prop_count as usize)
+                        .any(|i| self.is_assignable(target, self.type_list[i]));
+                    self.struct_depth -= 1;
+                    return result;
+                }
+            }
+        }
         let literal_base = self.literal_base(source);
         if literal_base != source && target == literal_base {
             return true;
         }
         if self.is_type_parameter(target) || self.is_type_parameter(source) {
-            return self.same_type_parameter(target, source);
+            return self.comparing_assertion || self.same_type_parameter(target, source);
         }
         if source == TY_EMPTY_ARRAY && self.is_struct_array(target) {
             return true;
@@ -3389,8 +3672,13 @@ impl<'a> Checker<'a> {
             }
             self.struct_depth -= 1;
             self.coinductive_pairs.pop();
-            return ok && (has_indexes || has_required || has_match || (self.is_struct_object(source)
-                && self.struct_types[(source - TY_STRUCT_BASE) as usize].prop_count == 0));
+            let source_object = if self.has_intersections {
+                self.intersection_object_context(source).unwrap_or(source)
+            } else {
+                source
+            };
+            return ok && (has_indexes || has_required || has_match || (self.is_struct_object(source_object)
+                && self.struct_types[(source_object - TY_STRUCT_BASE) as usize].prop_count == 0));
         }
         false
     }
@@ -3422,10 +3710,27 @@ impl<'a> Checker<'a> {
             {
                 continue;
             }
-            if !self.is_struct_object(source) {
+            let projected = if let Some(slot) = self.intersection(source) {
+                let first = slot.prop_start as usize;
+                let all_literals = (first..first + slot.prop_count as usize).all(|i| {
+                    let part = self.type_list[i];
+                    if !self.is_struct_object(part) {
+                        return false;
+                    }
+                    let obj = self.struct_types[(part - TY_STRUCT_BASE) as usize];
+                    obj.type_sym_id == NONE || self.bound.symbols[obj.type_sym_id as usize].flags & SYMBOL_INTERFACE == 0
+                });
+                if !all_literals {
+                    return false;
+                }
+                slot.table_mask
+            } else {
+                source
+            };
+            if !self.is_struct_object(projected) {
                 return false;
             }
-            let obj = self.struct_types[(source - TY_STRUCT_BASE) as usize];
+            let obj = self.struct_types[(projected - TY_STRUCT_BASE) as usize];
             if obj.type_sym_id != NONE && self.bound.symbols[obj.type_sym_id as usize].flags & SYMBOL_INTERFACE != 0 {
                 return false;
             }
@@ -3571,8 +3876,12 @@ impl<'a> Checker<'a> {
         if self.is_assignable(want, got) {
             return;
         }
+        if self.has_intersections && self.intersection(want).is_some() {
+            self.error_at(pos, code);
+            return;
+        }
         if self.is_struct_object(want)
-            && (self.is_struct_object(got) || self.is_struct_array(got) || got == TY_EMPTY_ARRAY
+            && (self.is_struct_object(self.object_view(got)) || self.is_struct_array(got) || got == TY_EMPTY_ARRAY
                 || self.tuple_range(got).is_some())
         {
             let missing = self.count_missing_props(want, got);
@@ -3908,6 +4217,22 @@ impl<'a> Checker<'a> {
             }
             return Ok(self.finish_union(scratch));
         }
+        if slot.kind == STRUCT_INTERSECTION {
+            let scratch = self.intersection_scratch.len();
+            let mut changed = false;
+            let first = slot.prop_start as usize;
+            for i in first..first + slot.prop_count as usize {
+                let part = self.type_list[i];
+                let actual = self.substitute_type(part, start, pos, depth + 1)?;
+                changed |= actual != part;
+                self.push_intersection_part(actual);
+            }
+            if changed {
+                return self.finish_intersection(scratch, pos);
+            }
+            self.intersection_scratch.truncate(scratch);
+            return Ok(ty);
+        }
         if slot.kind == STRUCT_OBJECT {
             let scratch = self.prop_scratch.len();
             let mut changed = false;
@@ -4121,6 +4446,25 @@ impl<'a> Checker<'a> {
             }
             self.struct_depth -= 1;
             return Ok(self.finish_union(start));
+        }
+        if k == NODE_INTERSECTION_TYPE {
+            let pos = self.ast.first_token_start(id);
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return Err(CheckError { pos, reason: "type nesting depth exceeded" });
+            }
+            let start = self.intersection_scratch.len();
+            self.struct_depth += 1;
+            let mut part = n.first_child;
+            while part != NONE {
+                let ty = self.resolve_type_node(part)?;
+                self.push_intersection_part(ty);
+                if self.intersection_scratch.len() - start > MAX_INTERSECTION_PARTS {
+                    return Err(CheckError { pos, reason: "intersection constituent limit" });
+                }
+                part = self.ast.node(part).next_sibling;
+            }
+            self.struct_depth -= 1;
+            return self.finish_intersection(start, pos);
         }
         if k == parser::NODE_TYPE_REFERENCE {
             let name_id = n.first_child;
@@ -4798,6 +5142,11 @@ impl<'a> Checker<'a> {
         if ty == TY_ERROR || self.is_struct_object(ty) {
             return Ok(ty);
         }
+        if self.has_intersections {
+            if let Some(view) = self.intersection_object_context(ty) {
+                return Ok(view);
+            }
+        }
         if self.is_struct_array(ty) || ty == TY_EMPTY_ARRAY || self.tuple_range(ty).is_some() {
             return Err(CheckError { pos, reason: "array interface base" });
         }
@@ -5244,6 +5593,17 @@ impl<'a> Checker<'a> {
             return Ok(cur_ty);
         }
         if cur_ty == TY_RESOLVING {
+            let decl = self.bound.symbols[sym_id as usize].type_decl;
+            if decl != NONE {
+                let name = declaration_head(self.ast, decl);
+                let (mut type_node, _) = self.skip_type_parameters(self.ast.node(name).next_sibling);
+                while type_node != NONE && self.ast.node(type_node).kind == NODE_PARENTHESIZED_TYPE {
+                    type_node = self.ast.node(type_node).first_child;
+                }
+                if type_node != NONE && self.ast.node(type_node).kind == NODE_INTERSECTION_TYPE {
+                    return Err(CheckError { pos: self.ast.node(name).data, reason: "recursive intersection alias" });
+                }
+            }
             // Circular type alias chain: emit TS2456 on every alias in the cycle.
             let mut found_idx = self.resolving_types.len();
             let mut k = 0usize;
@@ -6113,7 +6473,9 @@ impl<'a> Checker<'a> {
                 NONE
             };
             (pos, ty, fid)
-        } else if callee_node.kind == NODE_ELEMENT_ACCESS_EXPRESSION || callee_node.kind == NODE_CALL_EXPRESSION {
+        } else if matches!(callee_node.kind, NODE_ELEMENT_ACCESS_EXPRESSION | NODE_CALL_EXPRESSION
+            | NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION | NODE_CONDITIONAL_EXPRESSION)
+        {
             let ty = self.check_expr(inner_callee_id)?;
             if ty != TY_ANY && ty != TY_ERROR && !self.has_callable_arm(ty) {
                 self.error_at(outer_callee_pos, DIAG_NOT_CALLABLE);
@@ -6274,6 +6636,15 @@ impl<'a> Checker<'a> {
                 }
             }
             return;
+        }
+        if self.has_intersections {
+            if let Some(slot) = self.intersection(pattern) {
+                let first = slot.prop_start as usize;
+                for i in first..first + slot.prop_count as usize {
+                    self.infer_type_argument(self.type_list[i], actual, start, depth + 1, merge);
+                }
+                return;
+            }
         }
         if self.is_struct_array(pattern) {
             if actual == TY_EMPTY_ARRAY {
@@ -6851,7 +7222,11 @@ impl<'a> Checker<'a> {
             }
             return self.finish_union(scratch);
         }
-        TY_UNRESOLVED
+        if let Some((property, _)) = self.lookup_prop_on_type(ty, name, hash) {
+            return property;
+        }
+        let index = self.index_for_name(self.indexes(ty), name);
+        index.ty
     }
 
     fn check_object_literal(&mut self, obj_id: u32, context: u32) -> Result<u32, CheckError> {
@@ -6954,17 +7329,22 @@ impl<'a> Checker<'a> {
     fn check_object_literal_against(
         &mut self,
         obj_id: u32,
-        target_obj: u32,
+        target: u32,
         diag_pos: u32,
         fallback_code: u32,
     ) -> Result<u32, CheckError> {
+        let target_obj = if self.has_intersections {
+            self.intersection_object_context(target).unwrap_or(target)
+        } else {
+            target
+        };
         let target_count = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_count as usize;
         let indexes = self.indexes(target_obj);
         let indexed = indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE;
         if target_count == 0 && !indexed {
             // Empty object target `{}` accepts any object literal without excess property errors.
             self.check_object_literal(obj_id, TY_UNRESOLVED)?;
-            return Ok(target_obj);
+            return Ok(target);
         }
         let matched_start = self.matched_buf.len();
         self.matched_buf.resize(matched_start + target_count, 0u8);
@@ -7098,14 +7478,16 @@ impl<'a> Checker<'a> {
             j += 1;
         }
         self.matched_buf.truncate(matched_start);
-        if missing == 1 {
+        if missing != 0 && target != target_obj {
+            self.error_at(diag_pos, fallback_code);
+        } else if missing == 1 {
             self.error_at(diag_pos, DIAG_MISSING_PROPERTY);
         } else if missing >= 2 {
             self.error_at(diag_pos, DIAG_MISSING_PROPERTIES);
         } else if incompatible_inherited {
             self.error_at(diag_pos, fallback_code);
         }
-        Ok(target_obj)
+        Ok(target)
     }
 
     fn check_array_literal(&mut self, arr_id: u32, elem_context: u32) -> Result<u32, CheckError> {
@@ -7242,7 +7624,9 @@ impl<'a> Checker<'a> {
     ) -> Result<u32, CheckError> {
         let inner_id = unwrap_parens(self.ast, expr_id);
         let ik = self.ast.node(inner_id).kind;
-        if ik == NODE_OBJECT_LITERAL_EXPRESSION && self.is_struct_object(target) {
+        if ik == NODE_OBJECT_LITERAL_EXPRESSION && (self.is_struct_object(target)
+            || self.has_intersections && self.intersection_object_context(target).is_some())
+        {
             return self.check_object_literal_against(inner_id, target, diag_pos, fallback_code);
         }
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(target) {
@@ -7276,6 +7660,7 @@ impl<'a> Checker<'a> {
                     let arm = self.type_list[i];
                     let matches = if ik == NODE_OBJECT_LITERAL_EXPRESSION {
                         self.is_struct_object(arm)
+                            || self.has_intersections && self.intersection_object_context(arm).is_some()
                     } else {
                         self.is_struct_array(arm)
                     };
@@ -7316,10 +7701,10 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let got = if ik == NODE_CALL_EXPRESSION {
-            self.check_call(inner_id, target)?
-        } else {
-            self.check_expr(expr_id)?
+        let got = match ik {
+            NODE_CALL_EXPRESSION => self.check_call(inner_id, target)?,
+            NODE_CONDITIONAL_EXPRESSION => self.check_conditional_expression(inner_id, target)?,
+            _ => self.check_expr(expr_id)?,
         };
         let got = self.contextual_literal(expr_id, got, target)?;
         self.check_assignable(diag_pos, target, got, fallback_code);
@@ -7352,6 +7737,11 @@ impl<'a> Checker<'a> {
             while i < end {
                 let arm = self.type_list[i];
                 i += 1;
+                let arm = if self.has_intersections {
+                    self.intersection_object_context(arm).unwrap_or(arm)
+                } else {
+                    arm
+                };
                 if self.is_struct_object(arm) {
                     let descriptor = &self.struct_types[(arm - TY_STRUCT_BASE) as usize];
                     let indexes = self.indexes(arm);
@@ -7499,6 +7889,14 @@ impl<'a> Checker<'a> {
         if name == b"length" && (self.literal_base(ty) == TY_STRING || self.boxed_family(ty) == Some(BOX_STRING)) {
             return true;
         }
+        if self.has_intersections {
+            if let Some(slot) = self.intersection(ty) {
+                if name == b"length" && slot.type_sym_id != NONE && self.literal_base(slot.type_sym_id) == TY_STRING {
+                    return true;
+                }
+            }
+        }
+        let ty = self.object_view(ty);
         ty >= TY_STRUCT_BASE && self.lookup_object_prop_with_hash(ty, name, hash)
             .map(|(_, prop)| prop.is_readonly()).unwrap_or(false)
     }
@@ -8040,11 +8438,68 @@ impl<'a> Checker<'a> {
         Ok(got)
     }
 
+    fn assertion_types_overlap(&mut self, target: u32, source: u32) -> bool {
+        if let Some((start, end)) = self.union_range(source) {
+            return (start..end).any(|i| self.assertion_types_overlap(target, self.type_list[i]));
+        }
+        if let Some((start, end)) = self.union_range(target) {
+            return (start..end).any(|i| self.assertion_types_overlap(self.type_list[i], source));
+        }
+        self.is_assignable(target, source) || self.is_assignable(source, target)
+    }
+
+    fn check_type_assertion(&mut self, id: u32) -> Result<u32, CheckError> {
+        let node = *self.ast.node(id);
+        let operand = self.ast.assertion_operand(id);
+        let type_node = if node.kind == NODE_AS_EXPRESSION {
+            self.ast.node(operand).next_sibling
+        } else {
+            node.first_child
+        };
+        let annotation = self.ast.node(type_node);
+        if annotation.kind == parser::NODE_TYPE_REFERENCE
+            && self.node_bytes(annotation.first_child) == b"const"
+        {
+            return Err(CheckError { pos: self.ast.first_token_start(type_node), reason: "const assertion" });
+        }
+        let target = self.resolve_type_node(type_node)?;
+        let inner = unwrap_parens(self.ast, operand);
+        let actual = match self.ast.node(inner).kind {
+            NODE_OBJECT_LITERAL_EXPRESSION => self.check_object_literal(inner, target)?,
+            NODE_ARRAY_LITERAL_EXPRESSION if self.has_tuple_arm(target) => {
+                return Err(CheckError { pos: self.ast.first_token_start(id), reason: "contextual tuple assertion" });
+            }
+            _ => self.check_expr(operand)?,
+        };
+        let source = if let Some((start, end)) = self.union_range(actual) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                self.push_union_arm(self.literal_base(self.type_list[i]));
+            }
+            self.finish_union(scratch)
+        } else {
+            self.literal_base(actual)
+        };
+        self.comparing_assertion = true;
+        let comparable = self.assertion_types_overlap(target, source);
+        self.comparing_assertion = false;
+        if !comparable {
+            self.error_at(self.ast.first_token_start(id), DIAG_INCOMPATIBLE_ASSERTION);
+        }
+        Ok(target)
+    }
+
     fn check_expr(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
         if k == Kind::ThisKeyword as u16 {
             return Err(CheckError { pos: n.data, reason: "runtime this expression" });
+        }
+        if k == NODE_AS_EXPRESSION || k == NODE_TYPE_ASSERTION_EXPRESSION {
+            return self.check_type_assertion(id);
+        }
+        if k == NODE_CONDITIONAL_EXPRESSION {
+            return self.check_conditional_expression(id, TY_UNRESOLVED);
         }
         if k == NODE_BINARY_EXPRESSION {
             let left_id = n.first_child;
@@ -8602,10 +9057,7 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn check_if_statement(&mut self, id: u32) -> Result<(), CheckError> {
-        let cond = self.ast.node(id).first_child;
-        let then = self.ast.node(cond).next_sibling;
-        let otherwise = self.ast.node(then).next_sibling;
+    fn check_condition(&mut self, cond: u32) -> Result<u16, CheckError> {
         let cond_ty = self.check_expr(cond)?;
         let cond_kind = self.ast.node(unwrap_parens(self.ast, cond)).kind;
         if cond_ty == TY_VOID {
@@ -8613,6 +9065,91 @@ impl<'a> Checker<'a> {
         } else if cond_kind == Kind::NullKeyword as u16 {
             self.error_at(self.ast.first_token_start(cond), DIAG_ALWAYS_FALSY);
         }
+        Ok(cond_kind)
+    }
+
+    fn check_conditional_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
+        let cond = self.ast.node(id).first_child;
+        let question = self.ast.node(cond).next_sibling;
+        let then = self.ast.node(question).next_sibling;
+        let colon = self.ast.node(then).next_sibling;
+        let otherwise = self.ast.node(colon).next_sibling;
+        let cond_kind = self.check_condition(cond)?;
+        let start = self.flow_facts.len();
+        let joins_start = self.flow_joins.len();
+        let guard = self.condition_guard(cond);
+        let was_reachable = self.reachable;
+        self.reachable = was_reachable && cond_kind != Kind::FalseKeyword as u16;
+        self.apply_guard(guard, true);
+        let yes = self.check_conditional_value(then, context)?;
+        let then_reaches = self.reachable;
+        if then_reaches {
+            self.save_branch_facts(start);
+        }
+        self.rewind_flow(start);
+        self.reachable = was_reachable && cond_kind != Kind::TrueKeyword as u16;
+        self.apply_guard(guard, false);
+        let no = self.check_conditional_value(otherwise, context)?;
+        self.join_branch_facts(cond, start, joins_start, then_reaches);
+        let result = self.join_inferred(yes, no);
+        if context != TY_UNRESOLVED && self.is_assignable(context, result) {
+            let view = if self.has_intersections {
+                self.intersection_object_context(context).unwrap_or(context)
+            } else {
+                context
+            };
+            if self.is_struct_object(view) && !self.conditional_excess_property(then, yes, view) {
+                self.conditional_excess_property(otherwise, no, view);
+            }
+        }
+        Ok(result)
+    }
+
+    fn check_conditional_value(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
+        let inner = unwrap_parens(self.ast, id);
+        let ty = match self.ast.node(inner).kind {
+            NODE_CONDITIONAL_EXPRESSION => return self.check_conditional_expression(inner, context),
+            NODE_CALL_EXPRESSION => self.check_call(inner, context)?,
+            NODE_OBJECT_LITERAL_EXPRESSION => self.check_object_literal(inner, context)?,
+            NODE_ARRAY_LITERAL_EXPRESSION if self.has_tuple_arm(context) => {
+                return Err(CheckError { pos: self.ast.first_token_start(id), reason: "contextual tuple conditional" });
+            }
+            _ => self.check_expr(id)?,
+        };
+        self.contextual_literal(id, ty, context)
+    }
+
+    fn conditional_excess_property(&mut self, id: u32, ty: u32, context: u32) -> bool {
+        if self.ast.node(unwrap_parens(self.ast, id)).kind != NODE_OBJECT_LITERAL_EXPRESSION {
+            return false;
+        }
+        let target = self.struct_types[(context - TY_STRUCT_BASE) as usize];
+        let indexes = self.indexes(context);
+        if target.prop_count == 0 && indexes.iter().all(|index| index.node == NONE) {
+            return false;
+        }
+        let got = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        let first = got.prop_start as usize;
+        for i in first..first + got.prop_count as usize {
+            let property = self.props[i];
+            let mut storage = [0; 16];
+            let name = self.property_name(property, &mut storage);
+            if self.lookup_object_prop_with_hash(context, name, property.hash).is_none()
+                && self.index_for_name(indexes, name).node == NONE
+            {
+                let name = self.ast.node(property.node_id()).first_child;
+                self.error_at(self.ast.node(name).data, DIAG_EXCESS_PROPERTY);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn check_if_statement(&mut self, id: u32) -> Result<(), CheckError> {
+        let cond = self.ast.node(id).first_child;
+        let then = self.ast.node(cond).next_sibling;
+        let otherwise = self.ast.node(then).next_sibling;
+        let cond_kind = self.check_condition(cond)?;
         let start = self.flow_facts.len();
         let joins_start = self.flow_joins.len();
         let guard = self.condition_guard(cond);
@@ -8622,14 +9159,7 @@ impl<'a> Checker<'a> {
         self.check_statement(then)?;
         let then_reaches = self.reachable;
         if then_reaches {
-            let mut i = start;
-            while i < self.flow_facts.len() {
-                let fact = self.flow_facts[i];
-                if self.flow_fact_index(fact.key, start) == i as u32 {
-                    self.flow_joins.push(fact);
-                }
-                i += 1;
-            }
+            self.save_branch_facts(start);
         }
         self.rewind_flow(start);
         self.reachable = was_reachable && cond_kind != Kind::TrueKeyword as u16;
@@ -8637,6 +9167,20 @@ impl<'a> Checker<'a> {
         if otherwise != NONE {
             self.check_statement(otherwise)?;
         }
+        self.join_branch_facts(cond, start, joins_start, then_reaches);
+        Ok(())
+    }
+
+    fn save_branch_facts(&mut self, start: usize) {
+        for i in start..self.flow_facts.len() {
+            let fact = self.flow_facts[i];
+            if self.flow_fact_index(fact.key, start) == i as u32 {
+                self.flow_joins.push(fact);
+            }
+        }
+    }
+
+    fn join_branch_facts(&mut self, cond: u32, start: usize, joins_start: usize, then_reaches: bool) {
         let else_reaches = self.reachable;
         if then_reaches {
             if else_reaches {
@@ -8691,7 +9235,6 @@ impl<'a> Checker<'a> {
         }
         self.flow_joins.truncate(joins_start);
         self.reachable = then_reaches || else_reaches;
-        Ok(())
     }
 
     fn check_namespace_declaration(&mut self, id: u32) -> Result<(), CheckError> {
