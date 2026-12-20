@@ -23,11 +23,11 @@ use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION,
-    NODE_INTERFACE_DECLARATION, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER,
-    NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION,
-    NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE, NODE_RETURN_STATEMENT,
-    NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_LITERAL,
-    NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+    NODE_HERITAGE_CLAUSE, NODE_INTERFACE_DECLARATION, NODE_OBJECT_LITERAL_EXPRESSION,
+    NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION,
+    NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
+    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION,
+    NODE_TYPE_LITERAL, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::{
     self, Kind, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING, FLAG_CONTAINS_ESCAPE,
@@ -79,11 +79,15 @@ const EXT_UNINIT: u8 = 1 << 1;
 const EXT_NO_TYPE_ANN: u8 = 1 << 2;
 const EXT_IS_CONST: u8 = 1 << 3;
 const EXT_VAR_SEEN_IN_SCOPE: u8 = 1 << 4;
+const EXT_IFACE_BASE_RESOLVING: u8 = 1 << 5;
+const EXT_IFACE_FINALIZED: u8 = 1 << 6;
 
 // TSRS diagnostic codes.
 pub const DIAG_DUP_OBJECT_PROPERTY: u32 = 1117;
 pub const DIAG_CONST_INIT: u32 = 1155;
 pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
+pub const DIAG_RECURSIVE_BASE_TYPE: u32 = 2310;
+pub const DIAG_EXTENDS_NON_OBJECT: u32 = 2312;
 pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
 pub const DIAG_PROPERTY_MISSING_ON_TYPE: u32 = 2339;
 pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
@@ -95,6 +99,7 @@ pub const DIAG_OPERATOR_TYPES: u32 = 2365;
 pub const DIAG_COMPARISON_UNINTENTIONAL: u32 = 2367;
 pub const DIAG_DUPLICATE_FUNCTION: u32 = 2393;
 pub const DIAG_SUBSEQUENT_VAR_TYPE: u32 = 2403;
+pub const DIAG_INCORRECTLY_EXTENDS: u32 = 2430;
 pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
 pub const DIAG_USED_BEFORE_ASSIGNED: u32 = 2454;
 pub const DIAG_CIRCULAR_TYPE_ALIAS: u32 = 2456;
@@ -922,6 +927,8 @@ struct Checker<'a> {
     matched_buf: Vec<u8>,
     arg_nodes_buf: Vec<u32>,
     resolving_types: Vec<u32>,
+    resolving_iface_bases: Vec<(u32, bool)>,
+    alias_chain_guard: Vec<u32>,
     coinductive_pairs: Vec<(u32, u32)>,
     struct_depth: u32,
     functions: Vec<FnInfo>,
@@ -979,6 +986,8 @@ impl<'a> Checker<'a> {
             matched_buf: Vec::new(),
             arg_nodes_buf: Vec::new(),
             resolving_types: Vec::new(),
+            resolving_iface_bases: Vec::new(),
+            alias_chain_guard: Vec::new(),
             coinductive_pairs: Vec::new(),
             struct_depth: 0,
             functions: Vec::with_capacity(fn_cap),
@@ -1704,22 +1713,294 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn find_iface_in_resolving_bases(&self, sym_id: u32) -> Option<usize> {
+        let mut k = 0usize;
+        while k < self.resolving_iface_bases.len() {
+            if self.resolving_iface_bases[k].0 == sym_id {
+                return Some(k);
+            }
+            k += 1;
+        }
+        None
+    }
+
+    fn mark_iface_base_cycle(&mut self, found_idx: usize) {
+        let mut m = found_idx;
+        while m < self.resolving_iface_bases.len() {
+            self.resolving_iface_bases[m].1 = true;
+            let cyc_sym = self.resolving_iface_bases[m].0;
+            let tdecl = self.bound.symbols[cyc_sym as usize].type_decl;
+            if tdecl != NONE {
+                let name_pos = self.ast.node(self.ast.node(tdecl).first_child).data;
+                self.error_at(name_pos, DIAG_RECURSIVE_BASE_TYPE);
+            }
+            m += 1;
+        }
+    }
+
+    fn copy_object_props_as_base(
+        &mut self,
+        base_obj_ty: u32,
+        scratch_start: usize,
+        decl_scratch_start: usize,
+    ) {
+        let st = self.struct_types[(base_obj_ty - TY_STRUCT_BASE) as usize];
+        let start = st.prop_start as usize;
+        let count = st.prop_count as usize;
+        let mut j = 0usize;
+        while j < count {
+            let p = self.props[start + j];
+            let pname_bytes = &self.bytes[p.name_start as usize..p.name_end as usize];
+            if self
+                .find_prop_in_scratch(scratch_start, self.prop_scratch.len(), pname_bytes, p.hash)
+                .is_none()
+            {
+                self.prop_scratch.push(ObjectProp {
+                    hash: p.hash,
+                    name_start: p.name_start,
+                    name_end: p.name_end,
+                    ty: p.ty,
+                    decl_node: p.decl_node,
+                });
+                self.prop_decl_scratch.push(NONE);
+            }
+            j += 1;
+        }
+        let _ = decl_scratch_start;
+    }
+
+    fn build_scratch_map(&self, scratch_start: usize) -> Vec<u32> {
+        let count = self.prop_scratch.len() - scratch_start;
+        let cap = next_pow2_usize(count * 2 + 8);
+        let mask = cap - 1;
+        let mut map = vec![NONE; cap];
+        let mut j = 0usize;
+        while j < count {
+            let h = self.prop_scratch[scratch_start + j].hash;
+            let mut slot = (h as usize) & mask;
+            while map[slot] != NONE {
+                slot = (slot + 1) & mask;
+            }
+            map[slot] = j as u32;
+            j += 1;
+        }
+        map
+    }
+
+    fn find_prop_in_scratch_fast(
+        &self,
+        scratch_start: usize,
+        scratch_map: &[u32],
+        name: &[u8],
+        hash: u64,
+    ) -> Option<usize> {
+        let end = self.prop_scratch.len();
+        if scratch_map.is_empty() {
+            return self.find_prop_in_scratch(scratch_start, end, name, hash);
+        }
+        let mask = scratch_map.len() - 1;
+        let name_len = name.len();
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let local_idx = scratch_map[slot];
+            if local_idx == NONE {
+                return None;
+            }
+            let p = self.prop_scratch[scratch_start + local_idx as usize];
+            if p.hash == hash {
+                let s = p.name_start as usize;
+                let e = p.name_end as usize;
+                if e - s == name_len && &self.bytes[s..e] == name {
+                    return Some(scratch_start + local_idx as usize);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn insert_scratch_map(
+        &self,
+        scratch_start: usize,
+        scratch_map: &mut Vec<u32>,
+        local_idx: usize,
+        hash: u64,
+    ) {
+        let count = local_idx + 1;
+        if scratch_map.is_empty() {
+            if count > LINEAR_PROP_THRESHOLD {
+                *scratch_map = self.build_scratch_map(scratch_start);
+            }
+            return;
+        }
+        if (count + 1) * 2 > scratch_map.len() {
+            let new_cap = scratch_map.len() * 2;
+            let new_mask = new_cap - 1;
+            let mut new_map = vec![NONE; new_cap];
+            let mut j = 0usize;
+            while j < count {
+                let h = self.prop_scratch[scratch_start + j].hash;
+                let mut slot = (h as usize) & new_mask;
+                while new_map[slot] != NONE {
+                    slot = (slot + 1) & new_mask;
+                }
+                new_map[slot] = j as u32;
+                j += 1;
+            }
+            *scratch_map = new_map;
+            return;
+        }
+        let mask = scratch_map.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while scratch_map[slot] != NONE {
+            slot = (slot + 1) & mask;
+        }
+        scratch_map[slot] = local_idx as u32;
+    }
+
+    fn validate_heritage_clause(&self, clause_id: u32) -> Result<u32, CheckError> {
+        let cn = *self.ast.node(clause_id);
+        let base_ref = cn.first_child;
+        if base_ref == NONE
+            || self.ast.node(base_ref).kind != parser::NODE_TYPE_REFERENCE
+            || self.ast.node(base_ref).next_sibling != NONE
+        {
+            return Err(CheckError {
+                pos: self.ast.first_token_start(clause_id),
+                reason: "heritage clause",
+            });
+        }
+        let base_name_id = self.ast.node(base_ref).first_child;
+        if base_name_id == NONE {
+            return Err(CheckError {
+                pos: self.ast.first_token_start(base_ref),
+                reason: "heritage clause",
+            });
+        }
+        Ok(base_name_id)
+    }
+
+    fn resolve_interface_base_target(
+        &mut self,
+        base_sym_id: u32,
+        base_name_pos: u32,
+        guard_start: usize,
+    ) -> Result<u32, CheckError> {
+        if let Some(found_idx) = self.find_iface_in_resolving_bases(base_sym_id) {
+            self.mark_iface_base_cycle(found_idx);
+            return Ok(TY_ERROR);
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError {
+                pos: base_name_pos,
+                reason: "type nesting depth exceeded",
+            });
+        }
+        let bflags = self.bound.symbols[base_sym_id as usize].flags;
+        if (bflags & SYMBOL_TYPE_ALIAS) != 0 {
+            // Check alias-chain guard to avoid infinite loops on `type A = B; type B = A;`.
+            let mut gi = guard_start;
+            while gi < self.alias_chain_guard.len() {
+                if self.alias_chain_guard[gi] == base_sym_id {
+                    self.resolve_type_symbol(base_sym_id)?;
+                    return Ok(TY_ERROR);
+                }
+                gi += 1;
+            }
+            let type_decl = self.bound.symbols[base_sym_id as usize].type_decl;
+            if type_decl == NONE {
+                return Ok(TY_ERROR);
+            }
+            let alias_name = self.ast.node(type_decl).first_child;
+            let rhs_id = self.ast.node(alias_name).next_sibling;
+            if rhs_id == NONE {
+                return Err(CheckError {
+                    pos: self.ast.node(type_decl).data,
+                    reason: "type alias",
+                });
+            }
+            let rhs_kind = self.ast.node(rhs_id).kind;
+            if rhs_kind == parser::NODE_TYPE_REFERENCE {
+                let target_name_id = self.ast.node(rhs_id).first_child;
+                if target_name_id == NONE {
+                    return Err(CheckError {
+                        pos: self.ast.first_token_start(rhs_id),
+                        reason: "type reference",
+                    });
+                }
+                let tnn = *self.ast.node(target_name_id);
+                let tname_bytes = &self.bytes[tnn.data as usize..tnn.end as usize];
+                let alias_scope = self.bound.symbols[base_sym_id as usize].scope_id;
+                if let Some(next_sym) =
+                    self.bound.resolve_type(self.bytes, alias_scope, tname_bytes)
+                {
+                    self.alias_chain_guard.push(base_sym_id);
+                    self.struct_depth += 1;
+                    let res = self.resolve_interface_base_target(next_sym, base_name_pos, guard_start);
+                    self.struct_depth -= 1;
+                    self.alias_chain_guard.pop();
+                    return res;
+                }
+                // Not a type symbol: let normal resolution emit TS2749 / TS2304 / unsupported.
+                let save_scope = self.current_scope;
+                self.current_scope = alias_scope;
+                let res = self.resolve_type_node(rhs_id);
+                self.current_scope = save_scope;
+                let resolved = res?;
+                if resolved == TY_ERROR {
+                    return Ok(TY_ERROR);
+                }
+                self.error_at(base_name_pos, DIAG_EXTENDS_NON_OBJECT);
+                return Ok(TY_ERROR);
+            }
+            let resolved = self.resolve_type_symbol(base_sym_id)?;
+            if resolved == TY_ERROR {
+                return Ok(TY_ERROR);
+            }
+            if self.is_struct_object(resolved) {
+                return Ok(resolved);
+            }
+            if self.is_struct_array(resolved) || resolved == TY_EMPTY_ARRAY {
+                return Err(CheckError {
+                    pos: base_name_pos,
+                    reason: "array interface base",
+                });
+            }
+            self.error_at(base_name_pos, DIAG_EXTENDS_NON_OBJECT);
+            return Ok(TY_ERROR);
+        }
+        if (bflags & SYMBOL_INTERFACE) != 0 {
+            return self.resolve_type_symbol(base_sym_id);
+        }
+        Ok(TY_ERROR)
+    }
+
     fn resolve_interface_decl_members(
         &mut self,
         decl_id: u32,
         scratch_start: usize,
         decl_scratch_start: usize,
+        scratch_map: &mut Vec<u32>,
+        heritage_name_pos: u32,
+        emit_diags: bool,
     ) -> Result<(), CheckError> {
         let name_id = self.ast.node(decl_id).first_child;
         let mut member = self.ast.node(name_id).next_sibling;
+        let mut saw_prop = false;
         while member != NONE {
             let mn = *self.ast.node(member);
+            if mn.kind == NODE_HERITAGE_CLAUSE && !saw_prop {
+                // Already validated and processed in phase 1 (bases).
+                self.validate_heritage_clause(member)?;
+                member = mn.next_sibling;
+                continue;
+            }
             if mn.kind != NODE_PROPERTY_SIGNATURE {
                 return Err(CheckError {
                     pos: self.ast.first_token_start(member),
                     reason: "interface member",
                 });
             }
+            saw_prop = true;
             let pname_id = mn.first_child;
             let ptype_id = self.ast.node(pname_id).next_sibling;
             let pnn = *self.ast.node(pname_id);
@@ -1730,25 +2011,40 @@ impl<'a> Checker<'a> {
             } else {
                 TY_ANY
             };
-            if let Some(prev_idx) = self.find_prop_in_scratch(
-                scratch_start,
-                self.prop_scratch.len(),
-                pname_bytes,
-                phash,
-            ) {
+            if let Some(prev_idx) =
+                self.find_prop_in_scratch_fast(scratch_start, scratch_map, pname_bytes, phash)
+            {
                 let prev_prop = self.prop_scratch[prev_idx];
-                let prev_iface = self.prop_decl_scratch[decl_scratch_start + (prev_idx - scratch_start)];
-                if prev_iface == decl_id {
-                    let prev_name = self.ast.node(prev_prop.decl_node).first_child;
-                    self.error_at(self.ast.node(prev_name).data, DIAG_DUPLICATE_IDENTIFIER);
-                    self.error_at(pnn.data, DIAG_DUPLICATE_IDENTIFIER);
-                    if !self.types_structurally_equal(prev_prop.ty, pty) {
-                        self.error_at(pnn.data, DIAG_SUBSEQUENT_PROP_TYPE);
+                let owner_slot = decl_scratch_start + (prev_idx - scratch_start);
+                let prev_iface = self.prop_decl_scratch[owner_slot];
+                if prev_iface == NONE {
+                    // Inherited property from a base interface: allow safe narrower overrides,
+                    // report TS2430 on the derived interface name otherwise.
+                    if emit_diags && !self.is_assignable(prev_prop.ty, pty) {
+                        self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
                     }
-                } else if !self.types_structurally_equal(prev_prop.ty, pty) {
+                    self.prop_scratch[prev_idx] = ObjectProp {
+                        hash: phash,
+                        name_start: pnn.data,
+                        name_end: pnn.end,
+                        ty: pty,
+                        decl_node: member,
+                    };
+                    self.prop_decl_scratch[owner_slot] = decl_id;
+                } else if prev_iface == decl_id {
+                    if emit_diags {
+                        let prev_name = self.ast.node(prev_prop.decl_node).first_child;
+                        self.error_at(self.ast.node(prev_name).data, DIAG_DUPLICATE_IDENTIFIER);
+                        self.error_at(pnn.data, DIAG_DUPLICATE_IDENTIFIER);
+                        if !self.types_structurally_equal(prev_prop.ty, pty) {
+                            self.error_at(pnn.data, DIAG_SUBSEQUENT_PROP_TYPE);
+                        }
+                    }
+                } else if emit_diags && !self.types_structurally_equal(prev_prop.ty, pty) {
                     self.error_at(pnn.data, DIAG_SUBSEQUENT_PROP_TYPE);
                 }
             } else {
+                let local_idx = self.prop_scratch.len() - scratch_start;
                 self.prop_scratch.push(ObjectProp {
                     hash: phash,
                     name_start: pnn.data,
@@ -1757,9 +2053,197 @@ impl<'a> Checker<'a> {
                     decl_node: member,
                 });
                 self.prop_decl_scratch.push(decl_id);
+                self.insert_scratch_map(scratch_start, scratch_map, local_idx, phash);
             }
             member = mn.next_sibling;
         }
+        Ok(())
+    }
+
+    fn collect_interface_props_from_ast(
+        &mut self,
+        sym_id: u32,
+        scratch_start: usize,
+        decl_scratch_start: usize,
+        emit_diags: bool,
+    ) -> Result<(), CheckError> {
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            let tdecl = self.bound.symbols[sym_id as usize].type_decl;
+            let pos = if tdecl != NONE {
+                self.ast.node(tdecl).data
+            } else {
+                0
+            };
+            return Err(CheckError {
+                pos,
+                reason: "type nesting depth exceeded",
+            });
+        }
+        let owner_scope = self.bound.symbols[sym_id as usize].scope_id;
+        let save_scope = self.current_scope;
+        self.current_scope = owner_scope;
+
+        // Collect all merged interface declarations (usually 1).
+        let mut decls: Vec<u32> = Vec::with_capacity(2);
+        let first_decl = self.bound.symbols[sym_id as usize].first_decl;
+        if first_decl != NONE && self.ast.node(first_decl).kind == NODE_INTERFACE_DECLARATION {
+            decls.push(first_decl);
+        }
+        let mut link = self.bound.symbols[sym_id as usize].extra_head;
+        while link != NONE {
+            let d_id = self.bound.extra_decls[link as usize].node_id;
+            if self.ast.node(d_id).kind == NODE_INTERFACE_DECLARATION {
+                decls.push(d_id);
+            }
+            link = self.bound.extra_decls[link as usize].next;
+        }
+
+        // First validate member order and gather optional heritage clauses.
+        let mut heritage_name_pos = 0u32;
+        let mut has_heritage = false;
+        let mut heritages: Vec<(u32, u32)> = Vec::new();
+        let mut di = 0usize;
+        while di < decls.len() {
+            let d_id = decls[di];
+            let name_id = self.ast.node(d_id).first_child;
+            let first_after_name = self.ast.node(name_id).next_sibling;
+            if first_after_name != NONE && self.ast.node(first_after_name).kind == NODE_HERITAGE_CLAUSE {
+                if !has_heritage {
+                    heritage_name_pos = self.ast.node(name_id).data;
+                    has_heritage = true;
+                }
+                heritages.push((d_id, first_after_name));
+            }
+            di += 1;
+        }
+
+        // Phase 1: resolve heritage bases (with cycle detection via `resolving_iface_bases`).
+        if has_heritage {
+            let frame_idx = self.resolving_iface_bases.len();
+            self.resolving_iface_bases.push((sym_id, false));
+            self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_BASE_RESOLVING;
+            let mut hi = 0usize;
+            while hi < heritages.len() {
+                let (_d_id, clause_id) = heritages[hi];
+                let base_name_id = match self.validate_heritage_clause(clause_id) {
+                    Ok(nid) => nid,
+                    Err(e) => {
+                        self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
+                        self.resolving_iface_bases.pop();
+                        self.current_scope = save_scope;
+                        return Err(e);
+                    }
+                };
+                let bnn = *self.ast.node(base_name_id);
+                let base_bytes = &self.bytes[bnn.data as usize..bnn.end as usize];
+                if let Some(base_sym_id) =
+                    self.bound.resolve_type(self.bytes, owner_scope, base_bytes)
+                {
+                    let guard_start = self.alias_chain_guard.len();
+                    self.struct_depth += 1;
+                    let base_res =
+                        self.resolve_interface_base_target(base_sym_id, bnn.data, guard_start);
+                    self.struct_depth -= 1;
+                    self.alias_chain_guard.truncate(guard_start);
+                    let base_ty = match base_res {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
+                            self.resolving_iface_bases.pop();
+                            self.current_scope = save_scope;
+                            return Err(e);
+                        }
+                    };
+                    if !self.resolving_iface_bases[frame_idx].1 && self.is_struct_object(base_ty) {
+                        let base_owner_sym = self.struct_types[(base_ty - TY_STRUCT_BASE) as usize].type_sym_id;
+                        if base_owner_sym != NONE
+                            && (self.sym_flags_ext[base_owner_sym as usize] & EXT_IFACE_FINALIZED)
+                                == 0
+                            && (self.bound.symbols[base_owner_sym as usize].flags & SYMBOL_INTERFACE)
+                                != 0
+                        {
+                            // Cross-reference: `interface A { x: B; } interface B extends A { y: number; }`.
+                            // `A` has an allocated TypeId slot but is not finalized yet; peek its AST
+                            // without re-emitting diagnostics or touching `A`'s finalized slot.
+                            let peek_decl_start = self.prop_decl_scratch.len();
+                            self.struct_depth += 1;
+                            let peek_res = self.collect_interface_props_from_ast(
+                                base_owner_sym,
+                                scratch_start,
+                                decl_scratch_start,
+                                false,
+                            );
+                            self.struct_depth -= 1;
+                            if let Err(e) = peek_res {
+                                self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
+                                self.resolving_iface_bases.pop();
+                                self.current_scope = save_scope;
+                                return Err(e);
+                            }
+                            // Mark peeked base properties as inherited (`NONE`) so overrides in
+                            // `sym_id` are checked via TS2430 instead of merged-declaration TS2717.
+                            let mut pk = peek_decl_start;
+                            while pk < self.prop_decl_scratch.len() {
+                                self.prop_decl_scratch[pk] = NONE;
+                                pk += 1;
+                            }
+                        } else {
+                            self.copy_object_props_as_base(
+                                base_ty,
+                                scratch_start,
+                                decl_scratch_start,
+                            );
+                        }
+                    }
+                } else if self
+                    .bound
+                    .resolve(self.bytes, owner_scope, base_bytes)
+                    .is_some()
+                {
+                    if emit_diags {
+                        self.error_at(bnn.data, DIAG_VALUE_AS_TYPE);
+                    }
+                } else if is_builtin_lib_type(base_bytes) {
+                    self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
+                    self.resolving_iface_bases.pop();
+                    self.current_scope = save_scope;
+                    return Err(CheckError {
+                        pos: bnn.data,
+                        reason: "type annotation",
+                    });
+                } else if emit_diags {
+                    self.error_at(bnn.data, DIAG_CANNOT_FIND_NAME);
+                }
+                hi += 1;
+            }
+            self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
+            self.resolving_iface_bases.pop();
+        }
+
+        // Phase 2: resolve own properties across all merged declarations.
+        let mut scratch_map: Vec<u32> = if (self.prop_scratch.len() - scratch_start) > LINEAR_PROP_THRESHOLD {
+            self.build_scratch_map(scratch_start)
+        } else {
+            Vec::new()
+        };
+        let mut dj = 0usize;
+        while dj < decls.len() {
+            let d_id = decls[dj];
+            let res = self.resolve_interface_decl_members(
+                d_id,
+                scratch_start,
+                decl_scratch_start,
+                &mut scratch_map,
+                heritage_name_pos,
+                emit_diags,
+            );
+            if let Err(e) = res {
+                self.current_scope = save_scope;
+                return Err(e);
+            }
+            dj += 1;
+        }
+        self.current_scope = save_scope;
         Ok(())
     }
 
@@ -1813,41 +2297,21 @@ impl<'a> Checker<'a> {
             self.type_sym_types[sym_id as usize] = obj_ty;
             let scratch_start = self.prop_scratch.len();
             let decl_scratch_start = self.prop_decl_scratch.len();
-            // Collect members from first interface declaration and any merged declarations.
-            let first_decl = self.bound.symbols[sym_id as usize].first_decl;
-            if first_decl != NONE && self.ast.node(first_decl).kind == NODE_INTERFACE_DECLARATION {
-                let res = self.resolve_interface_decl_members(
-                    first_decl,
-                    scratch_start,
-                    decl_scratch_start,
-                );
-                if let Err(e) = res {
-                    self.prop_scratch.truncate(scratch_start);
-                    self.prop_decl_scratch.truncate(decl_scratch_start);
-                    self.current_scope = save_scope;
-                    return Err(e);
-                }
-            }
-            let mut link = self.bound.symbols[sym_id as usize].extra_head;
-            while link != NONE {
-                let d_id = self.bound.extra_decls[link as usize].node_id;
-                if self.ast.node(d_id).kind == NODE_INTERFACE_DECLARATION {
-                    let res = self.resolve_interface_decl_members(
-                        d_id,
-                        scratch_start,
-                        decl_scratch_start,
-                    );
-                    if let Err(e) = res {
-                        self.prop_scratch.truncate(scratch_start);
-                        self.prop_decl_scratch.truncate(decl_scratch_start);
-                        self.current_scope = save_scope;
-                        return Err(e);
-                    }
-                }
-                link = self.bound.extra_decls[link as usize].next;
+            let res = self.collect_interface_props_from_ast(
+                sym_id,
+                scratch_start,
+                decl_scratch_start,
+                true,
+            );
+            if let Err(e) = res {
+                self.prop_scratch.truncate(scratch_start);
+                self.prop_decl_scratch.truncate(decl_scratch_start);
+                self.current_scope = save_scope;
+                return Err(e);
             }
             self.prop_decl_scratch.truncate(decl_scratch_start);
             self.finalize_object_props(obj_ty, scratch_start);
+            self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_FINALIZED;
             self.current_scope = save_scope;
             return Ok(obj_ty);
         }

@@ -94,6 +94,14 @@
         [261, 518, 532, 3]
       ]
     },
+    "interface_extends.ts": {
+      "note": "single-base interface inheritance chain with safe narrower property override, inherited property access, and derived-to-base assignability",
+      "expected_rows": [
+        [261, 154, 159, 10],
+        [261, 209, 214, 10],
+        [261, 234, 238, 1]
+      ]
+    },
     "recursion_and_forward_chain.ts": {
       "note": "bare direct self-call infers never (tag 7), downstream never propagation, forward unannotated call with 2-hop inference chain",
       "expected_rows": [
@@ -168,6 +176,10 @@
         "TS2345 9 33"
       ],
       "note": "unannotated mutual recursion TS7023 on both members, plus nested wrong-argument short-circuit vs arity checks"
+    },
+    "interface_extends.errors.ts": {
+      "tsc_diags": ["TS2430 5 11", "TS2741 14 7", "TS2310 15 11", "TS2304 18 31", "TS2312 22 30", "TS2339 25 34"],
+      "note": "incompatible property override (TS2430), missing inherited forward property (TS2741), self base cycle (TS2310), unknown base (TS2304), non-object base (TS2312), and missing member read (TS2339)"
     },
     "missing_names_and_params.errors.ts": {
       "tsc_diags": ["TS2304 1 11", "TS2304 2 11", "TS2304 3 45", "TS7006 4 18", "TS2349 6 1"],
