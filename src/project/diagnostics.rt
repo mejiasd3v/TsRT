@@ -1,4 +1,4 @@
-use crate::checker;
+use crate::{binder, checker};
 use crate::scanner::{self, Scanner};
 
 // The English templates are from the Apache-2.0 TypeScript 7.1.2 diagnostic
@@ -26,6 +26,9 @@ fn name_at(source: &str, position: u32) -> Option<&str> {
 
 pub fn message(code: u32, source: &str, position: u32) -> Option<String> {
     match code {
+        binder::DIAG_INVALID_USE_IN_STRICT_MODE => Some(format!("Invalid use of '{}' in strict mode.", name_at(source, position)?)),
+        binder::DIAG_INVALID_USE_IN_STRICT_CLASS => Some(format!("Invalid use of '{}'. Class definitions are automatically in strict mode.", name_at(source, position)?)),
+        binder::DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE => Some(format!("Cannot redeclare block-scoped variable '{}'.", name_at(source, position)?)),
         checker::DIAG_CONST_INIT => Some(String::from("'const' declarations must be initialized.")),
         checker::DIAG_DUP_OBJECT_PROPERTY => Some(String::from("An object literal cannot have multiple properties with the same name.")),
         checker::DIAG_CANNOT_FIND_NAME => Some(format!("Cannot find name '{}'.", name_at(source, position)?)),

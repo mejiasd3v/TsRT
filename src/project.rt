@@ -328,18 +328,26 @@ impl<'a> Program<'a> {
     fn schedule_checks(
         &mut self,
         policy: DeclarationPolicy,
-        bound: &binder::BoundProgram,
+        bound: &mut binder::BoundProgram,
         cwd: &str,
     ) -> Result<(), String> {
         if !self.files.iter().any(|range| policy.skips(range.file.kind)) {
             return Ok(());
         }
-        for diagnostic in &bound.diagnostics {
+        let mut kept = 0;
+        for index in 0..bound.diagnostics.len() {
+            let diagnostic = bound.diagnostics[index];
             let (file, pos) = self.location(diagnostic.start);
             if policy.skips(file.kind) {
-                return Err(source_error(file, cwd, pos, "binding diagnostic in an unchecked declaration file"));
+                if !diagnostic.skip_in_declaration {
+                    return Err(source_error(file, cwd, pos, "binding diagnostic in an unchecked declaration file"));
+                }
+            } else {
+                bound.diagnostics[kept] = diagnostic;
+                kept += 1;
             }
         }
+        bound.diagnostics.truncate(kept);
 
         // The binder has already seen the complete program. Remove eager
         // interface and type-alias checks from the statement lists.
@@ -377,6 +385,7 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     };
     let mut options = CheckOptions::compiler();
     options.allow_error_is_error = false;
+    options.reject_strict_mode_names = false;
     options.strict_null_checks = config.strict_null_checks;
     options.strict_function_types = config.strict_function_types;
     options.no_unused_locals = config.no_unused_locals;
@@ -400,7 +409,7 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     for (index, file) in inputs.sources.iter().enumerate() {
         program.append(file, &parsed[index])?;
     }
-    let bound = binder::bind(program.source.as_str(), &program.ast);
+    let mut bound = binder::bind_project(program.source.as_str(), &program.ast);
     let mut missing = false;
     for name in ["Array", "Boolean", "CallableFunction", "Function", "IArguments", "NewableFunction", "Number", "Object", "RegExp", "String"] {
         if !has_global_type(&bound, program.source.as_str(), name) {
@@ -423,7 +432,7 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
             }
         }
     }
-    program.schedule_checks(policy, &bound, cwd)?;
+    program.schedule_checks(policy, &mut bound, cwd)?;
     let checked = checker::check(program.source.as_str(), &program.ast, &bound, options).map_err(|error| {
         let (file, pos) = program.location(error.pos);
         source_error(file, cwd, pos, error.reason)

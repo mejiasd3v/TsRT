@@ -100,6 +100,55 @@ declare namespace AmbientShapes {
     syntax = run(compiler, source.parent, "-p", "..", *FLAGS)
     assert syntax.returncode == 1 and syntax.stdout == "" and "inputs.d.ts(2,1) unsupported" in syntax.stderr, syntax
 
+    put(declarations, "declare function eval(arguments: string): number;\n")
+    calls = "".join(f'const value{index}: number = eval("value");\n' for index in range(32))
+    put(source, prefix + calls + 'const finalValue: number = eval("last");\n')
+    assert check([], 0) == check(["--skipLibCheck", "false"], 0) == ""
+    put(source, prefix + calls + 'const finalValue: number = eval(1);\n')
+    expected_argument = ["main.ts(34,33): error TS2345"]
+    assert DIAGNOSTIC.findall(check([], 2)) == expected_argument
+    assert DIAGNOSTIC.findall(check(["--skipLibCheck", "false"], 2)) == expected_argument
+
+    put(declarations, "declare var arguments: number;\n")
+    put(source, prefix + "const valid: number = arguments;\n")
+    assert check([], 0) == ""
+    expected_name = "../types/inputs.d.ts(1,13): error TS1100: Invalid use of 'arguments' in strict mode."
+    assert check(["--skipLibCheck", "false"], 2).splitlines() == [expected_name]
+
+    put(source, prefix + 'let eval: number = arguments;\n'
+        'class Holder { read(arguments: number): number { return arguments; } }\n')
+    expected_source = [
+        "main.ts(2,5): error TS1100: Invalid use of 'eval' in strict mode.",
+        "main.ts(3,21): error TS1210: Invalid use of 'arguments'. Class definitions are automatically in strict mode.",
+    ]
+    assert check([], 2).splitlines() == expected_source
+    assert check(["--skipLibCheck", "false"], 2).splitlines() == [*expected_source, expected_name]
+
+    put(declarations, "declare const shared: number;\ndeclare const shared: string;\n")
+    put(source, prefix + "const valid: number = shared;\n")
+    assert check([], 0) == ""
+    expected_conflicts = [
+        "../types/inputs.d.ts(1,15): error TS2451: Cannot redeclare block-scoped variable 'shared'.",
+        "../types/inputs.d.ts(2,15): error TS2451: Cannot redeclare block-scoped variable 'shared'.",
+    ]
+    assert check(["--skipLibCheck", "false"], 2).splitlines() == expected_conflicts
+
+    put(declarations, "declare const shared: number;\n")
+    put(source, prefix + 'const shared: string = "source";\nconst invalid: string = shared;\n')
+    expected_visible = [
+        "main.ts(2,7): error TS2451: Cannot redeclare block-scoped variable 'shared'.",
+        "main.ts(3,7): error TS2322",
+    ]
+    assert check([], 2).splitlines() == expected_visible
+    assert check(["--skipLibCheck", "false"], 2).splitlines() == [*expected_visible, expected_conflicts[0]]
+
+    put(declarations, "interface CombinedValue { label: number; left: number; }\n")
+    put(source, prefix + 'interface CombinedValue { label: string; right: string; }\n'
+        'const invalid: CombinedValue = { label: "x", left: 1, right: "y" };\n')
+    expected_merge = ["main.ts(2,27): error TS2717", "main.ts(3,34): error TS2322"]
+    assert DIAGNOSTIC.findall(check([], 2)) == expected_merge
+    assert DIAGNOSTIC.findall(check(["--skipLibCheck", "false"], 2)) == expected_merge
+
 
 def check_strictness_overrides(compiler, oracles, directory):
     libraries = directory / "libraries"
