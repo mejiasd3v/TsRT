@@ -53,3 +53,29 @@ not load the full TypeScript library or model type predicate narrowing.
 
 Other cases check forward calls, multiline functions, unknown identifiers,
 non-callable values, implicit any parameters and invalid arithmetic.
+
+## Upstream TypeScript 7.1.2 compatibility report
+
+[conformance.py](conformance.py) runs bounded, reproducible **strict ES2026
+comparisons on pinned upstream TypeScript 7.1.2 sources**
+(`microsoft/TypeScript` `v7.1.2`, commit
+`715a8bf8d11b6ffac48be74167ea8caefa09e7a7`, matching
+`tests/node_modules/typescript/package.json` `gitHead`). It never executes
+upstream scripts or emitted JavaScript: each eligible `.ts` file is compiled in
+isolation with per-file timeouts by live `tsc 7.1.2` (same flags as
+[differential.py](differential.py)) and the target TsRT binary.
+
+```sh
+# Fetch the pinned emitter-relevant slice into ignored build/emitter-harness/conformance/ts-ref
+# and run up to 100 eligible cases (plus explicit counts for incompatible directives/files)
+python3 tests/conformance.py --fetch --compiler build/rts-o3 --max-eligible 100
+
+# Strict zero-directive-only slice (excludes single-value @target: codemod headers)
+python3 tests/conformance.py --compiler build/rts-o3 --strict-no-directives
+```
+
+These numbers are **not** upstream baseline-test pass rates: incompatible
+directives (`@strict: false`, `@lib`, `@noEmit`, `@module`, etc.), multi-file
+inputs, module syntax, and `unsupported_exit1` rejections remain explicitly
+counted in the generated Markdown and JSON reports under ignored
+`build/emitter-harness/conformance/`.
