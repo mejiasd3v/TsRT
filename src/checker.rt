@@ -16,14 +16,18 @@
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
 use crate::binder::{
-    BoundProgram, DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_FUNCTION,
+    hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER, DIAG_INVALID_USE_IN_STRICT_MODE,
+    SYMBOL_FUNCTION, SYMBOL_INTERFACE, SYMBOL_TYPE_ALIAS,
 };
 use crate::parser::{
-    self, Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EMPTY_STATEMENT,
+    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
+    NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION,
-    NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION,
-    NODE_PROPERTY_ACCESS_EXPRESSION, NODE_RETURN_STATEMENT, NODE_VARIABLE_DECLARATION,
-    NODE_VARIABLE_STATEMENT, NONE,
+    NODE_INTERFACE_DECLARATION, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER,
+    NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION,
+    NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE, NODE_RETURN_STATEMENT,
+    NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_LITERAL,
+    NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::{
     self, Kind, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING, FLAG_CONTAINS_ESCAPE,
@@ -31,7 +35,7 @@ use crate::scanner::{
     FLAG_OCTAL_SPECIFIER, FLAG_SCIENTIFIC, FLAG_UNTERMINATED,
 };
 
-// Public primitive type family tags (matching the `--check` observation contract).
+// Public observable type family tags (matching the `--check` observation contract).
 pub const TAG_UNRESOLVED: u8 = 0;
 pub const TAG_NUMBER: u8 = 1;
 pub const TAG_STRING: u8 = 2;
@@ -42,12 +46,32 @@ pub const TAG_UNDEFINED: u8 = 6;
 pub const TAG_NEVER: u8 = 7;
 pub const TAG_UNKNOWN: u8 = 8;
 pub const TAG_NULL: u8 = 9;
+pub const TAG_OBJECT: u8 = 10;
+pub const TAG_ARRAY: u8 = 11;
 
-// Internal checker tags (never emitted as observation tags).
-const TAG_FUNCTION: u8 = 10;
-const TAG_ERROR_CTOR: u8 = 11;
-const TAG_IS_ERROR: u8 = 12;
-const TAG_RESOLVING: u8 = 254;
+// Internal `u32` type IDs: 0..=9 match the public primitive TAG_* values directly.
+const TY_UNRESOLVED: u32 = 0;
+const TY_NUMBER: u32 = 1;
+const TY_STRING: u32 = 2;
+const TY_BOOLEAN: u32 = 3;
+const TY_VOID: u32 = 4;
+const TY_ANY: u32 = 5;
+const TY_UNDEFINED: u32 = 6;
+const TY_NEVER: u32 = 7;
+const TY_UNKNOWN: u32 = 8;
+const TY_NULL: u32 = 9;
+const TY_FUNCTION: u32 = 10;
+const TY_ERROR_CTOR: u32 = 11;
+const TY_IS_ERROR: u32 = 12;
+const TY_EMPTY_ARRAY: u32 = 13;
+const TY_RESOLVING: u32 = 14;
+const TY_ERROR: u32 = 15;
+const TY_STRUCT_BASE: u32 = 16;
+
+const STRUCT_OBJECT: u8 = 0;
+const STRUCT_ARRAY: u8 = 1;
+const LINEAR_PROP_THRESHOLD: usize = 8;
+const MAX_STRUCT_DEPTH: u32 = 64;
 
 // Per-symbol checker flags (`sym_flags_ext`).
 const EXT_FIRST_DECL_CHECKED: u8 = 1 << 0;
@@ -57,11 +81,14 @@ const EXT_IS_CONST: u8 = 1 << 3;
 const EXT_VAR_SEEN_IN_SCOPE: u8 = 1 << 4;
 
 // TSRS diagnostic codes.
+pub const DIAG_DUP_OBJECT_PROPERTY: u32 = 1117;
 pub const DIAG_CONST_INIT: u32 = 1155;
 pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
 pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
+pub const DIAG_PROPERTY_MISSING_ON_TYPE: u32 = 2339;
 pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
 pub const DIAG_NOT_CALLABLE: u32 = 2349;
+pub const DIAG_EXCESS_PROPERTY: u32 = 2353;
 pub const DIAG_LHS_ARITHMETIC: u32 = 2362;
 pub const DIAG_RHS_ARITHMETIC: u32 = 2363;
 pub const DIAG_OPERATOR_TYPES: u32 = 2365;
@@ -70,11 +97,21 @@ pub const DIAG_DUPLICATE_FUNCTION: u32 = 2393;
 pub const DIAG_SUBSEQUENT_VAR_TYPE: u32 = 2403;
 pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
 pub const DIAG_USED_BEFORE_ASSIGNED: u32 = 2454;
+pub const DIAG_CIRCULAR_TYPE_ALIAS: u32 = 2456;
+pub const DIAG_CANNOT_USE_AS_INDEX: u32 = 2538;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
-pub const DIAG_IMPLICIT_ANY_PARAM: u32 = 7006;
-pub const DIAG_IMPLICIT_ANY_RETURN_CIRCULAR: u32 = 7023;
 pub const DIAG_VOID_TRUTHINESS: u32 = 1345;
 pub const DIAG_OBJECT_UNKNOWN: u32 = 2571;
+pub const DIAG_TYPE_ONLY_VALUE: u32 = 2693;
+pub const DIAG_SUBSEQUENT_PROP_TYPE: u32 = 2717;
+pub const DIAG_MISSING_PROPERTIES: u32 = 2739;
+pub const DIAG_MISSING_PROPERTY: u32 = 2741;
+pub const DIAG_VALUE_AS_TYPE: u32 = 2749;
+pub const DIAG_IMPLICIT_ANY_PARAM: u32 = 7006;
+pub const DIAG_IMPLICIT_ANY_INDEX: u32 = 7015;
+pub const DIAG_IMPLICIT_ANY_RETURN_CIRCULAR: u32 = 7023;
+pub const DIAG_ELEMENT_IMPLICITLY_ANY_INDEX: u32 = 7053;
+pub const DIAG_NO_VALUE_FOR_SHORTHAND: u32 = 18004;
 pub const DIAG_TYPE_UNKNOWN: u32 = 18046;
 pub const DIAG_NULL_OR_UNDEFINED_VALUE: u32 = 18050;
 pub const DIAG_ALWAYS_FALSY: u32 = 2873;
@@ -130,6 +167,29 @@ pub struct CheckDiagnostic {
     pub code: u32,
 }
 
+#[derive(Clone, Copy)]
+pub struct ObjectProp {
+    pub hash: u64,
+    pub name_start: u32,
+    pub name_end: u32,
+    pub ty: u32,
+    pub decl_node: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct StructType {
+    // `STRUCT_OBJECT` (0) or `STRUCT_ARRAY` (1).
+    pub kind: u8,
+    // For `STRUCT_OBJECT`: start index in `props`.
+    // For `STRUCT_ARRAY`: element `TypeId`.
+    pub prop_start: u32,
+    pub prop_count: u32,
+    pub table_offset: u32,
+    // Power-of-two capacity minus 1 (`0` means linear scan is used).
+    pub table_mask: u32,
+    pub type_sym_id: u32,
+}
+
 pub struct FnInfo {
     pub node_id: u32,
     pub sym_id: u32,
@@ -139,7 +199,7 @@ pub struct FnInfo {
     pub param_start: u32,
     pub param_count: u32,
     pub ret_type_node: u32,
-    pub ret_ty: u8,
+    pub ret_ty: u32,
     pub body_checked: bool,
     pub has_circular_diag: bool,
 }
@@ -149,12 +209,13 @@ pub struct ParamInfo {
     pub name_node: u32,
     pub sym_id: u32,
     pub type_node: u32,
-    pub ty: u8,
+    pub ty: u32,
 }
 
 pub struct CheckedProgram {
-    pub sym_types: Vec<u8>,
+    pub sym_types: Vec<u32>,
     pub sym_fn_id: Vec<u32>,
+    pub struct_types: Vec<StructType>,
     pub functions: Vec<FnInfo>,
     pub params: Vec<ParamInfo>,
     pub diagnostics: Vec<CheckDiagnostic>,
@@ -162,7 +223,100 @@ pub struct CheckedProgram {
 
 #[inline(always)]
 pub fn is_observable_tag(tag: u8) -> bool {
-    tag >= TAG_NUMBER && tag <= TAG_NULL
+    tag >= TAG_NUMBER && tag <= TAG_ARRAY
+}
+
+#[inline]
+fn next_pow2_usize(mut n: usize) -> usize {
+    if n <= 4 {
+        return 4;
+    }
+    n -= 1;
+    n |= n >> 1;
+    n |= n >> 2;
+    n |= n >> 4;
+    n |= n >> 8;
+    n |= n >> 16;
+    if usize::BITS == 64 {
+        n |= n >> 32;
+    }
+    n + 1
+}
+
+#[inline]
+fn is_builtin_lib_type(name: &[u8]) -> bool {
+    match name {
+        b"Date"
+        | b"RegExp"
+        | b"Promise"
+        | b"Map"
+        | b"Set"
+        | b"WeakMap"
+        | b"WeakSet"
+        | b"Error"
+        | b"TypeError"
+        | b"RangeError"
+        | b"SyntaxError"
+        | b"ReferenceError"
+        | b"Array"
+        | b"ReadonlyArray"
+        | b"Object"
+        | b"Function"
+        | b"Symbol"
+        | b"BigInt"
+        | b"Number"
+        | b"String"
+        | b"Boolean"
+        | b"JSON"
+        | b"Math"
+        | b"Record"
+        | b"Partial"
+        | b"Required"
+        | b"Readonly"
+        | b"Pick"
+        | b"Omit"
+        | b"Exclude"
+        | b"Extract"
+        | b"NonNullable"
+        | b"ReturnType"
+        | b"Parameters"
+        | b"InstanceType"
+        | b"ConstructorParameters"
+        | b"ArrayBuffer"
+        | b"DataView"
+        | b"Uint8Array"
+        | b"Int8Array"
+        | b"Uint16Array"
+        | b"Int16Array"
+        | b"Uint32Array"
+        | b"Int32Array"
+        | b"Float32Array"
+        | b"Float64Array" => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_numeric_string_literal(s: &[u8]) -> bool {
+    if s.len() < 2 {
+        return false;
+    }
+    let inner = &s[1..s.len() - 1];
+    if inner.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut saw_dot = false;
+    while i < inner.len() {
+        let ch = inner[i];
+        if ch == b'.' && !saw_dot {
+            saw_dot = true;
+        } else if ch < b'0' || ch > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[inline]
@@ -240,20 +394,20 @@ fn numeric_literals_equal(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[inline]
-fn is_assignable(target: u8, source: u8) -> bool {
+fn is_assignable_prim(target: u32, source: u32) -> bool {
     if target == source {
         return true;
     }
-    if target == TAG_ANY || target == TAG_UNKNOWN {
+    if target == TY_ANY || target == TY_UNKNOWN || target == TY_ERROR || source == TY_ERROR {
         return true;
     }
-    if source == TAG_NEVER {
+    if source == TY_NEVER {
         return true;
     }
-    if source == TAG_ANY {
-        return target != TAG_NEVER;
+    if source == TY_ANY {
+        return target != TY_NEVER;
     }
-    if target == TAG_VOID && source == TAG_UNDEFINED {
+    if target == TY_VOID && source == TY_UNDEFINED {
         return true;
     }
     false
@@ -262,6 +416,8 @@ fn is_assignable(target: u8, source: u8) -> bool {
 #[inline]
 fn is_type_node_kind(kind: u16) -> bool {
     kind == parser::NODE_TYPE_REFERENCE
+        || kind == NODE_TYPE_LITERAL
+        || kind == NODE_ARRAY_TYPE
         || kind == Kind::StringKeyword as u16
         || kind == Kind::NumberKeyword as u16
         || kind == Kind::BooleanKeyword as u16
@@ -395,6 +551,26 @@ impl CheckedProgram {
         !self.diagnostics.is_empty()
     }
 
+    #[inline]
+    pub fn tag_of_type(&self, ty: u32) -> u8 {
+        if ty >= TY_NUMBER && ty <= TY_NULL {
+            return ty as u8;
+        }
+        if ty == TY_EMPTY_ARRAY {
+            return TAG_ARRAY;
+        }
+        if ty >= TY_STRUCT_BASE {
+            let idx = (ty - TY_STRUCT_BASE) as usize;
+            if idx < self.struct_types.len() {
+                if self.struct_types[idx].kind == STRUCT_OBJECT {
+                    return TAG_OBJECT;
+                }
+                return TAG_ARRAY;
+            }
+        }
+        TAG_UNRESOLVED
+    }
+
     /// Sort and deduplicate diagnostics, converting byte offsets to 1-based `(line, col)`.
     /// When `check_cli_format` is true, emits `TS<code> <line> <column>\n`.
     /// Otherwise emits `line:column TS<code>\n` (matching normal compiler mode).
@@ -481,7 +657,7 @@ impl CheckedProgram {
                     if fn_id == NONE {
                         return Err("missing function info for FunctionDeclaration");
                     }
-                    let tag = functions[fn_id as usize].ret_ty;
+                    let tag = self.tag_of_type(functions[fn_id as usize].ret_ty);
                     if !is_observable_tag(tag) {
                         return Err("unsupported function return type projection");
                     }
@@ -508,7 +684,7 @@ impl CheckedProgram {
                             if bound.lookup(bytes, psym.scope_id, pname_bytes) != Some(psym_id) {
                                 return Err("owner scope table mismatch for Parameter");
                             }
-                            let ptag = sym_types[psym_id as usize];
+                            let ptag = self.tag_of_type(sym_types[psym_id as usize]);
                             if !is_observable_tag(ptag) {
                                 return Err("unsupported parameter type projection");
                             }
@@ -553,7 +729,7 @@ impl CheckedProgram {
                                         "owner scope table mismatch for VariableDeclaration",
                                     );
                                 }
-                                let dtag = sym_types[dsym_id as usize];
+                                let dtag = self.tag_of_type(sym_types[dsym_id as usize]);
                                 if !is_observable_tag(dtag) {
                                     return Err("unsupported variable type projection");
                                 }
@@ -626,7 +802,7 @@ impl CheckedProgram {
                     if fn_id == NONE {
                         return Err("missing function info for FunctionDeclaration");
                     }
-                    let tag = functions[fn_id as usize].ret_ty;
+                    let tag = self.tag_of_type(functions[fn_id as usize].ret_ty);
                     if !is_observable_tag(tag) {
                         return Err("unsupported function return type projection");
                     }
@@ -651,7 +827,7 @@ impl CheckedProgram {
                             if bound.lookup(bytes, psym.scope_id, pname_bytes) != Some(psym_id) {
                                 return Err("owner scope table mismatch for Parameter");
                             }
-                            let ptag = sym_types[psym_id as usize];
+                            let ptag = self.tag_of_type(sym_types[psym_id as usize]);
                             if !is_observable_tag(ptag) {
                                 return Err("unsupported parameter type projection");
                             }
@@ -694,7 +870,7 @@ impl CheckedProgram {
                                         "owner scope table mismatch for VariableDeclaration",
                                     );
                                 }
-                                let dtag = sym_types[dsym_id as usize];
+                                let dtag = self.tag_of_type(sym_types[dsym_id as usize]);
                                 if !is_observable_tag(dtag) {
                                     return Err("unsupported variable type projection");
                                 }
@@ -732,17 +908,30 @@ struct Checker<'a> {
     bound: &'a BoundProgram,
     opts: CheckOptions,
     node_scope: Vec<u32>,
-    sym_types: Vec<u8>,
+    sym_types: Vec<u32>,
+    type_sym_types: Vec<u32>,
     sym_fn_id: Vec<u32>,
     sym_flags_ext: Vec<u8>,
+    struct_types: Vec<StructType>,
+    props: Vec<ObjectProp>,
+    prop_slots: Vec<u32>,
+    prop_scratch: Vec<ObjectProp>,
+    prop_decl_scratch: Vec<u32>,
+    array_intern_slots: Vec<u32>,
+    array_intern_count: usize,
+    matched_buf: Vec<u8>,
+    arg_nodes_buf: Vec<u32>,
+    resolving_types: Vec<u32>,
+    coinductive_pairs: Vec<(u32, u32)>,
+    struct_depth: u32,
     functions: Vec<FnInfo>,
     params: Vec<ParamInfo>,
-    args_buf: Vec<(u32, u8)>,
+    args_buf: Vec<(u32, u32)>,
     diagnostics: Vec<CheckDiagnostic>,
     current_scope: u32,
     current_fn_id: u32,
-    current_fn_ret_expected: u8,
-    current_fn_inferred_ret: u8,
+    current_fn_ret_expected: u32,
+    current_fn_inferred_ret: u32,
     current_fn_saw_return: bool,
     current_fn_saw_void_return: bool,
     in_fn_body: bool,
@@ -776,17 +965,30 @@ impl<'a> Checker<'a> {
             bound,
             opts,
             node_scope,
-            sym_types: vec![TAG_UNRESOLVED; sym_count],
+            sym_types: vec![TY_UNRESOLVED; sym_count],
+            type_sym_types: vec![TY_UNRESOLVED; sym_count],
             sym_fn_id: vec![NONE; sym_count],
             sym_flags_ext: vec![0u8; sym_count],
+            struct_types: Vec::new(),
+            props: Vec::new(),
+            prop_slots: Vec::new(),
+            prop_scratch: Vec::new(),
+            prop_decl_scratch: Vec::new(),
+            array_intern_slots: Vec::new(),
+            array_intern_count: 0,
+            matched_buf: Vec::new(),
+            arg_nodes_buf: Vec::new(),
+            resolving_types: Vec::new(),
+            coinductive_pairs: Vec::new(),
+            struct_depth: 0,
             functions: Vec::with_capacity(fn_cap),
             params: Vec::with_capacity(fn_cap * 2),
             args_buf: Vec::with_capacity(16),
             diagnostics: Vec::new(),
             current_scope: if scope_count > 0 { 0 } else { NONE },
             current_fn_id: NONE,
-            current_fn_ret_expected: TAG_UNRESOLVED,
-            current_fn_inferred_ret: TAG_UNRESOLVED,
+            current_fn_ret_expected: TY_UNRESOLVED,
+            current_fn_inferred_ret: TY_UNRESOLVED,
             current_fn_saw_return: false,
             current_fn_saw_void_return: false,
             in_fn_body: false,
@@ -801,10 +1003,468 @@ impl<'a> Checker<'a> {
     }
 
     #[inline]
-    fn check_assignable(&mut self, pos: u32, want: u8, got: u8, code: u32) {
-        if !is_assignable(want, got) {
-            self.error_at(pos, code);
+    fn is_struct_object(&self, ty: u32) -> bool {
+        ty >= TY_STRUCT_BASE
+            && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_OBJECT
+    }
+
+    #[inline]
+    fn is_struct_array(&self, ty: u32) -> bool {
+        ty >= TY_STRUCT_BASE
+            && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_ARRAY
+    }
+
+    #[inline]
+    fn array_elem_type(&self, ty: u32) -> u32 {
+        self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start
+    }
+
+    fn alloc_struct_slot(&mut self, kind: u8, type_sym_id: u32) -> u32 {
+        let idx = self.struct_types.len() as u32;
+        self.struct_types.push(StructType {
+            kind,
+            prop_start: 0,
+            prop_count: 0,
+            table_offset: 0,
+            table_mask: 0,
+            type_sym_id,
+        });
+        TY_STRUCT_BASE + idx
+    }
+
+    fn get_or_create_array_type(&mut self, elem_ty: u32) -> u32 {
+        if !self.array_intern_slots.is_empty() {
+            let mask = self.array_intern_slots.len() - 1;
+            let mut idx = (elem_ty.wrapping_mul(0x9E3779B1u32) as usize) & mask;
+            loop {
+                let sidx = self.array_intern_slots[idx];
+                if sidx == NONE {
+                    break;
+                }
+                if self.struct_types[sidx as usize].prop_start == elem_ty {
+                    return TY_STRUCT_BASE + sidx;
+                }
+                idx = (idx + 1) & mask;
+            }
         }
+        let sidx = self.struct_types.len() as u32;
+        self.struct_types.push(StructType {
+            kind: STRUCT_ARRAY,
+            prop_start: elem_ty,
+            prop_count: 0,
+            table_offset: 0,
+            table_mask: 0,
+            type_sym_id: NONE,
+        });
+        self.insert_array_intern(elem_ty, sidx);
+        TY_STRUCT_BASE + sidx
+    }
+
+    fn insert_array_intern(&mut self, elem_ty: u32, sidx: u32) {
+        if self.array_intern_slots.is_empty() {
+            self.array_intern_slots.resize(16, NONE);
+        } else if (self.array_intern_count + 1) * 2 > self.array_intern_slots.len() {
+            let new_cap = self.array_intern_slots.len() * 2;
+            let mut new_slots = vec![NONE; new_cap];
+            let new_mask = new_cap - 1;
+            let mut i = 0usize;
+            while i < self.array_intern_slots.len() {
+                let existing = self.array_intern_slots[i];
+                if existing != NONE {
+                    let ety = self.struct_types[existing as usize].prop_start;
+                    let mut idx = (ety.wrapping_mul(0x9E3779B1u32) as usize) & new_mask;
+                    while new_slots[idx] != NONE {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    new_slots[idx] = existing;
+                }
+                i += 1;
+            }
+            self.array_intern_slots = new_slots;
+        }
+        let mask = self.array_intern_slots.len() - 1;
+        let mut idx = (elem_ty.wrapping_mul(0x9E3779B1u32) as usize) & mask;
+        while self.array_intern_slots[idx] != NONE {
+            idx = (idx + 1) & mask;
+        }
+        self.array_intern_slots[idx] = sidx;
+        self.array_intern_count += 1;
+    }
+
+    #[inline]
+    fn find_prop_in_scratch(
+        &self,
+        start: usize,
+        end: usize,
+        name: &[u8],
+        hash: u64,
+    ) -> Option<usize> {
+        let name_len = name.len();
+        let mut i = start;
+        while i < end {
+            let p = self.prop_scratch[i];
+            if p.hash == hash {
+                let s = p.name_start as usize;
+                let e = p.name_end as usize;
+                if e - s == name_len && &self.bytes[s..e] == name {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn finalize_object_props(&mut self, ty: u32, scratch_start: usize) {
+        let count = self.prop_scratch.len() - scratch_start;
+        let prop_start = self.props.len();
+        let mut i = scratch_start;
+        while i < scratch_start + count {
+            self.props.push(self.prop_scratch[i]);
+            i += 1;
+        }
+        self.prop_scratch.truncate(scratch_start);
+        let mut table_offset = 0u32;
+        let mut table_mask = 0u32;
+        if count > LINEAR_PROP_THRESHOLD {
+            let cap = next_pow2_usize(count * 2);
+            let offset = self.prop_slots.len();
+            self.prop_slots.resize(offset + cap, NONE);
+            let mask = cap - 1;
+            let mut j = 0usize;
+            while j < count {
+                let h = self.props[prop_start + j].hash;
+                let mut slot = (h as usize) & mask;
+                while self.prop_slots[offset + slot] != NONE {
+                    slot = (slot + 1) & mask;
+                }
+                self.prop_slots[offset + slot] = j as u32;
+                j += 1;
+            }
+            table_offset = offset as u32;
+            table_mask = mask as u32;
+        }
+        let st = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        st.prop_start = prop_start as u32;
+        st.prop_count = count as u32;
+        st.table_offset = table_offset;
+        st.table_mask = table_mask;
+    }
+
+    /// Look up property by `(name, hash)` on a `STRUCT_OBJECT` type, returning
+    /// `(local_prop_index, prop_ty)`. O(1) when `prop_count > LINEAR_PROP_THRESHOLD`.
+    #[inline]
+    fn lookup_object_prop_with_hash(
+        &self,
+        obj_ty: u32,
+        name: &[u8],
+        hash: u64,
+    ) -> Option<(u32, u32)> {
+        let st = self.struct_types[(obj_ty - TY_STRUCT_BASE) as usize];
+        if st.kind != STRUCT_OBJECT {
+            return None;
+        }
+        let start = st.prop_start as usize;
+        let count = st.prop_count as usize;
+        if count == 0 {
+            return None;
+        }
+        let name_len = name.len();
+        if st.table_mask == 0 {
+            let mut j = 0usize;
+            while j < count {
+                let p = self.props[start + j];
+                if p.hash == hash {
+                    let s = p.name_start as usize;
+                    let e = p.name_end as usize;
+                    if e - s == name_len && &self.bytes[s..e] == name {
+                        return Some((j as u32, p.ty));
+                    }
+                }
+                j += 1;
+            }
+            return None;
+        }
+        let base = st.table_offset as usize;
+        let mask = st.table_mask as usize;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let local_idx = self.prop_slots[base + slot];
+            if local_idx == NONE {
+                return None;
+            }
+            let p = self.props[start + local_idx as usize];
+            if p.hash == hash {
+                let s = p.name_start as usize;
+                let e = p.name_end as usize;
+                if e - s == name_len && &self.bytes[s..e] == name {
+                    return Some((local_idx, p.ty));
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn lookup_prop_on_type(&self, ty: u32, name: &[u8], hash: u64) -> Option<u32> {
+        if ty >= TY_STRUCT_BASE {
+            let st = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if st.kind == STRUCT_OBJECT {
+                return self.lookup_object_prop_with_hash(ty, name, hash).map(|x| x.1);
+            }
+            if st.kind == STRUCT_ARRAY {
+                if name == b"length" {
+                    return Some(TY_NUMBER);
+                }
+                return None;
+            }
+        }
+        if ty == TY_EMPTY_ARRAY && name == b"length" {
+            return Some(TY_NUMBER);
+        }
+        None
+    }
+
+    fn count_missing_props(&self, target_obj: u32, source_ty: u32) -> u32 {
+        let st = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize];
+        if st.kind != STRUCT_OBJECT {
+            return 0;
+        }
+        let start = st.prop_start as usize;
+        let count = st.prop_count as usize;
+        let mut missing = 0u32;
+        let mut j = 0usize;
+        while j < count {
+            let p = self.props[start + j];
+            let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+            if self.lookup_prop_on_type(source_ty, name, p.hash).is_none() {
+                missing += 1;
+            }
+            j += 1;
+        }
+        missing
+    }
+
+    fn types_structurally_equal(&mut self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        if a < TY_STRUCT_BASE || b < TY_STRUCT_BASE {
+            return false;
+        }
+        let sa = self.struct_types[(a - TY_STRUCT_BASE) as usize];
+        let sb = self.struct_types[(b - TY_STRUCT_BASE) as usize];
+        if sa.kind != sb.kind {
+            return false;
+        }
+        if sa.kind == STRUCT_ARRAY {
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return false;
+            }
+            self.struct_depth += 1;
+            let eq = self.types_structurally_equal(sa.prop_start, sb.prop_start);
+            self.struct_depth -= 1;
+            return eq;
+        }
+        if sa.prop_count != sb.prop_count {
+            return false;
+        }
+        // Coinductive assumption for recursive types.
+        let mut ci = 0usize;
+        while ci < self.coinductive_pairs.len() {
+            let (pa, pb) = self.coinductive_pairs[ci];
+            if (pa == a && pb == b) || (pa == b && pb == a) {
+                return true;
+            }
+            ci += 1;
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
+        self.coinductive_pairs.push((a, b));
+        self.struct_depth += 1;
+        let start = sa.prop_start as usize;
+        let count = sa.prop_count as usize;
+        let mut eq = true;
+        let mut j = 0usize;
+        while j < count {
+            let p = self.props[start + j];
+            let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+            match self.lookup_object_prop_with_hash(b, name, p.hash) {
+                Some((_, b_ty)) => {
+                    if !self.types_structurally_equal(p.ty, b_ty) {
+                        eq = false;
+                        break;
+                    }
+                }
+                None => {
+                    eq = false;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        self.struct_depth -= 1;
+        self.coinductive_pairs.pop();
+        eq
+    }
+
+    fn is_assignable(&mut self, target: u32, source: u32) -> bool {
+        if target < TY_STRUCT_BASE && source < TY_STRUCT_BASE {
+            if is_assignable_prim(target, source) {
+                return true;
+            }
+            return target == TY_EMPTY_ARRAY && source == TY_EMPTY_ARRAY;
+        }
+        if target == source {
+            return true;
+        }
+        if target == TY_ANY || target == TY_UNKNOWN || target == TY_ERROR || source == TY_ERROR {
+            return true;
+        }
+        if source == TY_NEVER {
+            return true;
+        }
+        if source == TY_ANY {
+            return target != TY_NEVER;
+        }
+        if source == TY_EMPTY_ARRAY && self.is_struct_array(target) {
+            return true;
+        }
+        if target == TY_EMPTY_ARRAY {
+            return false;
+        }
+        // Coinductive assumption for recursive object/array types.
+        if target >= TY_STRUCT_BASE && source >= TY_STRUCT_BASE {
+            let mut ci = 0usize;
+            while ci < self.coinductive_pairs.len() {
+                let (pt, ps) = self.coinductive_pairs[ci];
+                if pt == target && ps == source {
+                    return true;
+                }
+                ci += 1;
+            }
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
+        if self.is_struct_array(target) {
+            if !self.is_struct_array(source) {
+                return false;
+            }
+            let t_elem = self.array_elem_type(target);
+            let s_elem = self.array_elem_type(source);
+            self.coinductive_pairs.push((target, source));
+            self.struct_depth += 1;
+            let ok = self.is_assignable(t_elem, s_elem);
+            self.struct_depth -= 1;
+            self.coinductive_pairs.pop();
+            return ok;
+        }
+        if self.is_struct_object(target) {
+            let t_st = self.struct_types[(target - TY_STRUCT_BASE) as usize];
+            if t_st.prop_count == 0 {
+                // `{}` accepts any non-nullish value.
+                return source != TY_NULL && source != TY_UNDEFINED && source != TY_VOID;
+            }
+            if source < TY_STRUCT_BASE && source != TY_EMPTY_ARRAY {
+                return false;
+            }
+            self.coinductive_pairs.push((target, source));
+            self.struct_depth += 1;
+            let start = t_st.prop_start as usize;
+            let count = t_st.prop_count as usize;
+            let mut ok = true;
+            let mut j = 0usize;
+            while j < count {
+                let tp = self.props[start + j];
+                let name = &self.bytes[tp.name_start as usize..tp.name_end as usize];
+                match self.lookup_prop_on_type(source, name, tp.hash) {
+                    Some(sp_ty) => {
+                        if !self.is_assignable(tp.ty, sp_ty) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            self.struct_depth -= 1;
+            self.coinductive_pairs.pop();
+            return ok;
+        }
+        false
+    }
+
+    #[inline]
+    fn check_assignable(&mut self, pos: u32, want: u32, got: u32, code: u32) {
+        if self.is_assignable(want, got) {
+            return;
+        }
+        if self.is_struct_object(want)
+            && (got >= TY_STRUCT_BASE || got == TY_EMPTY_ARRAY)
+        {
+            let missing = self.count_missing_props(want, got);
+            if missing == 1 {
+                self.error_at(pos, DIAG_MISSING_PROPERTY);
+                return;
+            }
+            if missing >= 2 {
+                self.error_at(pos, DIAG_MISSING_PROPERTIES);
+                return;
+            }
+        }
+        self.error_at(pos, code);
+    }
+
+    #[inline]
+    fn has_multiple_decls_of_kind(&self, sym_id: u32, target_kind: u16) -> bool {
+        let sym = &self.bound.symbols[sym_id as usize];
+        let mut count = 0u32;
+        if sym.first_decl != NONE && self.ast.node(sym.first_decl).kind == target_kind {
+            count += 1;
+        }
+        let mut link = sym.extra_head;
+        while link != NONE {
+            let d_id = self.bound.extra_decls[link as usize].node_id;
+            if self.ast.node(d_id).kind == target_kind {
+                count += 1;
+                if count > 1 {
+                    return true;
+                }
+            }
+            link = self.bound.extra_decls[link as usize].next;
+        }
+        false
+    }
+
+    #[inline]
+    fn has_multiple_value_decls(&self, sym_id: u32) -> bool {
+        let sym = &self.bound.symbols[sym_id as usize];
+        let mut count = 0u32;
+        if sym.first_decl != NONE {
+            let k = self.ast.node(sym.first_decl).kind;
+            if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION {
+                count += 1;
+            }
+        }
+        let mut link = sym.extra_head;
+        while link != NONE {
+            let d_id = self.bound.extra_decls[link as usize].node_id;
+            let k = self.ast.node(d_id).kind;
+            if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION {
+                count += 1;
+                if count > 1 {
+                    return true;
+                }
+            }
+            link = self.bound.extra_decls[link as usize].next;
+        }
+        false
     }
 
     #[inline]
@@ -895,42 +1555,426 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn parse_annotation(&self, id: u32) -> Result<u8, CheckError> {
-        let n = self.ast.node(id);
+    fn resolve_type_node(&mut self, id: u32) -> Result<u32, CheckError> {
+        let n = *self.ast.node(id);
         let k = n.kind;
         if k == Kind::StringKeyword as u16 {
-            return Ok(TAG_STRING);
+            return Ok(TY_STRING);
         }
         if k == Kind::NumberKeyword as u16 {
-            return Ok(TAG_NUMBER);
+            return Ok(TY_NUMBER);
         }
         if k == Kind::BooleanKeyword as u16 {
-            return Ok(TAG_BOOLEAN);
+            return Ok(TY_BOOLEAN);
         }
         if k == Kind::VoidKeyword as u16 {
-            return Ok(TAG_VOID);
+            return Ok(TY_VOID);
         }
         if k == Kind::AnyKeyword as u16 {
-            return Ok(TAG_ANY);
+            return Ok(TY_ANY);
         }
         if k == Kind::NeverKeyword as u16 {
-            return Ok(TAG_NEVER);
+            return Ok(TY_NEVER);
         }
         if k == Kind::UnknownKeyword as u16 {
-            return Ok(TAG_UNKNOWN);
+            return Ok(TY_UNKNOWN);
         }
         if self.opts.allow_extended_types {
             if k == Kind::UndefinedKeyword as u16 {
-                return Ok(TAG_UNDEFINED);
+                return Ok(TY_UNDEFINED);
             }
             if k == Kind::NullKeyword as u16 {
-                return Ok(TAG_NULL);
+                return Ok(TY_NULL);
             }
+        }
+        if k == parser::NODE_TYPE_REFERENCE {
+            let name_id = n.first_child;
+            if name_id == NONE {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(id),
+                    reason: "type reference",
+                });
+            }
+            let name_node = *self.ast.node(name_id);
+            let name_bytes = &self.bytes[name_node.data as usize..name_node.end as usize];
+            if self.current_scope != NONE {
+                if let Some(sym_id) =
+                    self.bound.resolve_type(self.bytes, self.current_scope, name_bytes)
+                {
+                    return self.resolve_type_symbol(sym_id);
+                }
+                if self
+                    .bound
+                    .resolve(self.bytes, self.current_scope, name_bytes)
+                    .is_some()
+                {
+                    self.error_at(name_node.data, DIAG_VALUE_AS_TYPE);
+                    return Ok(TY_ERROR);
+                }
+            }
+            if is_builtin_lib_type(name_bytes) {
+                return Err(CheckError {
+                    pos: name_node.data,
+                    reason: "type annotation",
+                });
+            }
+            self.error_at(name_node.data, DIAG_CANNOT_FIND_NAME);
+            return Ok(TY_ERROR);
+        }
+        if k == NODE_ARRAY_TYPE {
+            let elem_node = n.first_child;
+            if elem_node == NONE {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(id),
+                    reason: "array type",
+                });
+            }
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(id),
+                    reason: "type nesting depth exceeded",
+                });
+            }
+            self.struct_depth += 1;
+            let elem_ty = self.resolve_type_node(elem_node)?;
+            self.struct_depth -= 1;
+            return Ok(self.get_or_create_array_type(elem_ty));
+        }
+        if k == NODE_TYPE_LITERAL {
+            if self.struct_depth >= MAX_STRUCT_DEPTH {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(id),
+                    reason: "type nesting depth exceeded",
+                });
+            }
+            let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+            self.struct_depth += 1;
+            let scratch_start = self.prop_scratch.len();
+            let mut member = n.first_child;
+            while member != NONE {
+                let mn = *self.ast.node(member);
+                if mn.kind != NODE_PROPERTY_SIGNATURE {
+                    self.prop_scratch.truncate(scratch_start);
+                    self.struct_depth -= 1;
+                    return Err(CheckError {
+                        pos: self.ast.first_token_start(member),
+                        reason: "type literal member",
+                    });
+                }
+                let pname_id = mn.first_child;
+                let ptype_id = self.ast.node(pname_id).next_sibling;
+                let pnn = *self.ast.node(pname_id);
+                let pname_bytes = &self.bytes[pnn.data as usize..pnn.end as usize];
+                let phash = hash_bytes(pname_bytes);
+                let pty = if ptype_id != NONE {
+                    self.resolve_type_node(ptype_id)?
+                } else {
+                    TY_ANY
+                };
+                if let Some(prev_idx) = self.find_prop_in_scratch(
+                    scratch_start,
+                    self.prop_scratch.len(),
+                    pname_bytes,
+                    phash,
+                ) {
+                    let prev_decl = self.prop_scratch[prev_idx].decl_node;
+                    if prev_decl != NONE {
+                        let prev_name = self.ast.node(prev_decl).first_child;
+                        self.error_at(self.ast.node(prev_name).data, DIAG_DUPLICATE_IDENTIFIER);
+                    }
+                    self.error_at(pnn.data, DIAG_DUPLICATE_IDENTIFIER);
+                } else {
+                    self.prop_scratch.push(ObjectProp {
+                        hash: phash,
+                        name_start: pnn.data,
+                        name_end: pnn.end,
+                        ty: pty,
+                        decl_node: member,
+                    });
+                }
+                member = mn.next_sibling;
+            }
+            self.struct_depth -= 1;
+            self.finalize_object_props(obj_ty, scratch_start);
+            return Ok(obj_ty);
         }
         Err(CheckError {
             pos: self.ast.first_token_start(id),
             reason: "type annotation",
         })
+    }
+
+    fn resolve_interface_decl_members(
+        &mut self,
+        decl_id: u32,
+        scratch_start: usize,
+        decl_scratch_start: usize,
+    ) -> Result<(), CheckError> {
+        let name_id = self.ast.node(decl_id).first_child;
+        let mut member = self.ast.node(name_id).next_sibling;
+        while member != NONE {
+            let mn = *self.ast.node(member);
+            if mn.kind != NODE_PROPERTY_SIGNATURE {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(member),
+                    reason: "interface member",
+                });
+            }
+            let pname_id = mn.first_child;
+            let ptype_id = self.ast.node(pname_id).next_sibling;
+            let pnn = *self.ast.node(pname_id);
+            let pname_bytes = &self.bytes[pnn.data as usize..pnn.end as usize];
+            let phash = hash_bytes(pname_bytes);
+            let pty = if ptype_id != NONE {
+                self.resolve_type_node(ptype_id)?
+            } else {
+                TY_ANY
+            };
+            if let Some(prev_idx) = self.find_prop_in_scratch(
+                scratch_start,
+                self.prop_scratch.len(),
+                pname_bytes,
+                phash,
+            ) {
+                let prev_prop = self.prop_scratch[prev_idx];
+                let prev_iface = self.prop_decl_scratch[decl_scratch_start + (prev_idx - scratch_start)];
+                if prev_iface == decl_id {
+                    let prev_name = self.ast.node(prev_prop.decl_node).first_child;
+                    self.error_at(self.ast.node(prev_name).data, DIAG_DUPLICATE_IDENTIFIER);
+                    self.error_at(pnn.data, DIAG_DUPLICATE_IDENTIFIER);
+                    if !self.types_structurally_equal(prev_prop.ty, pty) {
+                        self.error_at(pnn.data, DIAG_SUBSEQUENT_PROP_TYPE);
+                    }
+                } else if !self.types_structurally_equal(prev_prop.ty, pty) {
+                    self.error_at(pnn.data, DIAG_SUBSEQUENT_PROP_TYPE);
+                }
+            } else {
+                self.prop_scratch.push(ObjectProp {
+                    hash: phash,
+                    name_start: pnn.data,
+                    name_end: pnn.end,
+                    ty: pty,
+                    decl_node: member,
+                });
+                self.prop_decl_scratch.push(decl_id);
+            }
+            member = mn.next_sibling;
+        }
+        Ok(())
+    }
+
+    fn resolve_type_symbol(&mut self, sym_id: u32) -> Result<u32, CheckError> {
+        let cur_ty = self.type_sym_types[sym_id as usize];
+        if cur_ty != TY_UNRESOLVED && cur_ty != TY_RESOLVING {
+            return Ok(cur_ty);
+        }
+        if cur_ty == TY_RESOLVING {
+            // Circular type alias chain: emit TS2456 on every alias in the cycle.
+            let mut found_idx = self.resolving_types.len();
+            let mut k = 0usize;
+            while k < self.resolving_types.len() {
+                if self.resolving_types[k] == sym_id {
+                    found_idx = k;
+                    break;
+                }
+                k += 1;
+            }
+            if found_idx < self.resolving_types.len() {
+                let mut m = found_idx;
+                while m < self.resolving_types.len() {
+                    let cyc_sym = self.resolving_types[m];
+                    let tdecl = self.bound.symbols[cyc_sym as usize].type_decl;
+                    if tdecl != NONE {
+                        let name_pos = self.ast.node(self.ast.node(tdecl).first_child).data;
+                        self.error_at(name_pos, DIAG_CIRCULAR_TYPE_ALIAS);
+                    }
+                    m += 1;
+                }
+            } else {
+                let tdecl = self.bound.symbols[sym_id as usize].type_decl;
+                if tdecl != NONE {
+                    let name_pos = self.ast.node(self.ast.node(tdecl).first_child).data;
+                    self.error_at(name_pos, DIAG_CIRCULAR_TYPE_ALIAS);
+                }
+            }
+            return Ok(TY_ERROR);
+        }
+        let type_decl = self.bound.symbols[sym_id as usize].type_decl;
+        if type_decl == NONE {
+            return Ok(TY_ERROR);
+        }
+        let flags = self.bound.symbols[sym_id as usize].flags;
+        let owner_scope = self.bound.symbols[sym_id as usize].scope_id;
+        let save_scope = self.current_scope;
+        self.current_scope = owner_scope;
+
+        if (flags & SYMBOL_INTERFACE) != 0 {
+            let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, sym_id);
+            self.type_sym_types[sym_id as usize] = obj_ty;
+            let scratch_start = self.prop_scratch.len();
+            let decl_scratch_start = self.prop_decl_scratch.len();
+            // Collect members from first interface declaration and any merged declarations.
+            let first_decl = self.bound.symbols[sym_id as usize].first_decl;
+            if first_decl != NONE && self.ast.node(first_decl).kind == NODE_INTERFACE_DECLARATION {
+                let res = self.resolve_interface_decl_members(
+                    first_decl,
+                    scratch_start,
+                    decl_scratch_start,
+                );
+                if let Err(e) = res {
+                    self.prop_scratch.truncate(scratch_start);
+                    self.prop_decl_scratch.truncate(decl_scratch_start);
+                    self.current_scope = save_scope;
+                    return Err(e);
+                }
+            }
+            let mut link = self.bound.symbols[sym_id as usize].extra_head;
+            while link != NONE {
+                let d_id = self.bound.extra_decls[link as usize].node_id;
+                if self.ast.node(d_id).kind == NODE_INTERFACE_DECLARATION {
+                    let res = self.resolve_interface_decl_members(
+                        d_id,
+                        scratch_start,
+                        decl_scratch_start,
+                    );
+                    if let Err(e) = res {
+                        self.prop_scratch.truncate(scratch_start);
+                        self.prop_decl_scratch.truncate(decl_scratch_start);
+                        self.current_scope = save_scope;
+                        return Err(e);
+                    }
+                }
+                link = self.bound.extra_decls[link as usize].next;
+            }
+            self.prop_decl_scratch.truncate(decl_scratch_start);
+            self.finalize_object_props(obj_ty, scratch_start);
+            self.current_scope = save_scope;
+            return Ok(obj_ty);
+        }
+
+        if (flags & SYMBOL_TYPE_ALIAS) != 0 {
+            let name_id = self.ast.node(type_decl).first_child;
+            let rhs_id = self.ast.node(name_id).next_sibling;
+            if rhs_id == NONE {
+                self.current_scope = save_scope;
+                return Err(CheckError {
+                    pos: self.ast.node(type_decl).data,
+                    reason: "type alias",
+                });
+            }
+            let rhs_kind = self.ast.node(rhs_id).kind;
+            // Allow recursive array aliases (`type Tree = Tree[]`) and recursive
+            // object type literal aliases (`type Node = { next: Node }`).
+            if rhs_kind == NODE_ARRAY_TYPE {
+                let arr_ty = self.alloc_struct_slot(STRUCT_ARRAY, sym_id);
+                self.type_sym_types[sym_id as usize] = arr_ty;
+                let elem_node = self.ast.node(rhs_id).first_child;
+                if elem_node == NONE {
+                    self.current_scope = save_scope;
+                    return Err(CheckError {
+                        pos: self.ast.first_token_start(rhs_id),
+                        reason: "array type",
+                    });
+                }
+                let elem_res = if self.struct_depth >= MAX_STRUCT_DEPTH {
+                    Err(CheckError {
+                        pos: self.ast.first_token_start(rhs_id),
+                        reason: "type nesting depth exceeded",
+                    })
+                } else {
+                    self.struct_depth += 1;
+                    let r = self.resolve_type_node(elem_node);
+                    self.struct_depth -= 1;
+                    r
+                };
+                self.current_scope = save_scope;
+                let elem_ty = elem_res?;
+                self.struct_types[(arr_ty - TY_STRUCT_BASE) as usize].prop_start = elem_ty;
+                return Ok(arr_ty);
+            }
+            if rhs_kind == NODE_TYPE_LITERAL {
+                let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, sym_id);
+                self.type_sym_types[sym_id as usize] = obj_ty;
+                let scratch_start = self.prop_scratch.len();
+                let mut member = self.ast.node(rhs_id).first_child;
+                while member != NONE {
+                    let mn = *self.ast.node(member);
+                    if mn.kind != NODE_PROPERTY_SIGNATURE {
+                        self.prop_scratch.truncate(scratch_start);
+                        self.current_scope = save_scope;
+                        return Err(CheckError {
+                            pos: self.ast.first_token_start(member),
+                            reason: "type literal member",
+                        });
+                    }
+                    let pname_id = mn.first_child;
+                    let ptype_id = self.ast.node(pname_id).next_sibling;
+                    let pnn = *self.ast.node(pname_id);
+                    let pname_bytes = &self.bytes[pnn.data as usize..pnn.end as usize];
+                    let phash = hash_bytes(pname_bytes);
+                    let pty = if ptype_id != NONE {
+                        match self.resolve_type_node(ptype_id) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                self.prop_scratch.truncate(scratch_start);
+                                self.current_scope = save_scope;
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        TY_ANY
+                    };
+                    if let Some(prev_idx) = self.find_prop_in_scratch(
+                        scratch_start,
+                        self.prop_scratch.len(),
+                        pname_bytes,
+                        phash,
+                    ) {
+                        let prev_decl = self.prop_scratch[prev_idx].decl_node;
+                        if prev_decl != NONE {
+                            let prev_name = self.ast.node(prev_decl).first_child;
+                            self.error_at(self.ast.node(prev_name).data, DIAG_DUPLICATE_IDENTIFIER);
+                        }
+                        self.error_at(pnn.data, DIAG_DUPLICATE_IDENTIFIER);
+                    } else {
+                        self.prop_scratch.push(ObjectProp {
+                            hash: phash,
+                            name_start: pnn.data,
+                            name_end: pnn.end,
+                            ty: pty,
+                            decl_node: member,
+                        });
+                    }
+                    member = mn.next_sibling;
+                }
+                self.finalize_object_props(obj_ty, scratch_start);
+                self.current_scope = save_scope;
+                return Ok(obj_ty);
+            }
+            if self.resolving_types.len() >= MAX_STRUCT_DEPTH as usize {
+                self.current_scope = save_scope;
+                return Err(CheckError {
+                    pos: self.ast.node(name_id).data,
+                    reason: "type alias depth exceeded",
+                });
+            }
+            self.type_sym_types[sym_id as usize] = TY_RESOLVING;
+            self.resolving_types.push(sym_id);
+            let res = self.resolve_type_node(rhs_id);
+            self.resolving_types.pop();
+            self.current_scope = save_scope;
+            let resolved = res?;
+            self.type_sym_types[sym_id as usize] = resolved;
+            return Ok(resolved);
+        }
+
+        self.current_scope = save_scope;
+        Ok(TY_ERROR)
+    }
+
+    #[inline]
+    fn parse_annotation(&mut self, id: u32) -> Result<u32, CheckError> {
+        self.resolve_type_node(id)
     }
 
     fn ingest_bind_diagnostics(&mut self) -> Result<(), CheckError> {
@@ -965,7 +2009,7 @@ impl<'a> Checker<'a> {
                         reason: "missing function symbol",
                     });
                 }
-                let is_dup_decl = self.bound.symbols[fn_sym as usize].decl_count > 1;
+                let is_dup_decl = self.has_multiple_decls_of_kind(fn_sym, NODE_FUNCTION_DECLARATION);
                 if is_dup_decl && self.opts.reject_duplicate_functions {
                     return Err(CheckError {
                         pos: name_pos,
@@ -976,6 +2020,10 @@ impl<'a> Checker<'a> {
                     self.error_at(name_pos, DIAG_DUPLICATE_FUNCTION);
                 }
                 let fn_scope = self.node_scope[stmt as usize];
+                let save_scope = self.current_scope;
+                if fn_scope != NONE {
+                    self.current_scope = fn_scope;
+                }
                 let param_start = self.params.len() as u32;
                 let mut param_count = 0u32;
                 let mut cur = self.ast.node(name_id).next_sibling;
@@ -988,9 +2036,9 @@ impl<'a> Checker<'a> {
                         self.parse_annotation(ptype_id)?
                     } else {
                         self.error_at(ppos, DIAG_IMPLICIT_ANY_PARAM);
-                        TAG_ANY
+                        TY_ANY
                     };
-                    if psym != NONE && self.sym_types[psym as usize] == TAG_UNRESOLVED {
+                    if psym != NONE && self.sym_types[psym as usize] == TY_UNRESOLVED {
                         self.sym_types[psym as usize] = ty;
                     }
                     self.params.push(ParamInfo {
@@ -1004,13 +2052,14 @@ impl<'a> Checker<'a> {
                     cur = self.ast.node(cur).next_sibling;
                 }
                 let mut ret_type_node = NONE;
-                let mut ret_ty = TAG_UNRESOLVED;
+                let mut ret_ty = TY_UNRESOLVED;
                 if cur != NONE && self.ast.node(cur).kind != NODE_BLOCK {
                     ret_type_node = cur;
                     ret_ty = self.parse_annotation(cur)?;
                     cur = self.ast.node(cur).next_sibling;
                 }
                 if cur == NONE || self.ast.node(cur).kind != NODE_BLOCK {
+                    self.current_scope = save_scope;
                     return Err(CheckError {
                         pos: sn.data,
                         reason: "expected {",
@@ -1040,10 +2089,17 @@ impl<'a> Checker<'a> {
                         self.collect_functions_in_list(body_first)?;
                     }
                 }
+                self.current_scope = save_scope;
             } else if sn.kind == NODE_BLOCK && !self.opts.reject_extended_syntax {
                 let block_first = sn.first_child;
                 if block_first != NONE {
+                    let block_scope = self.node_scope[stmt as usize];
+                    let save_scope = self.current_scope;
+                    if block_scope != NONE {
+                        self.current_scope = block_scope;
+                    }
                     self.collect_functions_in_list(block_first)?;
+                    self.current_scope = save_scope;
                 }
             }
             stmt = sn.next_sibling;
@@ -1053,22 +2109,25 @@ impl<'a> Checker<'a> {
 
     /// Resolve a variable symbol's type lazily if referenced before its declaration
     /// in source order (e.g. inside a function body declared above a `const`/`let`/`var`).
-    fn resolve_variable_symbol(&mut self, sym_id: u32) -> Result<u8, CheckError> {
+    fn resolve_variable_symbol(&mut self, sym_id: u32) -> Result<u32, CheckError> {
         let cur_ty = self.sym_types[sym_id as usize];
-        if cur_ty != TAG_UNRESOLVED && cur_ty != TAG_RESOLVING {
+        if cur_ty != TY_UNRESOLVED && cur_ty != TY_RESOLVING {
             return Ok(cur_ty);
         }
-        if cur_ty == TAG_RESOLVING {
-            return Ok(TAG_ANY);
+        if cur_ty == TY_RESOLVING {
+            return Ok(TY_ANY);
         }
-        let first_decl = self.bound.symbols[sym_id as usize].first_decl;
-        if first_decl == NONE || self.ast.node(first_decl).kind != NODE_VARIABLE_DECLARATION {
-            return Ok(TAG_ANY);
+        let value_decl = self.bound.symbols[sym_id as usize].value_decl;
+        if value_decl == NONE || self.ast.node(value_decl).kind != NODE_VARIABLE_DECLARATION {
+            return Ok(TY_ANY);
         }
-        let (name_id, type_id, init_id) = split_var_decl(self.ast, first_decl);
+        let (name_id, type_id, init_id) = split_var_decl(self.ast, value_decl);
         let name_pos = self.ast.node(name_id).data;
         if type_id != NONE {
+            let save_scope = self.current_scope;
+            self.current_scope = self.bound.symbols[sym_id as usize].scope_id;
             let ann = self.parse_annotation(type_id)?;
+            self.current_scope = save_scope;
             self.sym_types[sym_id as usize] = ann;
             if init_id == NONE {
                 self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT;
@@ -1076,12 +2135,12 @@ impl<'a> Checker<'a> {
             return Ok(ann);
         }
         if init_id == NONE {
-            self.sym_types[sym_id as usize] = TAG_ANY;
+            self.sym_types[sym_id as usize] = TY_ANY;
             self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT | EXT_NO_TYPE_ANN;
-            return Ok(TAG_ANY);
+            return Ok(TY_ANY);
         }
         // Evaluate initializer in the variable's owning scope with cycle guard.
-        self.sym_types[sym_id as usize] = TAG_RESOLVING;
+        self.sym_types[sym_id as usize] = TY_RESOLVING;
         let save_scope = self.current_scope;
         let save_in_fn = self.in_fn_body;
         self.current_scope = self.bound.symbols[sym_id as usize].scope_id;
@@ -1089,8 +2148,8 @@ impl<'a> Checker<'a> {
         let init_ty = self.check_expr(init_id)?;
         self.current_scope = save_scope;
         self.in_fn_body = save_in_fn;
-        let resolved = if init_ty == TAG_RESOLVING {
-            TAG_ANY
+        let resolved = if init_ty == TY_RESOLVING {
+            TY_ANY
         } else {
             init_ty
         };
@@ -1100,46 +2159,54 @@ impl<'a> Checker<'a> {
         Ok(resolved)
     }
 
-    fn resolve_identifier(&mut self, name_bytes: &[u8], pos: u32, for_call: bool) -> Result<(u8, u32), CheckError> {
-        let _ = for_call;
+    fn resolve_identifier(&mut self, name_bytes: &[u8], pos: u32, for_call: bool) -> Result<(u32, u32), CheckError> {
         if self.current_scope != NONE {
             if let Some(sym_id) = self.bound.resolve(self.bytes, self.current_scope, name_bytes) {
                 let flags = self.bound.symbols[sym_id as usize].flags;
                 if (flags & SYMBOL_FUNCTION) != 0 {
-                    return Ok((TAG_FUNCTION, sym_id));
+                    return Ok((TY_FUNCTION, sym_id));
                 }
                 let ty = self.resolve_variable_symbol(sym_id)?;
                 let ext = self.sym_flags_ext[sym_id as usize];
                 if !for_call
                     && (ext & EXT_UNINIT) != 0
                     && (ext & EXT_NO_TYPE_ANN) == 0
-                    && ty != TAG_ANY
-                    && ty != TAG_UNDEFINED
-                    && ty != TAG_VOID
+                    && ty != TY_ANY
+                    && ty != TY_UNDEFINED
+                    && ty != TY_VOID
+                    && ty != TY_ERROR
                 {
                     self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
                 }
                 if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
-                    return Ok((TAG_UNDEFINED, sym_id));
+                    return Ok((TY_UNDEFINED, sym_id));
                 }
                 return Ok((ty, sym_id));
             }
+            if self
+                .bound
+                .resolve_type(self.bytes, self.current_scope, name_bytes)
+                .is_some()
+            {
+                self.error_at(pos, DIAG_TYPE_ONLY_VALUE);
+                return Ok((TY_ERROR, NONE));
+            }
         }
         if self.opts.allow_error_is_error && name_bytes == b"Error" {
-            return Ok((TAG_ERROR_CTOR, NONE));
+            return Ok((TY_ERROR_CTOR, NONE));
         }
         self.error_at(pos, DIAG_CANNOT_FIND_NAME);
-        Ok((TAG_ANY, NONE))
+        Ok((TY_ANY, NONE))
     }
 
     /// Resolve and memoize a function's return type (analogous to TSRS
     /// `get_return_type_of_signature`).
-    fn get_return_type_of_fn(&mut self, fn_id: usize) -> Result<u8, CheckError> {
+    fn get_return_type_of_fn(&mut self, fn_id: usize) -> Result<u32, CheckError> {
         let ret_ty = self.functions[fn_id].ret_ty;
-        if ret_ty != TAG_UNRESOLVED && ret_ty != TAG_RESOLVING {
+        if ret_ty != TY_UNRESOLVED && ret_ty != TY_RESOLVING {
             return Ok(ret_ty);
         }
-        if ret_ty == TAG_RESOLVING {
+        if ret_ty == TY_RESOLVING {
             let mut found_idx = self.resolving_fns.len();
             let mut k = 0usize;
             while k < self.resolving_fns.len() {
@@ -1165,19 +2232,19 @@ impl<'a> Checker<'a> {
                 let name_pos = self.ast.node(self.functions[fn_id].name_node).data;
                 self.error_at(name_pos, DIAG_IMPLICIT_ANY_RETURN_CIRCULAR);
             }
-            return Ok(TAG_ANY);
+            return Ok(TY_ANY);
         }
         // Unannotated return type: infer by checking the function body once.
         self.check_function(fn_id)?;
         let final_ty = self.functions[fn_id].ret_ty;
-        if final_ty == TAG_UNRESOLVED || final_ty == TAG_RESOLVING {
-            Ok(TAG_ANY)
+        if final_ty == TY_UNRESOLVED || final_ty == TY_RESOLVING {
+            Ok(TY_ANY)
         } else {
             Ok(final_ty)
         }
     }
 
-    fn check_call(&mut self, call_id: u32, callee_id: u32, first_arg: u32) -> Result<u8, CheckError> {
+    fn check_call(&mut self, call_id: u32, callee_id: u32, first_arg: u32) -> Result<u32, CheckError> {
         let is_paren_callee = self.ast.node(callee_id).kind == NODE_PARENTHESIZED_EXPRESSION;
         let outer_callee_pos = self.ast.first_token_start(callee_id);
         let inner_callee_id = unwrap_parens(self.ast, callee_id);
@@ -1188,27 +2255,41 @@ impl<'a> Checker<'a> {
         let (callee_pos, callee_ty, fn_id) = if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             let obj_id = callee_node.first_child;
             let prop_id = self.ast.node(obj_id).next_sibling;
-            if !self.opts.allow_error_is_error
-                || self.ast.node(obj_id).kind != Kind::Identifier as u16
-                || self.node_bytes(obj_id) != b"Error"
-                || self.node_bytes(prop_id) != b"isError"
+            if self.opts.allow_error_is_error
+                && self.ast.node(obj_id).kind == Kind::Identifier as u16
+                && self.node_bytes(obj_id) == b"Error"
+                && self.node_bytes(prop_id) == b"isError"
             {
-                return Err(CheckError {
-                    pos: outer_callee_pos,
-                    reason: "property access",
-                });
-            }
-            let pos = if is_paren_callee {
-                outer_callee_pos
+                let pos = if is_paren_callee {
+                    outer_callee_pos
+                } else {
+                    self.ast.node(prop_id).data
+                };
+                (pos, TY_IS_ERROR, NONE)
             } else {
-                self.ast.node(prop_id).data
-            };
-            (pos, TAG_IS_ERROR, NONE)
+                let obj_ty = self.check_property_access(inner_callee_id)?;
+                let pos = if is_paren_callee {
+                    outer_callee_pos
+                } else {
+                    self.ast.node(prop_id).data
+                };
+                if obj_ty == TY_UNKNOWN {
+                    let code = if is_paren_callee {
+                        DIAG_OBJECT_UNKNOWN
+                    } else {
+                        DIAG_TYPE_UNKNOWN
+                    };
+                    self.error_at(pos, code);
+                } else if obj_ty != TY_ANY && obj_ty != TY_ERROR {
+                    self.error_at(pos, DIAG_NOT_CALLABLE);
+                }
+                (pos, obj_ty, NONE)
+            }
         } else if callee_node.kind == Kind::Identifier as u16 {
             let name_bytes = self.node_bytes(inner_callee_id);
             let inner_pos = callee_node.data;
             let (ty, sym_id) = self.resolve_identifier(name_bytes, inner_pos, true)?;
-            if ty == TAG_ERROR_CTOR {
+            if ty == TY_ERROR_CTOR {
                 return Err(CheckError {
                     pos: inner_pos,
                     reason: "expected .",
@@ -1219,17 +2300,17 @@ impl<'a> Checker<'a> {
             } else {
                 inner_pos
             };
-            let fid = if ty == TAG_FUNCTION {
+            let fid = if ty == TY_FUNCTION {
                 self.sym_fn_id[sym_id as usize]
             } else {
-                if ty == TAG_UNKNOWN {
+                if ty == TY_UNKNOWN {
                     let code = if is_paren_callee {
                         DIAG_OBJECT_UNKNOWN
                     } else {
                         DIAG_TYPE_UNKNOWN
                     };
                     self.error_at(pos, code);
-                } else if ty != TAG_ANY {
+                } else if ty != TY_ANY && ty != TY_ERROR {
                     self.error_at(pos, DIAG_NOT_CALLABLE);
                 }
                 NONE
@@ -1242,56 +2323,476 @@ impl<'a> Checker<'a> {
             });
         };
 
-        let args_start = self.args_buf.len();
-        let mut cur = first_arg;
-        while cur != NONE {
-            let arg_pos = self.ast.first_token_start(cur);
-            let arg_ty = self.check_expr(cur)?;
-            self.args_buf.push((arg_pos, arg_ty));
-            cur = self.ast.node(cur).next_sibling;
-        }
-        let arg_count = self.args_buf.len() - args_start;
-
-        let result = if fn_id != NONE || callee_ty == TAG_IS_ERROR {
-            let expected_count = if fn_id != NONE {
-                self.functions[fn_id as usize].param_count as usize
+        let result = if fn_id != NONE {
+            let expected_count = self.functions[fn_id as usize].param_count as usize;
+            let node_buf_start = self.arg_nodes_buf.len();
+            let mut cur = first_arg;
+            while cur != NONE {
+                self.arg_nodes_buf.push(cur);
+                cur = self.ast.node(cur).next_sibling;
+            }
+            let arg_count = self.arg_nodes_buf.len() - node_buf_start;
+            if arg_count != expected_count {
+                let mut j = 0usize;
+                while j < arg_count {
+                    let arg_id = self.arg_nodes_buf[node_buf_start + j];
+                    self.check_expr(arg_id)?;
+                    j += 1;
+                }
+                if arg_count < expected_count {
+                    self.error_at(callee_pos, DIAG_WRONG_ARG_COUNT);
+                } else {
+                    let extra_id = self.arg_nodes_buf[node_buf_start + expected_count];
+                    let extra_pos = self.ast.first_token_start(extra_id);
+                    self.error_at(extra_pos, DIAG_WRONG_ARG_COUNT);
+                }
             } else {
-                1usize
-            };
-            if arg_count < expected_count {
-                self.error_at(callee_pos, DIAG_WRONG_ARG_COUNT);
-            } else if arg_count > expected_count {
-                let extra_pos = self.args_buf[args_start + expected_count].0;
-                self.error_at(extra_pos, DIAG_WRONG_ARG_COUNT);
-            } else if fn_id != NONE {
                 let pstart = self.functions[fn_id as usize].param_start as usize;
                 let mut j = 0usize;
                 while j < expected_count {
-                    let (pos, arg_ty) = self.args_buf[args_start + j];
+                    let arg_id = self.arg_nodes_buf[node_buf_start + j];
+                    let arg_pos = self.ast.first_token_start(arg_id);
                     let want = self.params[pstart + j].ty;
-                    if !is_assignable(want, arg_ty) {
-                        self.error_at(pos, DIAG_ARG_NOT_ASSIGNABLE);
-                        break;
+                    let inner_arg = unwrap_parens(self.ast, arg_id);
+                    let ik = self.ast.node(inner_arg).kind;
+                    if want >= TY_STRUCT_BASE
+                        && (ik == NODE_OBJECT_LITERAL_EXPRESSION
+                            || ik == NODE_ARRAY_LITERAL_EXPRESSION)
+                    {
+                        let diag_before = self.diagnostics.len();
+                        self.check_expr_assignable_to(
+                            arg_id,
+                            want,
+                            arg_pos,
+                            DIAG_ARG_NOT_ASSIGNABLE,
+                        )?;
+                        if self.diagnostics.len() > diag_before {
+                            break;
+                        }
+                    } else {
+                        let arg_ty = self.check_expr(arg_id)?;
+                        if !self.is_assignable(want, arg_ty) {
+                            self.check_assignable(arg_pos, want, arg_ty, DIAG_ARG_NOT_ASSIGNABLE);
+                            break;
+                        }
                     }
                     j += 1;
                 }
             }
-            if fn_id == NONE {
-                TAG_BOOLEAN
-            } else if is_direct_self && fn_id == self.current_fn_id {
-                TAG_NEVER
+            self.arg_nodes_buf.truncate(node_buf_start);
+            if is_direct_self && fn_id == self.current_fn_id {
+                TY_NEVER
             } else {
                 self.get_return_type_of_fn(fn_id as usize)?
             }
+        } else if callee_ty == TY_IS_ERROR {
+            let args_start = self.args_buf.len();
+            let mut cur = first_arg;
+            while cur != NONE {
+                let arg_pos = self.ast.first_token_start(cur);
+                let arg_ty = self.check_expr(cur)?;
+                self.args_buf.push((arg_pos, arg_ty));
+                cur = self.ast.node(cur).next_sibling;
+            }
+            let arg_count = self.args_buf.len() - args_start;
+            if arg_count < 1 {
+                self.error_at(callee_pos, DIAG_WRONG_ARG_COUNT);
+            } else if arg_count > 1 {
+                let extra_pos = self.args_buf[args_start + 1].0;
+                self.error_at(extra_pos, DIAG_WRONG_ARG_COUNT);
+            }
+            self.args_buf.truncate(args_start);
+            TY_BOOLEAN
         } else {
-            TAG_ANY
+            let mut cur = first_arg;
+            while cur != NONE {
+                self.check_expr(cur)?;
+                cur = self.ast.node(cur).next_sibling;
+            }
+            if callee_ty == TY_ERROR {
+                TY_ERROR
+            } else {
+                TY_ANY
+            }
         };
         self.direct_self_call = save_direct_self;
-        self.args_buf.truncate(args_start);
         Ok(result)
     }
 
-    fn check_expr(&mut self, id: u32) -> Result<u8, CheckError> {
+    fn check_object_literal(&mut self, obj_id: u32) -> Result<u32, CheckError> {
+        let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+        let scratch_start = self.prop_scratch.len();
+        let mut member = self.ast.node(obj_id).first_child;
+        while member != NONE {
+            let mn = *self.ast.node(member);
+            if mn.kind == NODE_PROPERTY_ASSIGNMENT {
+                let name_id = mn.first_child;
+                let init_id = self.ast.node(name_id).next_sibling;
+                let nn = *self.ast.node(name_id);
+                let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
+                let phash = hash_bytes(name_bytes);
+                let init_ty = match self.check_expr(init_id) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.prop_scratch.truncate(scratch_start);
+                        return Err(e);
+                    }
+                };
+                if let Some(prev_idx) = self.find_prop_in_scratch(
+                    scratch_start,
+                    self.prop_scratch.len(),
+                    name_bytes,
+                    phash,
+                ) {
+                    self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
+                    self.prop_scratch[prev_idx].ty = init_ty;
+                } else {
+                    self.prop_scratch.push(ObjectProp {
+                        hash: phash,
+                        name_start: nn.data,
+                        name_end: nn.end,
+                        ty: init_ty,
+                        decl_node: member,
+                    });
+                }
+            } else if mn.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
+                let name_id = mn.first_child;
+                let nn = *self.ast.node(name_id);
+                let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
+                let phash = hash_bytes(name_bytes);
+                let val_ty = self.resolve_shorthand_value(name_bytes, nn.data)?;
+                if let Some(prev_idx) = self.find_prop_in_scratch(
+                    scratch_start,
+                    self.prop_scratch.len(),
+                    name_bytes,
+                    phash,
+                ) {
+                    self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
+                    self.prop_scratch[prev_idx].ty = val_ty;
+                } else {
+                    self.prop_scratch.push(ObjectProp {
+                        hash: phash,
+                        name_start: nn.data,
+                        name_end: nn.end,
+                        ty: val_ty,
+                        decl_node: member,
+                    });
+                }
+            } else {
+                self.prop_scratch.truncate(scratch_start);
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(member),
+                    reason: "object literal member",
+                });
+            }
+            member = mn.next_sibling;
+        }
+        self.finalize_object_props(obj_ty, scratch_start);
+        Ok(obj_ty)
+    }
+
+    fn resolve_shorthand_value(&mut self, name_bytes: &[u8], pos: u32) -> Result<u32, CheckError> {
+        if self.current_scope != NONE {
+            if let Some(sym_id) = self.bound.resolve(self.bytes, self.current_scope, name_bytes) {
+                let flags = self.bound.symbols[sym_id as usize].flags;
+                if (flags & SYMBOL_FUNCTION) != 0 {
+                    return Err(CheckError {
+                        pos,
+                        reason: "function value",
+                    });
+                }
+                let ty = self.resolve_variable_symbol(sym_id)?;
+                let ext = self.sym_flags_ext[sym_id as usize];
+                if (ext & EXT_UNINIT) != 0
+                    && (ext & EXT_NO_TYPE_ANN) == 0
+                    && ty != TY_ANY
+                    && ty != TY_UNDEFINED
+                    && ty != TY_VOID
+                    && ty != TY_ERROR
+                {
+                    self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
+                }
+                if (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
+                    return Ok(TY_UNDEFINED);
+                }
+                return Ok(ty);
+            }
+        }
+        self.error_at(pos, DIAG_NO_VALUE_FOR_SHORTHAND);
+        Ok(TY_ERROR)
+    }
+
+    fn check_object_literal_against(
+        &mut self,
+        obj_id: u32,
+        target_obj: u32,
+        diag_pos: u32,
+    ) -> Result<u32, CheckError> {
+        let target_count = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_count as usize;
+        if target_count == 0 {
+            // Empty object target `{}` accepts any object literal without excess property errors.
+            self.check_object_literal(obj_id)?;
+            return Ok(target_obj);
+        }
+        let matched_start = self.matched_buf.len();
+        self.matched_buf.resize(matched_start + target_count, 0u8);
+        let seen_start = self.prop_scratch.len();
+        let mut member = self.ast.node(obj_id).first_child;
+        while member != NONE {
+            let mn = *self.ast.node(member);
+            if mn.kind == NODE_PROPERTY_ASSIGNMENT {
+                let name_id = mn.first_child;
+                let init_id = self.ast.node(name_id).next_sibling;
+                let nn = *self.ast.node(name_id);
+                let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
+                let phash = hash_bytes(name_bytes);
+                let is_dup = self
+                    .find_prop_in_scratch(seen_start, self.prop_scratch.len(), name_bytes, phash)
+                    .is_some();
+                if is_dup {
+                    self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
+                } else {
+                    self.prop_scratch.push(ObjectProp {
+                        hash: phash,
+                        name_start: nn.data,
+                        name_end: nn.end,
+                        ty: TY_UNRESOLVED,
+                        decl_node: member,
+                    });
+                }
+                match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
+                    Some((local_idx, prop_ty)) => {
+                        self.matched_buf[matched_start + local_idx as usize] = 1;
+                        let r = self.check_expr_assignable_to(
+                            init_id,
+                            prop_ty,
+                            nn.data,
+                            DIAG_NOT_ASSIGNABLE,
+                        );
+                        if let Err(e) = r {
+                            self.prop_scratch.truncate(seen_start);
+                            self.matched_buf.truncate(matched_start);
+                            return Err(e);
+                        }
+                    }
+                    None => {
+                        if !is_dup {
+                            self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                        }
+                        if let Err(e) = self.check_expr(init_id) {
+                            self.prop_scratch.truncate(seen_start);
+                            self.matched_buf.truncate(matched_start);
+                            return Err(e);
+                        }
+                    }
+                }
+            } else if mn.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
+                let name_id = mn.first_child;
+                let nn = *self.ast.node(name_id);
+                let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
+                let phash = hash_bytes(name_bytes);
+                let is_dup = self
+                    .find_prop_in_scratch(seen_start, self.prop_scratch.len(), name_bytes, phash)
+                    .is_some();
+                if is_dup {
+                    self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
+                } else {
+                    self.prop_scratch.push(ObjectProp {
+                        hash: phash,
+                        name_start: nn.data,
+                        name_end: nn.end,
+                        ty: TY_UNRESOLVED,
+                        decl_node: member,
+                    });
+                }
+                let val_ty = match self.resolve_shorthand_value(name_bytes, nn.data) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.prop_scratch.truncate(seen_start);
+                        self.matched_buf.truncate(matched_start);
+                        return Err(e);
+                    }
+                };
+                match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
+                    Some((local_idx, prop_ty)) => {
+                        self.matched_buf[matched_start + local_idx as usize] = 1;
+                        self.check_assignable(nn.data, prop_ty, val_ty, DIAG_NOT_ASSIGNABLE);
+                    }
+                    None => {
+                        if !is_dup {
+                            self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                        }
+                    }
+                }
+            } else {
+                self.prop_scratch.truncate(seen_start);
+                self.matched_buf.truncate(matched_start);
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(member),
+                    reason: "object literal member",
+                });
+            }
+            member = mn.next_sibling;
+        }
+        self.prop_scratch.truncate(seen_start);
+        let mut missing = 0u32;
+        let mut j = 0usize;
+        while j < target_count {
+            if self.matched_buf[matched_start + j] == 0 {
+                missing += 1;
+            }
+            j += 1;
+        }
+        self.matched_buf.truncate(matched_start);
+        if missing == 1 {
+            self.error_at(diag_pos, DIAG_MISSING_PROPERTY);
+        } else if missing >= 2 {
+            self.error_at(diag_pos, DIAG_MISSING_PROPERTIES);
+        }
+        Ok(target_obj)
+    }
+
+    fn check_array_literal(&mut self, arr_id: u32) -> Result<u32, CheckError> {
+        let mut elem = self.ast.node(arr_id).first_child;
+        if elem == NONE {
+            return Ok(TY_EMPTY_ARRAY);
+        }
+        let mut elem_ty = self.check_expr(elem)?;
+        elem = self.ast.node(elem).next_sibling;
+        while elem != NONE {
+            let next_ty = self.check_expr(elem)?;
+            if elem_ty != next_ty {
+                if elem_ty == TY_EMPTY_ARRAY && self.is_struct_array(next_ty) {
+                    elem_ty = next_ty;
+                } else if next_ty == TY_EMPTY_ARRAY && self.is_struct_array(elem_ty) {
+                    // keep elem_ty
+                } else if elem_ty == TY_ANY || next_ty == TY_ANY {
+                    elem_ty = TY_ANY;
+                } else if elem_ty == TY_NEVER {
+                    elem_ty = next_ty;
+                } else if next_ty == TY_NEVER {
+                    // keep elem_ty
+                } else if elem_ty == TY_ERROR || next_ty == TY_ERROR {
+                    elem_ty = TY_ERROR;
+                } else if !self.types_structurally_equal(elem_ty, next_ty) {
+                    return Err(CheckError {
+                        pos: self.ast.first_token_start(elem),
+                        reason: "heterogeneous array literal",
+                    });
+                }
+            }
+            elem = self.ast.node(elem).next_sibling;
+        }
+        Ok(self.get_or_create_array_type(elem_ty))
+    }
+
+    fn check_array_literal_against(
+        &mut self,
+        arr_id: u32,
+        target_arr: u32,
+    ) -> Result<u32, CheckError> {
+        let elem_target = self.array_elem_type(target_arr);
+        let mut elem = self.ast.node(arr_id).first_child;
+        while elem != NONE {
+            let el_pos = self.ast.first_token_start(elem);
+            self.check_expr_assignable_to(elem, elem_target, el_pos, DIAG_NOT_ASSIGNABLE)?;
+            elem = self.ast.node(elem).next_sibling;
+        }
+        Ok(target_arr)
+    }
+
+    fn check_expr_assignable_to(
+        &mut self,
+        expr_id: u32,
+        target: u32,
+        diag_pos: u32,
+        fallback_code: u32,
+    ) -> Result<u32, CheckError> {
+        let inner_id = unwrap_parens(self.ast, expr_id);
+        let ik = self.ast.node(inner_id).kind;
+        if ik == NODE_OBJECT_LITERAL_EXPRESSION && self.is_struct_object(target) {
+            return self.check_object_literal_against(inner_id, target, diag_pos);
+        }
+        if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(target) {
+            return self.check_array_literal_against(inner_id, target);
+        }
+        let got = self.check_expr(expr_id)?;
+        self.check_assignable(diag_pos, target, got, fallback_code);
+        Ok(got)
+    }
+
+    fn check_property_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
+        let n = *self.ast.node(access_id);
+        let obj_id = n.first_child;
+        let prop_id = self.ast.node(obj_id).next_sibling;
+        let obj_pos = self.ast.first_token_start(obj_id);
+        let prop_node = *self.ast.node(prop_id);
+        let prop_bytes = &self.bytes[prop_node.data as usize..prop_node.end as usize];
+        let obj_ty = self.check_expr(obj_id)?;
+        if obj_ty == TY_ANY || obj_ty == TY_ERROR {
+            return Ok(obj_ty);
+        }
+        if obj_ty == TY_UNKNOWN {
+            self.error_at(obj_pos, DIAG_TYPE_UNKNOWN);
+            return Ok(TY_ANY);
+        }
+        if obj_ty >= TY_STRUCT_BASE || obj_ty == TY_EMPTY_ARRAY {
+            let phash = hash_bytes(prop_bytes);
+            if let Some(prop_ty) = self.lookup_prop_on_type(obj_ty, prop_bytes, phash) {
+                return Ok(prop_ty);
+            }
+            self.error_at(prop_node.data, DIAG_PROPERTY_MISSING_ON_TYPE);
+            return Ok(TY_ERROR);
+        }
+        if obj_ty == TY_STRING && prop_bytes == b"length" {
+            return Ok(TY_NUMBER);
+        }
+        self.error_at(prop_node.data, DIAG_PROPERTY_MISSING_ON_TYPE);
+        Ok(TY_ERROR)
+    }
+
+    fn check_element_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
+        let n = *self.ast.node(access_id);
+        let base_id = n.first_child;
+        let idx_id = self.ast.node(base_id).next_sibling;
+        let base_pos = self.ast.first_token_start(base_id);
+        let idx_pos = self.ast.first_token_start(idx_id);
+        let base_ty = self.check_expr(base_id)?;
+        let idx_ty = self.check_expr(idx_id)?;
+        if base_ty == TY_ANY || base_ty == TY_ERROR {
+            return Ok(base_ty);
+        }
+        if base_ty == TY_UNKNOWN {
+            self.error_at(base_pos, DIAG_TYPE_UNKNOWN);
+            return Ok(TY_ANY);
+        }
+        if self.is_struct_array(base_ty) || base_ty == TY_EMPTY_ARRAY {
+            let elem_ty = if base_ty == TY_EMPTY_ARRAY {
+                TY_ANY
+            } else {
+                self.array_elem_type(base_ty)
+            };
+            if idx_ty == TY_NUMBER || idx_ty == TY_ANY || idx_ty == TY_NEVER || idx_ty == TY_ERROR {
+                return Ok(elem_ty);
+            }
+            if idx_ty == TY_STRING {
+                let inner_idx = unwrap_parens(self.ast, idx_id);
+                if self.ast.node(inner_idx).kind == Kind::StringLiteral as u16
+                    && is_numeric_string_literal(self.node_bytes(inner_idx))
+                {
+                    return Ok(elem_ty);
+                }
+                self.error_at(idx_pos, DIAG_IMPLICIT_ANY_INDEX);
+                return Ok(TY_ANY);
+            }
+            self.error_at(idx_pos, DIAG_CANNOT_USE_AS_INDEX);
+            return Ok(TY_ERROR);
+        }
+        self.error_at(base_pos, DIAG_ELEMENT_IMPLICITLY_ANY_INDEX);
+        Ok(TY_ANY)
+    }
+
+    fn check_expr(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
         if k == NODE_BINARY_EXPRESSION {
@@ -1313,114 +2814,121 @@ impl<'a> Checker<'a> {
             let right = self.check_expr(right_id)?;
             if cat == 3 {
                 // `+`: fast path for the common numeric / string cases.
-                if left == TAG_NUMBER && right == TAG_NUMBER {
-                    return Ok(TAG_NUMBER);
+                if left == TY_NUMBER && right == TY_NUMBER {
+                    return Ok(TY_NUMBER);
                 }
-                if left == TAG_STRING || right == TAG_STRING {
-                    return Ok(TAG_STRING);
+                if left == TY_STRING || right == TY_STRING {
+                    return Ok(TY_STRING);
                 }
-                if left == TAG_UNKNOWN || right == TAG_UNKNOWN {
-                    if left == TAG_UNKNOWN {
+                if left == TY_UNKNOWN || right == TY_UNKNOWN {
+                    if left == TY_UNKNOWN {
                         self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
                     }
-                    if right == TAG_UNKNOWN {
+                    if right == TY_UNKNOWN {
                         self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
                     }
-                    return Ok(TAG_ANY);
+                    return Ok(TY_ANY);
                 }
-                if left == TAG_NULL || left == TAG_UNDEFINED {
+                if left == TY_NULL || left == TY_UNDEFINED {
                     self.error_at(left_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
-                    if right == TAG_NULL || right == TAG_UNDEFINED {
+                    if right == TY_NULL || right == TY_UNDEFINED {
                         self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
                     }
-                    return Ok(TAG_ANY);
+                    return Ok(TY_ANY);
                 }
-                if right == TAG_NULL || right == TAG_UNDEFINED {
+                if right == TY_NULL || right == TY_UNDEFINED {
                     self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
-                    return Ok(TAG_ANY);
+                    return Ok(TY_ANY);
                 }
-                if left == TAG_ANY || right == TAG_ANY {
-                    return Ok(TAG_ANY);
+                if left == TY_ANY || right == TY_ANY || left == TY_ERROR || right == TY_ERROR {
+                    return Ok(TY_ANY);
                 }
                 self.error_at(left_pos, DIAG_OPERATOR_TYPES);
-                return Ok(TAG_ANY);
+                return Ok(TY_ANY);
             }
             if cat == 4 || cat == 5 {
                 // Arithmetic and bitwise operators.
-                if cat == 5 && left == TAG_BOOLEAN && right == TAG_BOOLEAN {
+                if cat == 5 && left == TY_BOOLEAN && right == TY_BOOLEAN {
                     self.error_at(op_pos, DIAG_BITWISE_BOOLEAN);
-                    return Ok(TAG_NUMBER);
+                    return Ok(TY_NUMBER);
                 }
-                if left == TAG_UNKNOWN {
+                if left == TY_UNKNOWN {
                     self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
-                } else if left == TAG_NULL || left == TAG_UNDEFINED {
+                } else if left == TY_NULL || left == TY_UNDEFINED {
                     self.error_at(left_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
-                } else if left != TAG_NUMBER && left != TAG_ANY && left != TAG_NEVER {
+                } else if left != TY_NUMBER && left != TY_ANY && left != TY_NEVER && left != TY_ERROR {
                     self.error_at(left_pos, DIAG_LHS_ARITHMETIC);
                 }
-                if right == TAG_UNKNOWN {
+                if right == TY_UNKNOWN {
                     self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
-                } else if right == TAG_NULL || right == TAG_UNDEFINED {
+                } else if right == TY_NULL || right == TY_UNDEFINED {
                     self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
-                } else if right != TAG_NUMBER && right != TAG_ANY && right != TAG_NEVER {
+                } else if right != TY_NUMBER && right != TY_ANY && right != TY_NEVER && right != TY_ERROR {
                     self.error_at(right_pos, DIAG_RHS_ARITHMETIC);
                 }
-                return Ok(TAG_NUMBER);
+                return Ok(TY_NUMBER);
             }
             if cat == 2 {
                 // Relational (< <= > >=).
                 let mut had_null_or_unknown = false;
-                if left == TAG_UNKNOWN {
+                if left == TY_UNKNOWN {
                     self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
                     had_null_or_unknown = true;
-                } else if left == TAG_NULL || left == TAG_UNDEFINED {
+                } else if left == TY_NULL || left == TY_UNDEFINED {
                     self.error_at(left_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
                     had_null_or_unknown = true;
                 }
-                if right == TAG_UNKNOWN {
+                if right == TY_UNKNOWN {
                     self.error_at(right_pos, DIAG_TYPE_UNKNOWN);
                     had_null_or_unknown = true;
-                } else if right == TAG_NULL || right == TAG_UNDEFINED {
+                } else if right == TY_NULL || right == TY_UNDEFINED {
                     self.error_at(right_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
                     had_null_or_unknown = true;
                 }
                 if !had_null_or_unknown
-                    && left != TAG_ANY
-                    && right != TAG_ANY
-                    && left != TAG_NEVER
-                    && right != TAG_NEVER
+                    && left != TY_ANY
+                    && right != TY_ANY
+                    && left != TY_ERROR
+                    && right != TY_ERROR
+                    && left != TY_NEVER
+                    && right != TY_NEVER
                     && left != right
                 {
                     self.error_at(left_pos, DIAG_OPERATOR_TYPES);
                 }
-                return Ok(TAG_BOOLEAN);
+                return Ok(TY_BOOLEAN);
             }
             if cat == 1 {
                 // Equality (== != === !==).
-                if left != TAG_ANY
-                    && right != TAG_ANY
-                    && left != TAG_UNKNOWN
-                    && right != TAG_UNKNOWN
-                    && left != TAG_NEVER
-                    && right != TAG_NEVER
-                    && left != TAG_NULL
-                    && right != TAG_NULL
-                    && left != TAG_UNDEFINED
-                    && right != TAG_UNDEFINED
-                    && !(left == TAG_VOID && right == TAG_UNDEFINED)
-                    && !(left == TAG_UNDEFINED && right == TAG_VOID)
+                if left != TY_ANY
+                    && right != TY_ANY
+                    && left != TY_ERROR
+                    && right != TY_ERROR
+                    && left != TY_UNKNOWN
+                    && right != TY_UNKNOWN
+                    && left != TY_NEVER
+                    && right != TY_NEVER
+                    && left != TY_NULL
+                    && right != TY_NULL
+                    && left != TY_UNDEFINED
+                    && right != TY_UNDEFINED
+                    && !(left == TY_VOID && right == TY_UNDEFINED)
+                    && !(left == TY_UNDEFINED && right == TY_VOID)
                     && (left != right || self.disjoint_literal_eq(left_id, right_id))
                 {
                     self.error_at(left_pos, DIAG_COMPARISON_UNINTENTIONAL);
                 }
-                return Ok(TAG_BOOLEAN);
+                return Ok(TY_BOOLEAN);
             }
             // Logical (&& || ??) - only valid when result stays in a single primitive family.
             if left == right {
                 return Ok(left);
             }
-            if left == TAG_ANY || right == TAG_ANY {
-                return Ok(TAG_ANY);
+            if left == TY_ANY || right == TY_ANY {
+                return Ok(TY_ANY);
+            }
+            if left == TY_ERROR || right == TY_ERROR {
+                return Ok(TY_ERROR);
             }
             return Err(CheckError {
                 pos: op_pos,
@@ -1429,14 +2937,14 @@ impl<'a> Checker<'a> {
         }
         if k == Kind::NumericLiteral as u16 {
             self.validate_numeric(id)?;
-            return Ok(TAG_NUMBER);
+            return Ok(TY_NUMBER);
         }
         if k == Kind::StringLiteral as u16 {
             self.validate_string(id)?;
-            return Ok(TAG_STRING);
+            return Ok(TY_STRING);
         }
         if k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16 {
-            return Ok(TAG_BOOLEAN);
+            return Ok(TY_BOOLEAN);
         }
         if k == Kind::Identifier as u16 {
             let name_bytes = self.node_bytes(id);
@@ -1444,17 +2952,17 @@ impl<'a> Checker<'a> {
                 if self.current_scope == NONE
                     || self.bound.resolve(self.bytes, self.current_scope, name_bytes).is_none()
                 {
-                    return Ok(TAG_UNDEFINED);
+                    return Ok(TY_UNDEFINED);
                 }
             }
             let (ty, _sym_id) = self.resolve_identifier(name_bytes, n.data, false)?;
-            if ty == TAG_ERROR_CTOR {
+            if ty == TY_ERROR_CTOR {
                 return Err(CheckError {
                     pos: n.data,
                     reason: "expected .",
                 });
             }
-            if ty == TAG_FUNCTION {
+            if ty == TY_FUNCTION {
                 return Err(CheckError {
                     pos: n.data,
                     reason: "function value",
@@ -1469,6 +2977,18 @@ impl<'a> Checker<'a> {
         }
         if k == NODE_PARENTHESIZED_EXPRESSION {
             return self.check_expr(n.first_child);
+        }
+        if k == NODE_OBJECT_LITERAL_EXPRESSION {
+            return self.check_object_literal(id);
+        }
+        if k == NODE_ARRAY_LITERAL_EXPRESSION {
+            return self.check_array_literal(id);
+        }
+        if k == NODE_PROPERTY_ACCESS_EXPRESSION {
+            return self.check_property_access(id);
+        }
+        if k == NODE_ELEMENT_ACCESS_EXPRESSION {
+            return self.check_element_access(id);
         }
         if k == NODE_PREFIX_UNARY_EXPRESSION {
             let op_kind = n.flags;
@@ -1486,30 +3006,24 @@ impl<'a> Checker<'a> {
             let op_pos = self.ast.first_token_start(operand);
             let operand_ty = self.check_expr(operand)?;
             if op_kind == Kind::ExclamationToken as u16 {
-                if operand_ty == TAG_VOID {
+                if operand_ty == TY_VOID {
                     self.error_at(op_pos, DIAG_VOID_TRUTHINESS);
                 } else if !self.opts.reject_extended_syntax
-                    && (operand_ty == TAG_NULL || operand_ty == TAG_UNDEFINED)
+                    && (operand_ty == TY_NULL || operand_ty == TY_UNDEFINED)
                 {
                     self.error_at(op_pos, DIAG_ALWAYS_FALSY);
                 }
-                return Ok(TAG_BOOLEAN);
+                return Ok(TY_BOOLEAN);
             }
-            if operand_ty == TAG_UNKNOWN {
+            if operand_ty == TY_UNKNOWN {
                 self.error_at(op_pos, DIAG_TYPE_UNKNOWN);
-            } else if operand_ty == TAG_NULL || operand_ty == TAG_UNDEFINED {
+            } else if operand_ty == TY_NULL || operand_ty == TY_UNDEFINED {
                 self.error_at(op_pos, DIAG_NULL_OR_UNDEFINED_VALUE);
             }
-            return Ok(TAG_NUMBER);
+            return Ok(TY_NUMBER);
         }
         if k == Kind::NullKeyword as u16 && !self.opts.reject_extended_syntax {
-            return Ok(TAG_NULL);
-        }
-        if k == NODE_PROPERTY_ACCESS_EXPRESSION {
-            return Err(CheckError {
-                pos: self.ast.first_token_start(id),
-                reason: "property access",
-            });
+            return Ok(TY_NULL);
         }
         Err(CheckError {
             pos: self.ast.first_token_start(id),
@@ -1570,7 +3084,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            if self.opts.reject_merged_vars && self.bound.symbols[sym_id as usize].decl_count > 1 {
+            if self.opts.reject_merged_vars && self.has_multiple_value_decls(sym_id) {
                 return Err(CheckError {
                     pos: name_pos,
                     reason: "duplicate declaration",
@@ -1588,14 +3102,14 @@ impl<'a> Checker<'a> {
                 });
             }
 
-            let is_first_decl = self.bound.symbols[sym_id as usize].first_decl == decl_id;
+            let is_first_decl = self.bound.symbols[sym_id as usize].value_decl == decl_id;
             if is_first_decl && (self.sym_flags_ext[sym_id as usize] & EXT_FIRST_DECL_CHECKED) != 0 {
                 // Initializer was already checked during forward resolution.
                 self.sym_flags_ext[sym_id as usize] |= EXT_VAR_SEEN_IN_SCOPE;
                 decl_id = decl_node.next_sibling;
                 continue;
             }
-            if is_first_decl && self.sym_types[sym_id as usize] == TAG_UNRESOLVED {
+            if is_first_decl && self.sym_types[sym_id as usize] == TY_UNRESOLVED {
                 if is_const && init_id == NONE {
                     self.error_at(name_pos, DIAG_CONST_INIT);
                 }
@@ -1610,8 +3124,12 @@ impl<'a> Checker<'a> {
                 if let Some(want) = ann_ty {
                     self.sym_types[sym_id as usize] = want;
                     if init_id != NONE {
-                        let value = self.check_expr(init_id)?;
-                        self.check_assignable(name_pos, want, value, DIAG_NOT_ASSIGNABLE);
+                        self.check_expr_assignable_to(
+                            init_id,
+                            want,
+                            name_pos,
+                            DIAG_NOT_ASSIGNABLE,
+                        )?;
                     } else {
                         self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT;
                     }
@@ -1619,7 +3137,7 @@ impl<'a> Checker<'a> {
                     let value = self.check_expr(init_id)?;
                     self.sym_types[sym_id as usize] = value;
                 } else {
-                    self.sym_types[sym_id as usize] = TAG_ANY;
+                    self.sym_types[sym_id as usize] = TY_ANY;
                     self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT | EXT_NO_TYPE_ANN;
                 }
                 self.sym_flags_ext[sym_id as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
@@ -1630,8 +3148,12 @@ impl<'a> Checker<'a> {
                     self.error_at(name_pos, DIAG_CONST_INIT);
                 }
                 if init_id != NONE {
-                    let value = self.check_expr(init_id)?;
-                    self.check_assignable(name_pos, want, value, DIAG_NOT_ASSIGNABLE);
+                    self.check_expr_assignable_to(
+                        init_id,
+                        want,
+                        name_pos,
+                        DIAG_NOT_ASSIGNABLE,
+                    )?;
                     self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
                 } else {
                     self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT;
@@ -1647,8 +3169,12 @@ impl<'a> Checker<'a> {
                 };
                 let decl_ty = if let Some(want) = ann_ty {
                     if init_id != NONE {
-                        let value = self.check_expr(init_id)?;
-                        self.check_assignable(name_pos, want, value, DIAG_NOT_ASSIGNABLE);
+                        self.check_expr_assignable_to(
+                            init_id,
+                            want,
+                            name_pos,
+                            DIAG_NOT_ASSIGNABLE,
+                        )?;
                         self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
                     }
                     want
@@ -1657,9 +3183,9 @@ impl<'a> Checker<'a> {
                     self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
                     value
                 } else {
-                    TAG_ANY
+                    TY_ANY
                 };
-                if decl_ty != existing {
+                if !self.types_structurally_equal(decl_ty, existing) {
                     self.error_at(name_pos, DIAG_SUBSEQUENT_VAR_TYPE);
                 }
                 let _ = is_let;
@@ -1674,36 +3200,51 @@ impl<'a> Checker<'a> {
         let expr_id = ret_node.first_child;
         if expr_id == NONE {
             self.current_fn_saw_void_return = true;
-            if self.current_fn_ret_expected != TAG_UNRESOLVED
-                && self.current_fn_ret_expected != TAG_VOID
-                && self.current_fn_ret_expected != TAG_ANY
-                && self.current_fn_ret_expected != TAG_UNKNOWN
+            if self.current_fn_ret_expected != TY_UNRESOLVED
+                && self.current_fn_ret_expected != TY_VOID
+                && self.current_fn_ret_expected != TY_ANY
+                && self.current_fn_ret_expected != TY_UNKNOWN
+                && self.current_fn_ret_expected != TY_ERROR
             {
                 self.error_at(ret_node.data, DIAG_NOT_ASSIGNABLE);
             }
             return Ok(());
         }
         let save_direct_self = self.direct_self_call;
-        if self.current_fn_ret_expected == TAG_UNRESOLVED && self.current_fn_id != NONE {
+        if self.current_fn_ret_expected == TY_UNRESOLVED && self.current_fn_id != NONE {
             let unwrapped = unwrap_parens(self.ast, expr_id);
             if self.ast.node(unwrapped).kind == NODE_CALL_EXPRESSION {
                 self.direct_self_call = unwrapped;
             }
         }
+        if self.current_fn_ret_expected != TY_UNRESOLVED {
+            let expected = self.current_fn_ret_expected;
+            self.check_expr_assignable_to(expr_id, expected, ret_node.data, DIAG_NOT_ASSIGNABLE)?;
+            self.direct_self_call = save_direct_self;
+            return Ok(());
+        }
         let val_ty = self.check_expr(expr_id)?;
         self.direct_self_call = save_direct_self;
-        if self.current_fn_ret_expected != TAG_UNRESOLVED {
-            self.check_assignable(ret_node.data, self.current_fn_ret_expected, val_ty, DIAG_NOT_ASSIGNABLE);
-        } else if !self.current_fn_saw_return {
+        if !self.current_fn_saw_return {
             self.current_fn_inferred_ret = val_ty;
             self.current_fn_saw_return = true;
         } else if self.current_fn_inferred_ret != val_ty {
-            if self.current_fn_inferred_ret == TAG_NEVER {
+            if self.current_fn_inferred_ret == TY_NEVER {
                 self.current_fn_inferred_ret = val_ty;
-            } else if val_ty != TAG_NEVER {
-                if self.current_fn_inferred_ret == TAG_ANY || val_ty == TAG_ANY {
-                    self.current_fn_inferred_ret = TAG_ANY;
-                } else {
+            } else if val_ty != TY_NEVER {
+                if self.current_fn_inferred_ret == TY_ANY || val_ty == TY_ANY {
+                    self.current_fn_inferred_ret = TY_ANY;
+                } else if self.current_fn_inferred_ret == TY_ERROR || val_ty == TY_ERROR {
+                    self.current_fn_inferred_ret = TY_ERROR;
+                } else if self.current_fn_inferred_ret == TY_EMPTY_ARRAY
+                    && self.is_struct_array(val_ty)
+                {
+                    self.current_fn_inferred_ret = val_ty;
+                } else if val_ty == TY_EMPTY_ARRAY
+                    && self.is_struct_array(self.current_fn_inferred_ret)
+                {
+                    // keep inferred array type
+                } else if !self.types_structurally_equal(self.current_fn_inferred_ret, val_ty) {
                     return Err(CheckError {
                         pos: ret_node.data,
                         reason: "union return type",
@@ -1731,6 +3272,13 @@ impl<'a> Checker<'a> {
                     pos: self.ast.first_token_start(stmt_id),
                     reason: "nested function",
                 });
+            }
+            return Ok(());
+        }
+        if kind == NODE_INTERFACE_DECLARATION || kind == NODE_TYPE_ALIAS_DECLARATION {
+            let sym_id = self.bound.decl_symbols[stmt_id as usize];
+            if sym_id != NONE && self.bound.symbols[sym_id as usize].type_decl == stmt_id {
+                self.resolve_type_symbol(sym_id)?;
             }
             return Ok(());
         }
@@ -1774,9 +3322,9 @@ impl<'a> Checker<'a> {
         let body_id = self.functions[fn_id].body_id;
         let fn_scope = self.functions[fn_id].scope_id;
         let annotated_ret = self.functions[fn_id].ret_ty;
-        let is_inferred = annotated_ret == TAG_UNRESOLVED;
+        let is_inferred = annotated_ret == TY_UNRESOLVED;
         if is_inferred {
-            self.functions[fn_id].ret_ty = TAG_RESOLVING;
+            self.functions[fn_id].ret_ty = TY_RESOLVING;
             self.resolving_fns.push(fn_id as u32);
         }
         let body_node = *self.ast.node(body_id);
@@ -1824,11 +3372,11 @@ impl<'a> Checker<'a> {
         self.current_scope = fn_scope;
         self.current_fn_id = fn_id as u32;
         self.current_fn_ret_expected = if is_inferred {
-            TAG_UNRESOLVED
+            TY_UNRESOLVED
         } else {
             annotated_ret
         };
-        self.current_fn_inferred_ret = TAG_UNRESOLVED;
+        self.current_fn_inferred_ret = TY_UNRESOLVED;
         self.current_fn_saw_return = false;
         self.current_fn_saw_void_return = false;
         self.in_fn_body = true;
@@ -1854,7 +3402,7 @@ impl<'a> Checker<'a> {
         if is_inferred {
             self.resolving_fns.pop();
             if self.functions[fn_id].has_circular_diag {
-                self.functions[fn_id].ret_ty = TAG_ANY;
+                self.functions[fn_id].ret_ty = TY_ANY;
             } else if saw_ret && saw_void {
                 return Err(CheckError {
                     pos: body_node.data,
@@ -1863,7 +3411,7 @@ impl<'a> Checker<'a> {
             } else if saw_ret {
                 self.functions[fn_id].ret_ty = inferred_ty;
             } else {
-                self.functions[fn_id].ret_ty = TAG_VOID;
+                self.functions[fn_id].ret_ty = TY_VOID;
             }
         }
         Ok(())
@@ -1875,6 +3423,7 @@ impl<'a> Checker<'a> {
             return Ok(CheckedProgram {
                 sym_types: self.sym_types,
                 sym_fn_id: self.sym_fn_id,
+                struct_types: self.struct_types,
                 functions: self.functions,
                 params: self.params,
                 diagnostics: self.diagnostics,
@@ -1915,6 +3464,7 @@ impl<'a> Checker<'a> {
         Ok(CheckedProgram {
             sym_types: self.sym_types,
             sym_fn_id: self.sym_fn_id,
+            struct_types: self.struct_types,
             functions: self.functions,
             params: self.params,
             diagnostics: self.diagnostics,
