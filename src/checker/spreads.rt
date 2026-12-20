@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::parser::NODE_FLAG_CALL_SPREAD;
+
+pub(crate) const DIAG_SPREAD_NEEDS_TUPLE_OR_REST: u32 = 2556;
+
+#[derive(Clone, Copy)]
+pub(super) struct CallArgument {
+    pub(super) node: u32,
+    // An expanded element has already been checked through its operand.
+    pub(super) ty: u32,
+}
+
+impl CallArgument {
+    pub(super) fn expression(node: u32) -> Self {
+        Self { node, ty: TY_UNRESOLVED }
+    }
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn trailing_call_spread(
+        &self, call: u32, first_arg: u32,
+    ) -> Result<u32, CheckError> {
+        if self.ast.node(call).flags & NODE_FLAG_CALL_SPREAD == 0 {
+            return Ok(NONE);
+        }
+        let mut arg = first_arg;
+        let mut stable = true;
+        while arg != NONE {
+            let node = self.ast.node(arg);
+            if node.kind == NODE_SPREAD_ELEMENT {
+                if node.next_sibling != NONE {
+                    return Err(CheckError { pos: node.data, reason: "a spread before another call argument" });
+                }
+                let operand = unwrap_parens(self.ast, node.first_child);
+                if !stable || (arg != first_arg && self.ast.node(operand).kind != Kind::Identifier as u16) {
+                    return Err(CheckError { pos: node.data, reason: "spread call argument evaluation order" });
+                }
+                return Ok(arg);
+            }
+            stable &= self.stable_spread_prefix(arg, 0);
+            arg = node.next_sibling;
+        }
+        Ok(NONE)
+    }
+
+    // The spread determines arity before the ordinary prefix receives its
+    // contextual types. Limit that lookahead to expressions that cannot change
+    // the local facts used to type the spread operand or the ordinary arguments.
+    fn stable_spread_prefix(&self, id: u32, depth: u32) -> bool {
+        if depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
+        let node = self.ast.node(unwrap_parens(self.ast, id));
+        if node.kind == NODE_BINARY_EXPRESSION {
+            let left = node.first_child;
+            let op = self.ast.node(left).next_sibling;
+            let right = self.ast.node(op).next_sibling;
+            return op_category(self.ast.node(op).kind) != 0
+                && self.stable_spread_prefix(left, depth + 1)
+                && self.stable_spread_prefix(right, depth + 1);
+        }
+        if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            return self.stable_spread_prefix(node.first_child, depth + 1);
+        }
+        is_callable_expression(node.kind) || is_string_literal_expression(node.kind)
+            || node.kind == Kind::Identifier as u16 || node.kind == Kind::NumericLiteral as u16
+            || node.kind == Kind::TrueKeyword as u16 || node.kind == Kind::FalseKeyword as u16
+            || node.kind == Kind::NullKeyword as u16
+    }
+
+    pub(super) fn collect_call_arguments(
+        &mut self, first: u32, spread: u32, arity: CallArity,
+    ) -> Result<bool, CheckError> {
+        let start = self.arg_nodes_buf.len();
+        let mut arg = first;
+        while arg != spread {
+            self.arg_nodes_buf.push(CallArgument::expression(arg));
+            arg = self.ast.node(arg).next_sibling;
+        }
+        if spread == NONE {
+            return Ok(true);
+        }
+        let operand = self.ast.node(spread).first_child;
+        let inner = self.ast.node(unwrap_parens(self.ast, operand));
+        if inner.kind == NODE_ARRAY_LITERAL_EXPRESSION {
+            if inner.first_child == NONE {
+                return Ok(true);
+            }
+            return Err(CheckError { pos: self.ast.node(spread).data, reason: "contextual array literal in a call spread" });
+        }
+        let ty = self.check_expr(operand)?;
+        if let Some((from, end)) = self.tuple_range(ty) {
+            for i in from..end {
+                self.arg_nodes_buf.push(CallArgument { node: spread, ty: self.type_list[i] });
+            }
+            return Ok(true);
+        }
+        let argc = self.arg_nodes_buf.len() - start;
+        let can_use_rest = arity.rest && argc >= arity.fixed;
+        if can_use_rest && self.is_struct_array(ty) {
+            // This entry checks the homogeneous element type. All fixed
+            // parameters are already covered, even when the array is empty.
+            self.arg_nodes_buf.push(CallArgument { node: spread, ty: self.array_elem_type(ty) });
+            return Ok(true);
+        }
+        let pos = self.ast.node(spread).data;
+        if ty == TY_ANY {
+            return Err(CheckError { pos, reason: "untyped operand in a call spread" });
+        }
+        if arity.rest && !can_use_rest && argc >= arity.required {
+            return Err(CheckError { pos, reason: "call spread across an optional parameter and rest parameter" });
+        }
+        if self.literal_base(ty) == TY_STRING {
+            return Err(CheckError { pos, reason: "string iterator in a call spread" });
+        }
+        if !can_use_rest {
+            self.error_at(pos, DIAG_SPREAD_NEEDS_TUPLE_OR_REST);
+        }
+        if !self.is_struct_array(ty) {
+            let operand_pos = self.ast.first_token_start(operand);
+            let element = self.iteration_element(ty, operand_pos, true)?;
+            if element != TY_ERROR || self.union_range(ty).is_some() {
+                return Err(CheckError { pos, reason: "array or fixed tuple type required in a call spread" });
+            }
+            if can_use_rest {
+                self.arg_nodes_buf.push(CallArgument { node: spread, ty: element });
+                return Ok(true);
+            }
+        }
+        for i in start..self.arg_nodes_buf.len() {
+            let node = self.arg_nodes_buf[i].node;
+            if is_callable_expression(self.ast.node(unwrap_parens(self.ast, node)).kind) {
+                return Err(CheckError { pos, reason: "contextual callback with an incompatible spread" });
+            }
+            self.check_expr(node)?;
+        }
+        self.arg_nodes_buf.truncate(start);
+        Ok(false)
+    }
+
+    pub(super) fn check_argument_assignable(
+        &mut self, arg: CallArgument, want: u32,
+    ) -> Result<(), CheckError> {
+        let pos = self.ast.first_token_start(arg.node);
+        if arg.ty != TY_UNRESOLVED {
+            self.check_assignable(pos, want, arg.ty, DIAG_ARG_NOT_ASSIGNABLE);
+        } else {
+            self.check_expr_assignable_to(arg.node, want, pos, DIAG_ARG_NOT_ASSIGNABLE)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_spread_member_application(
+        &mut self, ty: u32, first_arg: u32, spread: u32, first_type_arg: u32,
+        type_arg_count: u32, context: u32, pos: u32, receiver: CallReceiver,
+    ) -> Result<u32, CheckError> {
+        let target = self.call_target(ty);
+        let signature = self.callable_type(target).or_else(|| {
+            let overload = self.overload_slot(target)?;
+            if overload.prop_count != 1 {
+                return None;
+            }
+            self.callable_type(self.type_list[overload.prop_start as usize])
+        });
+        let Some(sig) = signature else {
+            return Err(CheckError { pos: self.ast.node(spread).data, reason: "call spread requires a single known signature" });
+        };
+        if !self.callable_accepts_type_argument_count(sig, type_arg_count) {
+            return Err(CheckError { pos: self.ast.node(spread).data, reason: "spread call with mismatched type argument count" });
+        }
+        let nodes = self.arg_nodes_buf.len();
+        let generic = sig.table_mask & CALLABLE_TYPE_COUNT_MASK != 0;
+        let arity = CallArity::from_signature(sig);
+        if !self.collect_call_arguments(first_arg, spread, arity)? {
+            return Ok(if generic { TY_ERROR } else { sig.type_sym_id });
+        }
+        let required = self.signature_receiver(sig);
+        if arity.accepts(self.arg_nodes_buf.len() - nodes)
+            && required != TY_UNRESOLVED && required != TY_VOID
+            && receiver.ty != TY_VOID && receiver.ty != TY_UNRESOLVED
+            && !self.is_assignable(required, receiver.ty)
+        {
+            return Err(CheckError { pos: receiver.pos, reason: "structural receiver mismatch in a spread call" });
+        }
+        let result = self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, receiver, false);
+        self.arg_nodes_buf.truncate(nodes);
+        let ty = result?;
+        Ok(if ty == TY_ERROR && !generic { sig.type_sym_id } else { ty })
+    }
+}

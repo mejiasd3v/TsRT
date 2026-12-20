@@ -146,6 +146,7 @@ pub const NODE_FLAG_PARAMETER_THIS: u16 = 2;
 pub const NODE_FLAG_CLASS_FIELD_INITIALIZER: u16 = 1;
 // NewExpression flags store argument-list presence and the shifted type argument count.
 pub const NODE_FLAG_NEW_ARGUMENTS: u16 = 1;
+pub const NODE_FLAG_CALL_SPREAD: u16 = 1;
 pub const NODE_NEW_TYPE_ARGUMENT_SHIFT: u16 = 1;
 // ForStatement flags encode which header slots precede the body.
 pub const NODE_FLAG_FOR_INITIALIZER: u16 = 1;
@@ -3790,12 +3791,13 @@ impl<'a> Parser<'a> {
             };
             if self.token == Kind::OpenParenToken {
                 let first = expr;
-                self.parse_arguments(last);
+                let has_spread = self.parse_arguments(last, None);
                 if self.error.is_some() {
                     return NONE;
                 }
                 let end = self.node_pos();
-                expr = self.alloc_node(NODE_CALL_EXPRESSION, 0, pos, end, first, type_argument_count);
+                let flags = if has_spread { NODE_FLAG_CALL_SPREAD } else { 0 };
+                expr = self.alloc_node(NODE_CALL_EXPRESSION, flags, pos, end, first, type_argument_count);
                 if self.error.is_some() {
                     return NONE;
                 }
@@ -3806,21 +3808,24 @@ impl<'a> Parser<'a> {
         expr
     }
 
-    fn parse_arguments(&mut self, mut last: u32) {
+    fn parse_arguments(&mut self, mut last: u32, marker: Option<&'static str>) -> bool {
         self.next_token(); // (
+        let mut has_spread = false;
         while !self.parse_optional(Kind::CloseParenToken) {
-            let arg = self.parse_array_or_argument_element(Some("spread element"));
+            let arg = self.parse_array_or_argument_element(marker);
             if self.error.is_some() {
-                return;
+                break;
             }
+            has_spread |= self.nodes[arg as usize].kind == NODE_SPREAD_ELEMENT;
             self.nodes[last as usize].next_sibling = arg;
             last = arg;
             if self.parse_optional(Kind::CloseParenToken)
                 || !self.parse_expected(Kind::CommaToken, "expected ,")
             {
-                return;
+                break;
             }
         }
+        has_spread
     }
 
     fn parse_new_expression(&mut self) -> u32 {
@@ -3842,7 +3847,7 @@ impl<'a> Parser<'a> {
         }
         let mut flags = (type_argument_count as u16) << NODE_NEW_TYPE_ARGUMENT_SHIFT;
         if self.token == Kind::OpenParenToken {
-            self.parse_arguments(last);
+            self.parse_arguments(last, Some("spread element"));
             flags |= NODE_FLAG_NEW_ARGUMENTS;
         }
         if self.error.is_some() {

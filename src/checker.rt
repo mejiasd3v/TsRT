@@ -24,6 +24,10 @@ pub use unused::{
     DIAG_UNUSED_VARIABLES, is_diagnostic as is_unused_diagnostic,
 };
 mod signatures;
+mod spreads;
+
+pub(crate) use spreads::DIAG_SPREAD_NEEDS_TUPLE_OR_REST;
+use spreads::CallArgument;
 
 use signatures::{ObjectSignatures, NO_SIGNATURES};
 use conditionals::Conditionals;
@@ -1721,7 +1725,7 @@ struct Checker<'a> {
     instances: Vec<GenericInstance>,
     typeof_type: u32,
     matched_buf: Vec<u8>,
-    arg_nodes_buf: Vec<u32>,
+    arg_nodes_buf: Vec<CallArgument>,
     resolving_types: Vec<u32>,
     interface_alias_floor: usize,
     resolving_iface_bases: Vec<(u32, bool)>,
@@ -8595,6 +8599,7 @@ impl<'a> Checker<'a> {
             first_arg = self.ast.node(first_arg).next_sibling;
             type_arg += 1;
         }
+        let spread = self.trailing_call_spread(call_id, first_arg)?;
         let is_paren_callee = self.ast.node(callee_id).kind == NODE_PARENTHESIZED_EXPRESSION;
         let outer_callee_pos = self.ast.first_token_start(callee_id);
         let inner_callee_id = unwrap_parens(self.ast, callee_id);
@@ -8604,6 +8609,9 @@ impl<'a> Checker<'a> {
         let callee_node = *self.ast.node(inner_callee_id);
         let mut receiver_ty = TY_VOID;
         if is_callable_expression(callee_node.kind) {
+            if spread != NONE {
+                return Err(CheckError { pos: self.ast.node(spread).data, reason: "spread in an immediately invoked callable" });
+            }
             if let Some(result) = self.check_immediately_invoked_expression(inner_callee_id, first_arg, type_arg_count, outer_callee_pos)? {
                 self.direct_self_call = save_direct_self;
                 return Ok(result);
@@ -8713,18 +8721,23 @@ impl<'a> Checker<'a> {
             let flags = self.functions[fid].signature_flags;
             let arity = CallArity::new(self.functions[fid].param_count, flags);
             let node_buf_start = self.arg_nodes_buf.len();
-            let mut cur = first_arg;
-            while cur != NONE {
-                self.arg_nodes_buf.push(cur);
-                cur = self.ast.node(cur).next_sibling;
-            }
-            let arg_count = self.arg_nodes_buf.len() - node_buf_start;
             let generic_count = flags & CALLABLE_TYPE_COUNT_MASK;
             let valid_type_count = type_arg_count == 0 || type_arg_count == generic_count
                 || (self.has_generic_clauses && type_arg_count < generic_count
                     && type_arg_count >= self.minimum_type_arguments(
                         self.functions[fid].first_type_parameter, generic_count,
                     ));
+            if spread != NONE && !valid_type_count {
+                return Err(CheckError { pos: self.ast.node(spread).data, reason: "spread call with mismatched type argument count" });
+            }
+            if !self.collect_call_arguments(first_arg, spread, arity)? {
+                self.direct_self_call = save_direct_self;
+                if generic_count != 0 {
+                    return Ok(TY_ERROR);
+                }
+                return self.get_return_type_of_fn(fid);
+            }
+            let arg_count = self.arg_nodes_buf.len() - node_buf_start;
             let valid_arity = arity.accepts(arg_count);
             if !valid_type_count {
                 self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
@@ -8732,8 +8745,8 @@ impl<'a> Checker<'a> {
             if !valid_type_count {
                 let mut j = 0usize;
                 while j < arg_count {
-                    let arg_id = self.arg_nodes_buf[node_buf_start + j];
-                    self.check_expr(arg_id)?;
+                    let arg = self.arg_nodes_buf[node_buf_start + j];
+                    self.check_expr(arg.node)?;
                     j += 1;
                 }
             } else if !valid_arity {
@@ -8753,9 +8766,18 @@ impl<'a> Checker<'a> {
                 let pstart = self.functions[fn_id as usize].param_start as usize;
                 let mut j = 0usize;
                 while j < arg_count {
-                    let arg_id = self.arg_nodes_buf[node_buf_start + j];
+                    let arg = self.arg_nodes_buf[node_buf_start + j];
+                    let arg_id = arg.node;
                     let arg_pos = self.ast.first_token_start(arg_id);
                     let want = self.params[pstart + arity.parameter_index(j)].ty;
+                    if arg.ty != TY_UNRESOLVED {
+                        if !self.is_assignable(want, arg.ty) {
+                            self.check_assignable(arg_pos, want, arg.ty, DIAG_ARG_NOT_ASSIGNABLE);
+                            break;
+                        }
+                        j += 1;
+                        continue;
+                    }
                     let inner_arg = unwrap_parens(self.ast, arg_id);
                     let ik = self.ast.node(inner_arg).kind;
                     if want >= TY_STRUCT_BASE
@@ -8791,6 +8813,11 @@ impl<'a> Checker<'a> {
             } else {
                 self.get_return_type_of_fn(fn_id as usize)?
             }
+        } else if spread != NONE {
+            self.check_spread_member_application(
+                callee_ty, first_arg, spread, first_type_arg, type_arg_count, context, callee_pos,
+                CallReceiver { ty: receiver_ty, pos: outer_callee_pos },
+            )?
         } else if self.has_callable_arm(callee_ty) {
             self.check_callable_application(
                 callee_ty, first_arg, first_type_arg, type_arg_count, context, callee_pos,
@@ -9209,8 +9236,15 @@ impl<'a> Checker<'a> {
             let mut deferred_callbacks = false;
             let mut i = 0usize;
             while i < supplied {
-                let arg = self.arg_nodes_buf[nodes + i];
+                let value_arg = self.arg_nodes_buf[nodes + i];
+                let arg = value_arg.node;
                 let pattern = self.call_parameter_type(params, i);
+                if value_arg.ty != TY_UNRESOLVED {
+                    self.args_buf.push((value_arg.ty, value_arg.ty));
+                    self.infer_type_argument(pattern, value_arg.ty, start, 0, true);
+                    i += 1;
+                    continue;
+                }
                 let inner = unwrap_parens(self.ast, arg);
                 let k = self.ast.node(inner).kind;
                 if is_callable_expression(k) && self.callable_type(self.method_without_optional(pattern)).is_some() {
@@ -9245,7 +9279,7 @@ impl<'a> Checker<'a> {
             if deferred_callbacks {
                 for i in 0..supplied {
                     if self.args_buf[raw_start + i].0 == TY_UNRESOLVED {
-                        let arg = unwrap_parens(self.ast, self.arg_nodes_buf[nodes + i]);
+                        let arg = unwrap_parens(self.ast, self.arg_nodes_buf[nodes + i].node);
                         let pattern = self.call_parameter_type(params, i);
                         let value = self.check_inferred_callback(arg, pattern, start)?;
                         self.args_buf[raw_start + i] = (value, value);
@@ -9271,12 +9305,13 @@ impl<'a> Checker<'a> {
         }
         let mut i = 0usize;
         while i < supplied {
-            let arg = self.arg_nodes_buf[nodes + i];
+            let value_arg = self.arg_nodes_buf[nodes + i];
+            let arg = value_arg.node;
             let arg_pos = self.ast.first_token_start(arg);
             let want = self.substitute_type(self.call_parameter_type(params, i), start, arg_pos, 0)?;
             let before = self.diagnostics.len();
-            if type_arg_count != 0 {
-                self.check_expr_assignable_to(arg, want, arg_pos, DIAG_ARG_NOT_ASSIGNABLE)?;
+            if value_arg.ty != TY_UNRESOLVED || type_arg_count != 0 {
+                self.check_argument_assignable(value_arg, want)?;
             } else {
                 let (raw, inferred) = self.args_buf[raw_start + i];
                 let inner = self.ast.node(unwrap_parens(self.ast, arg)).kind;
@@ -9314,7 +9349,7 @@ impl<'a> Checker<'a> {
         let nodes = self.arg_nodes_buf.len();
         let mut arg = first_arg;
         while arg != NONE {
-            self.arg_nodes_buf.push(arg);
+            self.arg_nodes_buf.push(CallArgument::expression(arg));
             arg = self.ast.node(arg).next_sibling;
         }
         let ty = self.call_target(ty);
@@ -9388,7 +9423,7 @@ impl<'a> Checker<'a> {
                 self.error_at(pos, DIAG_NOT_CALLABLE);
                 let mut i = nodes;
                 while i < self.arg_nodes_buf.len() {
-                    self.check_expr(self.arg_nodes_buf[i])?;
+                    self.check_expr(self.arg_nodes_buf[i].node)?;
                     i += 1;
                 }
                 TY_ERROR
@@ -9412,6 +9447,11 @@ impl<'a> Checker<'a> {
         let mut i = 0usize;
         while i < supplied {
             let arg = self.arg_nodes_buf[nodes + i];
+            if arg.ty != TY_UNRESOLVED {
+                i += 1;
+                continue;
+            }
+            let arg = arg.node;
             let inner = unwrap_parens(self.ast, arg);
             if is_callable_expression(self.ast.node(inner).kind) {
                 if let Some(params) = parameters {
@@ -9428,7 +9468,7 @@ impl<'a> Checker<'a> {
         let loc = if supplied < required {
             pos
         } else {
-            self.ast.first_token_start(self.arg_nodes_buf[nodes + limit])
+            self.ast.first_token_start(self.arg_nodes_buf[nodes + limit].node)
         };
         let code = if limit == usize::MAX { DIAG_TOO_FEW_REST_ARGUMENTS } else { DIAG_WRONG_ARG_COUNT };
         self.error_at(loc, code);
@@ -9487,7 +9527,7 @@ impl<'a> Checker<'a> {
         let before = self.diagnostics.len();
         let mut i = 0usize;
         while i < supplied {
-            let arg = self.arg_nodes_buf[nodes + i];
+            let arg = self.arg_nodes_buf[nodes + i].node;
             if is_callable_expression(self.ast.node(unwrap_parens(self.ast, arg)).kind) {
                 return Err(CheckError { pos: self.ast.first_token_start(arg), reason: "contextual callback in overload resolution" });
             }
@@ -9584,6 +9624,10 @@ impl<'a> Checker<'a> {
                 // Still check argument expressions and retain the signature's result.
                 for i in 0..supplied {
                     let arg = self.arg_nodes_buf[nodes + i];
+                    if arg.ty != TY_UNRESOLVED {
+                        continue;
+                    }
+                    let arg = arg.node;
                     let inner = unwrap_parens(self.ast, arg);
                     let want = self.type_list[value_start + arity.parameter_index(i)];
                     if is_callable_expression(self.ast.node(inner).kind) {
@@ -9610,7 +9654,7 @@ impl<'a> Checker<'a> {
             let arg = self.arg_nodes_buf[nodes + i];
             let want = self.type_list[value_start + arity.parameter_index(i)];
             let before = self.diagnostics.len();
-            self.check_expr_assignable_to(arg, want, self.ast.first_token_start(arg), DIAG_ARG_NOT_ASSIGNABLE)?;
+            self.check_argument_assignable(arg, want)?;
             if self.diagnostics.len() != before {
                 break;
             }
