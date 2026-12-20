@@ -33,7 +33,7 @@ use crate::parser::{
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
     NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
-    NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+    NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 use crate::scanner::{
     self, Kind, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING, FLAG_CONTAINS_ESCAPE,
@@ -146,11 +146,18 @@ pub const DIAG_CONST_INIT: u32 = 1155;
 pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
 pub const DIAG_RECURSIVE_BASE_TYPE: u32 = 2310;
 pub const DIAG_EXTENDS_NON_OBJECT: u32 = 2312;
+const DIAG_CIRCULAR_CONSTRAINT: u32 = 2313;
+const DIAG_CONFLICTING_INTERFACE_BASES: u32 = 2320;
 pub const DIAG_GENERIC_TYPE_ARITY: u32 = 2314;
 pub const DIAG_TYPE_NOT_GENERIC: u32 = 2315;
+const DIAG_GENERIC_TYPE_ARITY_RANGE: u32 = 2707;
+const DIAG_REQUIRED_AFTER_DEFAULT_TYPE_PARAMETER: u32 = 2706;
+const DIAG_TYPE_DEFAULT_REFERENCES_LATER: u32 = 2744;
 pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
 pub const DIAG_PROPERTY_MISSING_ON_TYPE: u32 = 2339;
 pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
+const DIAG_TYPE_ARGUMENT_CONSTRAINT: u32 = 2344;
+const DIAG_GENERIC_INDEX_WRITE: u32 = 2862;
 const DIAG_ENUM_INITIALIZER_REQUIRED: u32 = 1061;
 const DIAG_DUPLICATE_SWITCH_DEFAULT: u32 = 1113;
 const DIAG_INCOMPATIBLE_SWITCH_CASE: u32 = 2678;
@@ -329,6 +336,7 @@ pub struct StructType {
     // For `STRUCT_ARRAY`: element `TypeId`.
     // For `STRUCT_UNION`, `STRUCT_INTERSECTION` and `STRUCT_TUPLE`: range in `type_list`.
     // For `STRUCT_CALLABLE`: type parameters followed by argument types in `type_list`.
+    // For `STRUCT_TYPE_PARAMETER`: constraint and default TypeIds in prop_start and prop_count.
     pub prop_start: u32,
     pub prop_count: u32,
     pub table_offset: u32,
@@ -1525,6 +1533,8 @@ struct Checker<'a> {
     type_slot_count: usize,
     bindings: Vec<TypeBinding>,
     instance_args: Vec<u32>,
+    has_generic_clauses: bool,
+    checking_type_default: u32,
     instance_slots: Vec<u32>,
     instances: Vec<GenericInstance>,
     typeof_type: u32,
@@ -1625,6 +1635,8 @@ impl<'a> Checker<'a> {
             type_slot_count: 0,
             bindings: Vec::new(),
             instance_args: Vec::new(),
+            has_generic_clauses: false,
+            checking_type_default: TY_UNRESOLVED,
             instance_slots: Vec::new(),
             instances: Vec::new(),
             typeof_type: TY_UNRESOLVED,
@@ -2036,6 +2048,24 @@ impl<'a> Checker<'a> {
             && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_TYPE_PARAMETER
     }
 
+    fn type_parameter_constraint(&self, ty: u32) -> u32 {
+        if self.has_generic_clauses && self.is_type_parameter(ty) {
+            return self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start;
+        }
+        TY_UNRESOLVED
+    }
+
+    fn effective_constraint(&self, mut ty: u32) -> u32 {
+        for _ in 0..MAX_STRUCT_DEPTH {
+            let bound = self.type_parameter_constraint(ty);
+            if bound == TY_UNRESOLVED {
+                return ty;
+            }
+            ty = bound;
+        }
+        TY_ERROR
+    }
+
     #[inline]
     fn array_elem_type(&self, ty: u32) -> u32 {
         self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start
@@ -2074,6 +2104,7 @@ impl<'a> Checker<'a> {
     }
 
     fn operator_arm_family(&self, ty: u32) -> u32 {
+        let ty = self.effective_constraint(ty);
         if self.bound.has_enums {
             if let Some(member) = self.enum_member_type(ty) {
                 return member.table_mask;
@@ -2300,6 +2331,12 @@ impl<'a> Checker<'a> {
         ty
     }
 
+    fn intersection_array(&self, slot: StructType) -> Option<u32> {
+        let start = slot.prop_start as usize;
+        self.type_list[start..start + slot.prop_count as usize].iter().copied()
+            .find(|&part| self.is_struct_array(part))
+    }
+
     fn intersection_object_context(&self, ty: u32) -> Option<u32> {
         let slot = self.intersection(ty)?;
         let first = slot.prop_start as usize;
@@ -2378,11 +2415,16 @@ impl<'a> Checker<'a> {
         }) {
             return Ok(TY_NEVER);
         }
+        let mut arrays = 0;
         if primitive == TY_VOID || (start..count - usize::from(primitive != NONE)).any(|i| {
             let part = self.intersection_scratch[i];
-            !self.is_struct_object(part) && !self.is_type_parameter(part)
+            arrays += usize::from(self.is_struct_array(part));
+            !self.is_struct_object(part) && !self.is_type_parameter(part) && !self.is_struct_array(part)
         }) {
             return Err(CheckError { pos, reason: "unsupported intersection constituent" });
+        }
+        if arrays > 1 || (arrays != 0 && primitive != NONE) {
+            return Err(CheckError { pos, reason: "intersection of incompatible array constituents" });
         }
         self.intersection_scratch.truncate(count);
         let mut hash = 0xc07b963du32;
@@ -2416,6 +2458,7 @@ impl<'a> Checker<'a> {
 
     fn collect_intersection_properties(&mut self, slot: StructType, pos: u32, scratch: usize) -> Result<(), CheckError> {
         let start = slot.prop_start as usize;
+        let array = self.intersection_array(slot);
         for i in start..start + slot.prop_count as usize {
             let part = self.type_list[i];
             if !self.is_struct_object(part) {
@@ -2425,7 +2468,10 @@ impl<'a> Checker<'a> {
             if object.table_offset == NONE {
                 return Err(CheckError { pos, reason: "recursive intersection object" });
             }
-            if self.indexes(part).iter().any(|index| index.node != NONE) {
+            let indexes = self.indexes(part);
+            if indexes[STRING_INDEX].node != NONE || (indexes[NUMBER_INDEX].node != NONE
+                && !array.is_some_and(|ty| self.types_structurally_equal(self.array_elem_type(ty), indexes[NUMBER_INDEX].ty)))
+            {
                 return Err(CheckError { pos, reason: "intersection of index signatures" });
             }
             if object.prop_count as usize + self.prop_scratch.len() - scratch > MAX_INTERSECTION_PROPERTIES {
@@ -3202,6 +3248,12 @@ impl<'a> Checker<'a> {
                 }
                 return self.lookup_boxed_member(BOX_OBJECT, name, hash);
             }
+            if st.kind == STRUCT_TYPE_PARAMETER && st.prop_start != TY_UNRESOLVED {
+                let constraint = self.effective_constraint(ty);
+                if constraint != ty {
+                    return self.lookup_prop_on_type(constraint, name, hash);
+                }
+            }
             if st.kind == STRUCT_INTERSECTION {
                 if st.table_mask >= TY_STRUCT_BASE && st.table_mask != NONE {
                     if let Some((_, property)) = self.lookup_object_prop_with_hash(st.table_mask, name, hash) {
@@ -3210,6 +3262,9 @@ impl<'a> Checker<'a> {
                 }
                 if st.type_sym_id != NONE {
                     return self.lookup_prop_on_type(st.type_sym_id, name, hash);
+                }
+                if let Some(array) = self.intersection_array(st) {
+                    return self.lookup_prop_on_type(array, name, hash);
                 }
                 return self.lookup_boxed_member(BOX_OBJECT, name, hash);
             }
@@ -3598,7 +3653,17 @@ impl<'a> Checker<'a> {
             return true;
         }
         if self.is_type_parameter(target) || self.is_type_parameter(source) {
-            return self.comparing_assertion || self.same_type_parameter(target, source);
+            if self.comparing_assertion || self.same_type_parameter(target, source) {
+                return true;
+            }
+            let bound = self.type_parameter_constraint(source);
+            if bound != TY_UNRESOLVED && self.struct_depth < MAX_STRUCT_DEPTH {
+                self.struct_depth += 1;
+                let assignable = self.is_assignable(target, bound);
+                self.struct_depth -= 1;
+                return assignable;
+            }
+            return false;
         }
         if source == TY_EMPTY_ARRAY && self.is_struct_array(target) {
             return true;
@@ -3918,12 +3983,16 @@ impl<'a> Checker<'a> {
         }
         self.coinductive_pairs.push((target, source));
         self.struct_depth += 1;
-        let mut ok = true;
+        let mut ok = if self.has_generic_clauses && count != 0 {
+            self.compare_type_parameter_clauses(scratch, equal)
+        } else {
+            true
+        };
         let mut i = 0usize;
         let limit = wanted.shared_parameters(offered);
         let want_params = (want.prop_start + count) as usize;
         let got_params = (got.prop_start + count) as usize;
-        while i < limit {
+        while ok && i < limit {
             let a = self.type_list[want_params + wanted.parameter_index(i)];
             let b = self.type_list[got_params + offered.parameter_index(i)];
             let matches = if equal {
@@ -3949,6 +4018,27 @@ impl<'a> Checker<'a> {
         self.coinductive_pairs.pop();
         self.relation_params.truncate(scratch);
         ok
+    }
+
+    fn compare_type_parameter_clauses(&mut self, start: usize, equal: bool) -> bool {
+        let end = self.relation_params.len();
+        for i in start..end {
+            let (left, right) = self.relation_params[i];
+            let left = self.struct_types[(left - TY_STRUCT_BASE) as usize];
+            let right = self.struct_types[(right - TY_STRUCT_BASE) as usize];
+            let wanted = if left.prop_start == TY_UNRESOLVED { TY_UNKNOWN } else { left.prop_start };
+            let offered = if right.prop_start == TY_UNRESOLVED { TY_UNKNOWN } else { right.prop_start };
+            if equal {
+                if !self.types_structurally_equal(wanted, offered)
+                    || !self.types_structurally_equal(left.prop_count, right.prop_count)
+                {
+                    return false;
+                }
+            } else if !self.is_assignable(offered, wanted) {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -4151,12 +4241,262 @@ impl<'a> Checker<'a> {
         (node, count)
     }
 
-    fn bind_type_arguments(&mut self, mut param: u32, mut arg: u32, count: u32) -> Result<(), CheckError> {
+    fn type_parameter_clauses(&self, decl: u32) -> (u32, u32) {
+        let node = self.ast.node(decl);
+        let mut next = self.ast.node(node.first_child).next_sibling;
+        let constraint = if node.flags & NODE_FLAG_TYPE_PARAMETER_CONSTRAINT != 0 {
+            let constraint = next;
+            next = self.ast.node(next).next_sibling;
+            constraint
+        } else {
+            NONE
+        };
+        let default = if node.flags & NODE_FLAG_TYPE_PARAMETER_DEFAULT != 0 { next } else { NONE };
+        (constraint, default)
+    }
+
+    fn allocate_type_parameter(&mut self, decl: u32, symbol: u32, group: u32) -> u32 {
+        let ty = self.alloc_struct_slot(STRUCT_TYPE_PARAMETER, symbol);
+        let slot = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        slot.table_offset = decl;
+        slot.table_mask = group;
+        ty
+    }
+
+    fn resolve_type_parameter_clauses(&mut self, decl: u32, ty: u32) -> Result<(), CheckError> {
+        let (constraint, default) = self.type_parameter_clauses(decl);
+        if constraint == NONE && default == NONE {
+            return Ok(());
+        }
+        let pos = self.ast.first_token_start(decl);
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "type parameter nesting depth exceeded" });
+        }
+        let saved_default = self.checking_type_default;
+        self.struct_depth += 1;
+        self.has_generic_clauses = true;
+        self.checking_type_default = TY_UNRESOLVED;
+        if constraint != NONE {
+            let bound = self.resolve_type_node(constraint)?;
+            self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start = bound;
+        }
+        if default != NONE {
+            self.checking_type_default = ty;
+            let default = self.resolve_type_node(default)?;
+            self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_count = default;
+        }
+        self.checking_type_default = saved_default;
+        self.struct_depth -= 1;
+        Ok(())
+    }
+
+    fn invalid_type_default_reference(&mut self, declaration: u32, group: u32, pos: u32) -> bool {
+        if self.checking_type_default == TY_UNRESOLVED {
+            return false;
+        }
+        let current = self.struct_types[(self.checking_type_default - TY_STRUCT_BASE) as usize];
+        if current.table_mask == group && self.ast.node(declaration).pos >= self.ast.node(current.table_offset).pos {
+            self.error_at(pos, DIAG_TYPE_DEFAULT_REFERENCES_LATER);
+            return true;
+        }
+        false
+    }
+
+    fn validate_type_parameter_clauses(&mut self, ty: u32) -> Result<(), CheckError> {
+        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        let (constraint, default) = self.type_parameter_clauses(slot.table_offset);
+        if constraint != NONE {
+            let pos = self.ast.first_token_start(constraint);
+            if self.circular_type_parameter_constraint(ty, slot.prop_start, pos)? {
+                self.error_at(pos, DIAG_CIRCULAR_CONSTRAINT);
+                return Ok(());
+            }
+        }
+        if slot.prop_start != TY_UNRESOLVED && slot.prop_count != TY_UNRESOLVED
+            && !self.is_assignable(slot.prop_start, slot.prop_count)
+        {
+            self.error_at(self.ast.first_token_start(default), DIAG_TYPE_ARGUMENT_CONSTRAINT);
+        }
+        Ok(())
+    }
+
+    fn circular_type_parameter_constraint(&self, parameter: u32, bound: u32, pos: u32) -> Result<bool, CheckError> {
+        let mut pending = vec![bound];
+        let mut seen = Vec::new();
+        while let Some(ty) = pending.pop() {
+            if ty == parameter {
+                return Ok(true);
+            }
+            if ty < TY_STRUCT_BASE || seen.contains(&ty) {
+                continue;
+            }
+            if seen.len() >= (MAX_STRUCT_DEPTH as usize) * 8 {
+                return Err(CheckError { pos, reason: "type parameter constraint limit" });
+            }
+            seen.push(ty);
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_TYPE_PARAMETER {
+                pending.push(slot.prop_start);
+            } else if slot.kind == STRUCT_INTERSECTION || slot.kind == STRUCT_UNION {
+                let first = slot.prop_start as usize;
+                pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
+            }
+        }
+        Ok(false)
+    }
+
+    fn constraint_has_pending_arguments(&self, ty: u32, start: usize) -> bool {
+        let mut pending = vec![ty];
+        let mut seen = Vec::new();
+        while let Some(ty) = pending.pop() {
+            if ty < TY_STRUCT_BASE || seen.contains(&ty) {
+                continue;
+            }
+            if seen.len() >= (MAX_STRUCT_DEPTH as usize) * 8 {
+                return true;
+            }
+            seen.push(ty);
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            match slot.kind {
+                STRUCT_TYPE_PARAMETER => {
+                    if self.matching_binding(ty, start).is_some_and(|i| self.bindings[i].argument == TY_UNRESOLVED) {
+                        return true;
+                    }
+                }
+                STRUCT_ARRAY => pending.push(slot.prop_start),
+                STRUCT_OBJECT => {
+                    let first = slot.prop_start as usize;
+                    pending.extend(self.props[first..first + slot.prop_count as usize].iter().map(|property| property.ty));
+                    pending.extend(self.indexes(ty).iter().filter(|index| index.node != NONE).map(|index| index.ty));
+                }
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_OVERLOAD => {
+                    let first = slot.prop_start as usize;
+                    pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
+                    if slot.kind == STRUCT_CALLABLE {
+                        pending.push(slot.type_sym_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn check_type_parameter_order(&mut self, decl: u32, optional_seen: &mut bool) {
+        if self.ast.node(decl).flags & NODE_FLAG_TYPE_PARAMETER_DEFAULT != 0 {
+            *optional_seen = true;
+        } else if *optional_seen {
+            self.error_at(self.ast.first_token_start(decl), DIAG_REQUIRED_AFTER_DEFAULT_TYPE_PARAMETER);
+        }
+    }
+
+    fn prepare_type_parameters(&mut self, first: u32, count: u32) -> Result<(), CheckError> {
+        let mut param = first;
+        let mut has_clauses = false;
+        let mut optional_seen = false;
+        for _ in 0..count {
+            if self.ast.node(param).flags != 0 {
+                self.resolve_type_symbol(self.bound.decl_symbols[param as usize])?;
+                has_clauses = true;
+            }
+            self.check_type_parameter_order(param, &mut optional_seen);
+            param = self.ast.node(param).next_sibling;
+        }
+        if has_clauses {
+            let mut param = first;
+            for _ in 0..count {
+                if self.ast.node(param).flags != 0 {
+                    let symbol = self.bound.decl_symbols[param as usize];
+                    self.validate_type_parameter_clauses(self.type_sym_types[symbol as usize])?;
+                }
+                param = self.ast.node(param).next_sibling;
+            }
+        }
+        Ok(())
+    }
+
+    fn minimum_type_arguments(&self, mut param: u32, count: u32) -> u32 {
+        for i in 0..count {
+            if self.ast.node(param).flags & NODE_FLAG_TYPE_PARAMETER_DEFAULT != 0 {
+                return i;
+            }
+            param = self.ast.node(param).next_sibling;
+        }
+        count
+    }
+
+    fn callable_accepts_type_argument_count(&self, signature: StructType, supplied: u32) -> bool {
+        let count = signature.table_mask & CALLABLE_TYPE_COUNT_MASK;
+        if supplied == 0 || supplied == count {
+            return true;
+        }
+        if !self.has_generic_clauses || supplied > count {
+            return false;
+        }
+        let start = (signature.prop_start + supplied) as usize;
+        let end = (signature.prop_start + count) as usize;
+        self.type_list[start..end].iter().all(|&ty| {
+            self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_count != TY_UNRESOLVED
+        })
+    }
+
+    fn finalize_type_arguments(&mut self, start: usize, first: u32, explicit: u32, pos: u32) -> Result<(), CheckError> {
+        let end = self.bindings.len();
+        let defaults_start = start + explicit as usize;
+        for i in defaults_start..end {
+            let binding = self.bindings[i];
+            let slot = self.struct_types[(binding.parameter - TY_STRUCT_BASE) as usize];
+            if slot.prop_start != TY_UNRESOLVED && explicit == 0
+                && self.constraint_has_pending_arguments(slot.prop_start, start)
+                && (binding.argument != TY_UNRESOLVED || slot.prop_count == TY_UNRESOLVED)
+            {
+                return Err(CheckError { pos, reason: "unresolved type parameter in inference constraint" });
+            }
+            let bound = if slot.prop_start != TY_UNRESOLVED {
+                self.substitute_type(slot.prop_start, start, pos, 0)?
+            } else {
+                TY_UNRESOLVED
+            };
+            let mut argument = binding.argument;
+            if argument == TY_UNRESOLVED {
+                argument = if slot.prop_count != TY_UNRESOLVED {
+                    self.substitute_type(slot.prop_count, start, pos, 0)?
+                } else if bound != TY_UNRESOLVED {
+                    bound
+                } else {
+                    TY_UNKNOWN
+                };
+            }
+            if explicit == 0 && bound != TY_UNRESOLVED && !self.is_assignable(bound, argument) {
+                argument = bound;
+            }
+            self.bindings[i].argument = argument;
+        }
+        if explicit != 0 {
+            let mut written = first;
+            for i in start..end {
+                let binding = self.bindings[i];
+                let bound = self.type_parameter_constraint(binding.parameter);
+                if bound != TY_UNRESOLVED && i < defaults_start {
+                    let bound = self.substitute_type(bound, start, pos, 0)?;
+                    if !self.is_assignable(bound, binding.argument) {
+                        self.error_at(self.ast.first_token_start(written), DIAG_TYPE_ARGUMENT_CONSTRAINT);
+                    }
+                }
+                if i < defaults_start {
+                written = self.ast.node(written).next_sibling;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_type_arguments(&mut self, mut param: u32, mut arg: u32, count: u32, supplied: u32) -> Result<(), CheckError> {
         let mut i = 0u32;
         while i < count {
             let sym = self.bound.decl_symbols[param as usize];
             let parameter = self.resolve_type_symbol(sym)?;
-            let argument = if arg == NONE {
+            let argument = if i >= supplied {
                 TY_UNRESOLVED
             } else {
                 let ty = self.resolve_type_node(arg)?;
@@ -4248,7 +4588,7 @@ impl<'a> Checker<'a> {
             while i < self.bindings.len() {
                 let binding = self.bindings[i];
                 if binding.parameter == ty {
-                    return Ok(binding.argument);
+                    return Ok(if binding.argument == TY_UNRESOLVED { ty } else { binding.argument });
                 }
                 i += 1;
             }
@@ -4261,11 +4601,35 @@ impl<'a> Checker<'a> {
         if slot.kind == STRUCT_CALLABLE {
             let scratch = self.callable_scratch.len();
             let type_params = slot.table_mask & CALLABLE_TYPE_COUNT_MASK;
+            let locals_start = self.bindings.len();
+            let first = slot.prop_start as usize;
+            let clauses = self.has_generic_clauses && locals_start > start
+                && (first..first + type_params as usize).any(|i| {
+                    let param = self.struct_types[(self.type_list[i] - TY_STRUCT_BASE) as usize];
+                    param.prop_count != TY_UNRESOLVED || param.prop_start != TY_UNRESOLVED
+                });
+            if clauses {
+                for i in first..first + type_params as usize {
+                    let parameter = self.type_list[i];
+                    let info = self.struct_types[(parameter - TY_STRUCT_BASE) as usize];
+                    let argument = self.allocate_type_parameter(info.table_offset, NONE, info.table_mask);
+                    self.bindings.push(TypeBinding { parameter, argument });
+                }
+                for i in locals_start..self.bindings.len() {
+                    let binding = self.bindings[i];
+                    let info = self.struct_types[(binding.parameter - TY_STRUCT_BASE) as usize];
+                    let bound = self.substitute_type(info.prop_start, start, pos, depth + 1)?;
+                    let default = self.substitute_type(info.prop_count, start, pos, depth + 1)?;
+                    let clone = &mut self.struct_types[(binding.argument - TY_STRUCT_BASE) as usize];
+                    clone.prop_start = bound;
+                    clone.prop_count = default;
+                }
+            }
             let mut i = 0u32;
             while i < slot.prop_count {
                 let part = self.type_list[(slot.prop_start + i) as usize];
                 let actual = if i < type_params {
-                    part
+                    if clauses { self.bindings[locals_start + i as usize].argument } else { part }
                 } else {
                     self.substitute_type(part, start, pos, depth + 1)?
                 };
@@ -4273,6 +4637,7 @@ impl<'a> Checker<'a> {
                 i += 1;
             }
             let ret = self.substitute_type(slot.type_sym_id, start, pos, depth + 1)?;
+            self.bindings.truncate(locals_start);
             return Ok(self.finish_callable(scratch, slot.table_mask, ret));
         }
         if slot.kind == STRUCT_TUPLE {
@@ -4362,8 +4727,12 @@ impl<'a> Checker<'a> {
             supplied += 1;
             arg = self.ast.node(arg).next_sibling;
         }
-        if count == 0 || count != supplied {
-            self.error_at(pos, if count == 0 { DIAG_TYPE_NOT_GENERIC } else { DIAG_GENERIC_TYPE_ARITY });
+        let minimum = if count == supplied { count } else { self.minimum_type_arguments(first, count) };
+        if count == 0 || supplied < minimum || supplied > count {
+            let code = if count == 0 { DIAG_TYPE_NOT_GENERIC }
+            else if minimum != count { DIAG_GENERIC_TYPE_ARITY_RANGE }
+            else { DIAG_GENERIC_TYPE_ARITY };
+            self.error_at(pos, code);
             return self.check_invalid_type_arguments(first_arg, pos);
         }
         if self.struct_depth >= MAX_STRUCT_DEPTH {
@@ -4372,8 +4741,11 @@ impl<'a> Checker<'a> {
         let template = self.resolve_type_symbol(symbol)?;
         let start = self.bindings.len();
         self.struct_depth += 1;
-        self.bind_type_arguments(first, first_arg, count)?;
+        self.bind_type_arguments(first, first_arg, count, supplied)?;
         self.struct_depth -= 1;
+        if self.has_generic_clauses {
+            self.finalize_type_arguments(start, first_arg, supplied, pos)?;
+        }
         let mut hash = (symbol ^ 0x811c9dc5).wrapping_mul(0x01000193);
         let mut identity = true;
         let mut i = start;
@@ -4572,6 +4944,12 @@ impl<'a> Checker<'a> {
                         self.error_at(name_node.data, DIAG_TYPE_NOT_GENERIC);
                         return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
                     }
+                    if self.checking_type_default != TY_UNRESOLVED {
+                        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+                        if self.invalid_type_default_reference(slot.table_offset, slot.table_mask, name_node.data) {
+                            return Ok(TY_ERROR);
+                        }
+                    }
                     return Ok(ty);
                 }
             }
@@ -4579,6 +4957,15 @@ impl<'a> Checker<'a> {
                 if let Some(sym_id) =
                     self.bound.resolve_type(self.bytes, self.current_scope, name_bytes)
                 {
+                    if self.checking_type_default != TY_UNRESOLVED {
+                        let symbol = &self.bound.symbols[sym_id as usize];
+                        if symbol.flags & SYMBOL_TYPE_PARAMETER != 0
+                            && self.invalid_type_default_reference(symbol.type_decl,
+                                self.bound.scopes[symbol.scope_id as usize].node_id, name_node.data)
+                        {
+                            return Ok(TY_ERROR);
+                        }
+                    }
                     return self.resolve_type_reference(sym_id, name_node.next_sibling, name_node.data);
                 }
                 if self.bound.has_namespaces() && self.bound.resolve_space(
@@ -4810,6 +5197,9 @@ impl<'a> Checker<'a> {
             TY_ANY
         };
         if declaration.rest != NONE {
+            if self.has_generic_clauses && self.is_type_parameter(typed) {
+                return Err(CheckError { pos, reason: "type parameter rest type" });
+            }
             let element = if self.is_struct_array(typed) {
                 self.array_elem_type(typed)
             } else if typed == TY_ANY || typed == TY_ERROR {
@@ -4849,9 +5239,13 @@ impl<'a> Checker<'a> {
         let scratch = self.callable_scratch.len();
         let mut cur = first;
         let mut type_params = 0u32;
+        let mut has_clauses = false;
+        let mut optional_seen = false;
         while cur != NONE && self.ast.node(cur).kind == NODE_TYPE_PARAMETER {
             let name = self.ast.node(cur).first_child;
-            let ty = self.alloc_struct_slot(STRUCT_TYPE_PARAMETER, NONE);
+            let ty = self.allocate_type_parameter(cur, NONE, first);
+            has_clauses |= self.ast.node(cur).flags != 0;
+            self.check_type_parameter_order(cur, &mut optional_seen);
             let mut i = names_start;
             while i < self.method_params.len() && self.node_bytes(self.method_params[i].0) != self.node_bytes(name) {
                 i += 1;
@@ -4864,6 +5258,16 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(ty);
             type_params += 1;
             cur = self.ast.node(cur).next_sibling;
+        }
+        if has_clauses {
+            let mut parameter = first;
+            for i in scratch..scratch + type_params as usize {
+                self.resolve_type_parameter_clauses(parameter, self.callable_scratch[i])?;
+                parameter = self.ast.node(parameter).next_sibling;
+            }
+            for i in scratch..scratch + type_params as usize {
+                self.validate_type_parameter_clauses(self.callable_scratch[i])?;
+            }
         }
         let first_param = cur;
         let mut arity = DeclaredArity::default();
@@ -4985,7 +5389,7 @@ impl<'a> Checker<'a> {
         &mut self,
         base_obj_ty: u32,
         scratch_start: usize,
-        decl_scratch_start: usize,
+        mut conflicts: Option<&mut Vec<(usize, ObjectProp)>>,
     ) {
         let st = self.struct_types[(base_obj_ty - TY_STRUCT_BASE) as usize];
         let start = st.prop_start as usize;
@@ -4995,16 +5399,23 @@ impl<'a> Checker<'a> {
             let p = self.props[start + j];
             let mut storage = [0; 16];
             let pname_bytes = self.property_name(p, &mut storage);
-            if self
-                .find_prop_in_scratch(scratch_start, self.prop_scratch.len(), pname_bytes, p.hash)
-                .is_none()
+            if let Some(previous) =
+                self.find_prop_in_scratch(scratch_start, self.prop_scratch.len(), pname_bytes, p.hash)
             {
+                if let Some(conflicts) = conflicts.as_deref_mut() {
+                    let old = self.prop_scratch[previous];
+                    if old.is_optional() != p.is_optional() || old.is_readonly() != p.is_readonly()
+                        || !self.types_structurally_equal(old.ty, p.ty)
+                    {
+                        conflicts.push((previous, p));
+                    }
+                }
+            } else {
                 self.prop_scratch.push(p);
                 self.prop_decl_scratch.push(NONE);
             }
             j += 1;
         }
-        let _ = decl_scratch_start;
     }
 
     fn build_scratch_map(&self, scratch_start: usize) -> Vec<u32> {
@@ -5090,16 +5501,11 @@ impl<'a> Checker<'a> {
         scratch_map[slot] = local_idx as u32;
     }
 
-    fn validate_heritage_clause(&self, clause_id: u32) -> Result<u32, CheckError> {
-        let cn = *self.ast.node(clause_id);
-        let base_ref = cn.first_child;
-        if base_ref == NONE
-            || self.ast.node(base_ref).kind != parser::NODE_TYPE_REFERENCE
-            || self.ast.node(base_ref).next_sibling != NONE
-        {
+    fn validate_heritage_base(&self, base_ref: u32) -> Result<u32, CheckError> {
+        if self.ast.node(base_ref).kind != parser::NODE_TYPE_REFERENCE {
             return Err(CheckError {
-                pos: self.ast.first_token_start(clause_id),
-                reason: "heritage clause",
+                pos: self.ast.first_token_start(base_ref),
+                reason: "interface base",
             });
         }
         let base_name_id = self.ast.node(base_ref).first_child;
@@ -5130,20 +5536,17 @@ impl<'a> Checker<'a> {
             });
         }
         let bflags = self.bound.symbols[base_sym_id as usize].flags;
-        if first_arg != NONE {
+        let decl = self.bound.symbols[base_sym_id as usize].type_decl;
+        let generic = decl != NONE && {
+            let first = self.ast.node(declaration_head(self.ast, decl)).next_sibling;
+            first != NONE && self.ast.node(first).kind == NODE_TYPE_PARAMETER
+        };
+        if first_arg != NONE || generic {
             if self.generic_base_alias_cycle(base_sym_id, guard_start) {
                 return Ok(TY_ERROR);
             }
             let ty = self.resolve_type_reference(base_sym_id, first_arg, base_name_pos)?;
             return self.check_interface_base_type(ty, base_name_pos);
-        }
-        let decl = self.bound.symbols[base_sym_id as usize].type_decl;
-        if decl != NONE {
-            let first = self.ast.node(declaration_head(self.ast, decl)).next_sibling;
-            if first != NONE && self.ast.node(first).kind == NODE_TYPE_PARAMETER {
-                self.error_at(base_name_pos, DIAG_GENERIC_TYPE_ARITY);
-                return Ok(TY_ERROR);
-            }
         }
         if (bflags & SYMBOL_TYPE_ALIAS) != 0 {
             // Check alias-chain guard to avoid infinite loops on `type A = B; type B = A;`.
@@ -5303,7 +5706,6 @@ impl<'a> Checker<'a> {
             let mn = *self.ast.node(member);
             if mn.kind == NODE_HERITAGE_CLAUSE && !saw_prop {
                 // Already validated and processed in phase 1 (bases).
-                self.validate_heritage_clause(member)?;
                 member = mn.next_sibling;
                 continue;
             }
@@ -5478,12 +5880,18 @@ impl<'a> Checker<'a> {
                     heritage_name_pos = self.ast.node(name_id).data;
                     has_heritage = true;
                 }
-                heritages.push((d_id, first_after_name));
+                let mut base = self.ast.node(first_after_name).first_child;
+                while base != NONE {
+                    heritages.push((d_id, self.validate_heritage_base(base)?));
+                    base = self.ast.node(base).next_sibling;
+                }
             }
             di += 1;
         }
 
         let mut inherited = NO_INDEXES;
+        let mut base_conflicts = Vec::new();
+        let mut index_conflicts = [Vec::new(), Vec::new()];
         // Phase 1: resolve heritage bases (with cycle detection via `resolving_iface_bases`).
         if has_heritage {
             let frame_idx = self.resolving_iface_bases.len();
@@ -5491,18 +5899,9 @@ impl<'a> Checker<'a> {
             self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_BASE_RESOLVING;
             let mut hi = 0usize;
             while hi < heritages.len() {
-                let (d_id, clause_id) = heritages[hi];
+                let (d_id, base_name_id) = heritages[hi];
                 let scope = self.type_declaration_scope(d_id, symbol_scope);
                 self.current_scope = scope;
-                let base_name_id = match self.validate_heritage_clause(clause_id) {
-                    Ok(nid) => nid,
-                    Err(e) => {
-                        self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
-                        self.resolving_iface_bases.pop();
-                        self.current_scope = save_scope;
-                        return Err(e);
-                    }
-                };
                 let bnn = *self.ast.node(base_name_id);
                 let base_pos = self.ast.first_token_start(base_name_id);
                 let qualified = bnn.kind == NODE_QUALIFIED_NAME;
@@ -5536,6 +5935,9 @@ impl<'a> Checker<'a> {
                             && (self.bound.symbols[base_owner_sym as usize].flags & SYMBOL_INTERFACE)
                                 != 0
                         {
+                            if heritages.len() > 1 {
+                                return Err(CheckError { pos: base_pos, reason: "recursive multiple interface bases" });
+                            }
                             // Cross-reference: `interface A { x: B; } interface B extends A { y: number; }`.
                             // `A` has an allocated TypeId slot but is not finalized yet; peek its AST
                             // without re-emitting diagnostics or touching `A`'s finalized slot.
@@ -5569,18 +5971,19 @@ impl<'a> Checker<'a> {
                             self.copy_object_props_as_base(
                                 base_ty,
                                 scratch_start,
-                                decl_scratch_start,
+                                if emit_diags && heritages.len() > 1 { Some(&mut base_conflicts) } else { None },
                             );
                             self.indexes(base_ty)
                         };
-                        for (slot, &index) in inherited.iter_mut().zip(base_indexes.iter()) {
+                        for (kind, (slot, &index)) in inherited.iter_mut().zip(base_indexes.iter()).enumerate() {
                             if index.node == NONE {
                                 continue;
                             }
-                            if slot.node != NONE && slot.node != index.node {
-                                return Err(CheckError { pos: base_pos, reason: "merged indexed interface bases" });
+                            if slot.node == NONE {
+                                *slot = index;
+                            } else if emit_diags && slot.ty != index.ty {
+                                index_conflicts[kind].push(index.ty);
                             }
-                            *slot = index;
                         }
                     }
                 } else if qualified {
@@ -5636,11 +6039,27 @@ impl<'a> Checker<'a> {
             }
             dj += 1;
         }
-        for (index, base) in indexes.iter_mut().zip(inherited.iter()) {
+        for (index, previous) in base_conflicts {
+            let owner = self.prop_decl_scratch[decl_scratch_start + index - scratch_start];
+            let property = self.prop_scratch[index];
+            if owner == NONE {
+                self.error_at(heritage_name_pos, DIAG_CONFLICTING_INTERFACE_BASES);
+            } else if (!previous.is_optional() && property.is_optional())
+                || !self.is_assignable(previous.ty, property.ty)
+            {
+                self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+            }
+        }
+        for (kind, (index, base)) in indexes.iter_mut().zip(inherited.iter()).enumerate() {
             if index.node == NONE {
                 *index = *base;
             } else if emit_diags && base.node != NONE && !self.is_assignable(base.ty, index.ty) {
                 self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+            }
+            for other in &index_conflicts[kind] {
+                if !self.is_assignable(*other, index.ty) {
+                    self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+                }
             }
         }
         self.current_scope = save_scope;
@@ -5918,8 +6337,15 @@ impl<'a> Checker<'a> {
             return Ok(self.type_sym_types[sym_id as usize]);
         }
         if (flags & SYMBOL_TYPE_PARAMETER) != 0 {
-            let ty = self.alloc_struct_slot(STRUCT_TYPE_PARAMETER, sym_id);
+            let scope = self.bound.symbols[sym_id as usize].scope_id;
+            let ty = self.allocate_type_parameter(type_decl, sym_id, self.bound.scopes[scope as usize].node_id);
             self.type_sym_types[sym_id as usize] = ty;
+            if self.ast.node(type_decl).flags != 0 {
+                let saved_scope = self.current_scope;
+                self.current_scope = scope;
+                self.resolve_type_parameter_clauses(type_decl, ty)?;
+                self.current_scope = saved_scope;
+            }
             return Ok(ty);
         }
         let owner_scope = self.bound.symbols[sym_id as usize].scope_id;
@@ -5929,6 +6355,9 @@ impl<'a> Checker<'a> {
         if (flags & SYMBOL_INTERFACE) != 0 {
             let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, sym_id);
             self.type_sym_types[sym_id as usize] = obj_ty;
+            let first = self.ast.node(declaration_head(self.ast, type_decl)).next_sibling;
+            let (_, count) = self.skip_type_parameters(first);
+            self.prepare_type_parameters(first, count)?;
             let scratch_start = self.prop_scratch.len();
             let decl_scratch_start = self.prop_decl_scratch.len();
             let override_start = self.receiver_override_checks.len();
@@ -5969,7 +6398,8 @@ impl<'a> Checker<'a> {
 
         if (flags & SYMBOL_TYPE_ALIAS) != 0 {
             let name_id = declaration_head(self.ast, type_decl);
-            let (mut rhs_id, _) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
+            let first = self.ast.node(name_id).next_sibling;
+            let (mut rhs_id, count) = self.skip_type_parameters(first);
             while rhs_id != NONE && self.ast.node(rhs_id).kind == NODE_PARENTHESIZED_TYPE {
                 rhs_id = self.ast.node(rhs_id).first_child;
             }
@@ -5986,6 +6416,7 @@ impl<'a> Checker<'a> {
             if rhs_kind == NODE_ARRAY_TYPE {
                 let arr_ty = self.alloc_struct_slot(STRUCT_ARRAY, sym_id);
                 self.type_sym_types[sym_id as usize] = arr_ty;
+                self.prepare_type_parameters(first, count)?;
                 let elem_node = self.ast.node(rhs_id).first_child;
                 if elem_node == NONE {
                     self.current_scope = save_scope;
@@ -6013,6 +6444,7 @@ impl<'a> Checker<'a> {
             if rhs_kind == NODE_TYPE_LITERAL {
                 let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, sym_id);
                 self.type_sym_types[sym_id as usize] = obj_ty;
+                self.prepare_type_parameters(first, count)?;
                 let result = self.resolve_type_literal_members(rhs_id, obj_ty);
                 self.current_scope = save_scope;
                 result?;
@@ -6027,6 +6459,7 @@ impl<'a> Checker<'a> {
             }
             self.type_sym_types[sym_id as usize] = TY_RESOLVING;
             self.resolving_types.push(sym_id);
+            self.prepare_type_parameters(first, count)?;
             let res = self.resolve_type_node(rhs_id);
             self.resolving_types.pop();
             self.current_scope = save_scope;
@@ -6103,7 +6536,9 @@ impl<'a> Checker<'a> {
                 }
                 let param_start = self.params.len() as u32;
                 let mut arity = DeclaredArity::default();
-                let (mut cur, type_param_count) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
+                let first = self.ast.node(name_id).next_sibling;
+                let (mut cur, type_param_count) = self.skip_type_parameters(first);
+                self.prepare_type_parameters(first, type_param_count)?;
                 while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
                     let parameter = self.ast.parameter_parts(cur);
                     let psym = self.bound.decl_symbols[cur as usize];
@@ -6808,7 +7243,11 @@ impl<'a> Checker<'a> {
             }
             let arg_count = self.arg_nodes_buf.len() - node_buf_start;
             let generic_count = flags & CALLABLE_TYPE_COUNT_MASK;
-            let valid_type_count = type_arg_count == 0 || type_arg_count == generic_count;
+            let valid_type_count = type_arg_count == 0 || type_arg_count == generic_count
+                || (self.has_generic_clauses && type_arg_count < generic_count
+                    && type_arg_count >= self.minimum_type_arguments(
+                        self.ast.node(self.functions[fid].name_node).next_sibling, generic_count,
+                    ));
             let valid_arity = arity.accepts(arg_count);
             if !valid_type_count {
                 self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
@@ -7135,6 +7574,31 @@ impl<'a> Checker<'a> {
         if params.arena { self.type_list[slot] } else { self.params[slot].ty }
     }
 
+    fn preserve_inferred_literal(&self, pattern: u32, ret: u32, value: u32) -> bool {
+        let parameter = if self.is_type_parameter(pattern) {
+            pattern
+        } else if self.has_generic_clauses {
+            if let Some((start, end)) = self.union_range(pattern) {
+                if end - start == 2 && self.type_list[start] == TY_UNDEFINED
+                    && self.is_type_parameter(self.type_list[start + 1])
+                {
+                    self.type_list[start + 1]
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        };
+        if ret == parameter {
+            return true;
+        }
+        let bound = self.effective_constraint(parameter);
+        bound == value || self.has_literal_arm(bound, value) || self.includes_type(bound, value)
+    }
+
     fn check_generic_application(
         &mut self,
         params: CallParams,
@@ -7153,7 +7617,7 @@ impl<'a> Checker<'a> {
             let mut i = 0u32;
             while i < params.type_count {
                 let parameter = self.type_list[(params.type_start + i) as usize];
-                let argument = if arg == NONE {
+                let argument = if i >= type_arg_count {
                     TY_UNRESOLVED
                 } else {
                     let ty = self.resolve_type_node(arg)?;
@@ -7164,7 +7628,7 @@ impl<'a> Checker<'a> {
                 i += 1;
             }
         } else {
-            self.bind_type_arguments(params.type_start, arg, params.type_count)?;
+            self.bind_type_arguments(params.type_start, arg, params.type_count, type_arg_count)?;
         }
         if type_arg_count == 0 {
             let mut i = 0usize;
@@ -7178,10 +7642,10 @@ impl<'a> Checker<'a> {
                 } else {
                     self.check_expr(arg)?
                 };
-                let inferred = if self.is_type_parameter(pattern) && ret == pattern && (
-                    k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
-                        || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16
-                ) {
+                let inferred = if (k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
+                        || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16)
+                    && self.preserve_inferred_literal(pattern, ret, value)
+                {
                     match self.intern_literal(inner) {
                         Ok(literal) => literal,
                         Err(_) => value,
@@ -7196,13 +7660,18 @@ impl<'a> Checker<'a> {
             if context != TY_UNRESOLVED {
                 self.infer_type_argument(ret, context, start, 0, false);
             }
-            let mut i = start;
-            while i < self.bindings.len() {
-                if self.bindings[i].argument == TY_UNRESOLVED {
-                    self.bindings[i].argument = TY_UNKNOWN;
+            if !self.has_generic_clauses {
+                let mut i = start;
+                while i < self.bindings.len() {
+                    if self.bindings[i].argument == TY_UNRESOLVED {
+                        self.bindings[i].argument = TY_UNKNOWN;
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
+        }
+        if self.has_generic_clauses {
+            self.finalize_type_arguments(start, first_type_arg, type_arg_count, pos)?;
         }
         let mut i = 0usize;
         while i < supplied {
@@ -7374,8 +7843,7 @@ impl<'a> Checker<'a> {
         let mut i = from;
         while i < end {
             if let Some(sig) = self.callable_type(self.type_list[i]) {
-                let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
-                if type_arg_count == 0 || type_arg_count == type_count {
+                if self.callable_accepts_type_argument_count(sig, type_arg_count) {
                     let arity = CallArity::from_signature(sig);
                     minimum = minimum.min(arity.required);
                     maximum = maximum.max(arity.limit());
@@ -7431,7 +7899,7 @@ impl<'a> Checker<'a> {
                 };
                 let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
                 let arity = CallArity::from_signature(sig);
-                if (type_arg_count == 0 || type_arg_count == type_count) && arity.accepts(supplied) {
+                if self.callable_accepts_type_argument_count(sig, type_arg_count) && arity.accepts(supplied) {
                     let value_start = sig.prop_start + type_count;
                     let mut literal = false;
                     let mut j = value_start;
@@ -7477,7 +7945,7 @@ impl<'a> Checker<'a> {
         let arity = CallArity::from_signature(sig);
         let actual = self.arg_nodes_buf.len() - nodes;
         let supplied = if permit_extra { actual.min(arity.limit()) } else { actual };
-        if type_arg_count != 0 && type_arg_count != type_count {
+        if !self.callable_accepts_type_argument_count(sig, type_arg_count) {
             self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
             return Ok(TY_ERROR);
         }
@@ -8236,6 +8704,7 @@ impl<'a> Checker<'a> {
     }
 
     fn has_readonly_property(&self, ty: u32, name: &[u8], hash: u64) -> bool {
+        let ty = self.effective_constraint(ty);
         if let Some((start, end)) = self.union_range(ty) {
             return self.type_list[start..end].iter().any(|&arm| self.has_readonly_property(arm, name, hash));
         }
@@ -8263,6 +8732,7 @@ impl<'a> Checker<'a> {
     }
 
     fn read_index_kind(&mut self, ty: u32, kind: usize) -> Option<(u32, bool)> {
+        let ty = self.effective_constraint(ty);
         if let Some((start, end)) = self.union_range(ty) {
             let scratch = self.union_scratch.len();
             let mut readonly = false;
@@ -8302,6 +8772,10 @@ impl<'a> Checker<'a> {
             return None;
         };
         if let Some(pos) = write_pos {
+            if self.type_parameter_constraint(base) != TY_UNRESOLVED {
+                self.error_at(pos, DIAG_GENERIC_INDEX_WRITE);
+                return Some(TY_ERROR);
+            }
             if readonly {
                 self.error_at(pos, DIAG_READONLY_INDEX);
                 return Some(TY_ERROR);
@@ -8702,11 +9176,19 @@ impl<'a> Checker<'a> {
     }
 
     fn read_array_element(&mut self, ty: u32) -> Option<u32> {
+        let ty = self.effective_constraint(ty);
         if ty == TY_EMPTY_ARRAY {
             return Some(TY_ANY);
         }
         if self.is_struct_array(ty) {
             return Some(self.array_elem_type(ty));
+        }
+        if self.has_intersections {
+            if let Some(slot) = self.intersection(ty) {
+                if let Some(array) = self.intersection_array(slot) {
+                    return Some(self.array_elem_type(array));
+                }
+            }
         }
         if let Some((start, end)) = self.tuple_range(ty) {
             let scratch = self.union_scratch.len();

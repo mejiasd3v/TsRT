@@ -1344,13 +1344,11 @@ impl<'a> Parser<'a> {
         let mut first = name;
         let mut last = name;
         let mut flags = 0;
-        for (marker, flag, reason) in [
-            (Kind::ExtendsKeyword, NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, "type parameter constraint"),
-            (Kind::EqualsToken, NODE_FLAG_TYPE_PARAMETER_DEFAULT, "type parameter default"),
+        for (marker, flag) in [
+            (Kind::ExtendsKeyword, NODE_FLAG_TYPE_PARAMETER_CONSTRAINT),
+            (Kind::EqualsToken, NODE_FLAG_TYPE_PARAMETER_DEFAULT),
         ] {
-            let start = self.token_start();
             if self.parse_optional(marker) {
-                self.require_type_semantics(start, reason);
                 let ty = self.parse_type();
                 if self.error.is_some() {
                     return NONE;
@@ -1887,7 +1885,6 @@ impl<'a> Parser<'a> {
             if self.token == Kind::OpenBraceToken {
                 return self.set_error(comma, "trailing comma in interface extends list");
             }
-            self.require_type_semantics(comma, "multiple interface bases");
         }
         self.alloc_node(NODE_HERITAGE_CLAUSE, 0, clause_pos, self.node_pos(), first, extends_start)
     }
