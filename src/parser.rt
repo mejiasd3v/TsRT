@@ -2382,7 +2382,6 @@ impl<'a> Parser<'a> {
 
     fn parse_declaration_binding_name(&mut self) -> u32 {
         if self.token == Kind::OpenBraceToken {
-            self.require_type_semantics(self.token_start(), "object binding pattern");
             self.parse_binding_pattern(NODE_OBJECT_BINDING_PATTERN)
         } else {
             self.parse_binding_identifier()

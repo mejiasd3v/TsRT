@@ -22,13 +22,13 @@ use crate::binder::{
     SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
 };
 use crate::parser::{
-    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK,
+    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BINDING_ELEMENT, NODE_BLOCK,
     NODE_BREAK_STATEMENT, NODE_CALL_EXPRESSION, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION, NODE_DEFAULT_CLAUSE,
     NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
     NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INDEXED_ACCESS_TYPE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
     NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
-    NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
+    NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
@@ -148,6 +148,9 @@ const EXT_AMBIENT_VAR: u8 = 1 << 7;
 pub const DIAG_REQUIRED_AFTER_OPTIONAL_PARAM: u32 = 1016;
 pub const DIAG_DUP_OBJECT_PROPERTY: u32 = 1117;
 pub const DIAG_CONST_INIT: u32 = 1155;
+const DIAG_BINDING_REQUIRES_INITIALIZER: u32 = 1182;
+const DIAG_OPTIONAL_BINDING_PARAMETER: u32 = 2463;
+const DIAG_IMPLICIT_ANY_BINDING: u32 = 7031;
 pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
 pub const DIAG_RECURSIVE_BASE_TYPE: u32 = 2310;
 pub const DIAG_EXTENDS_NON_OBJECT: u32 = 2312;
@@ -944,6 +947,10 @@ impl CheckedProgram {
                         if cn.kind == NODE_PARAMETER {
                             let psym_id = decl_symbols[child as usize];
                             if psym_id == NONE {
+                                if bound.binding_group_id(child).is_some() {
+                                    child = cn.next_sibling;
+                                    continue;
+                                }
                                 return Err("missing symbol for Parameter");
                             }
                             let psym = &bound.symbols[psym_id as usize];
@@ -986,6 +993,10 @@ impl CheckedProgram {
                             if dn.kind == NODE_VARIABLE_DECLARATION {
                                 let dsym_id = decl_symbols[decl as usize];
                                 if dsym_id == NONE {
+                                    if bound.binding_group_id(decl).is_some() {
+                                        decl = dn.next_sibling;
+                                        continue;
+                                    }
                                     return Err("missing symbol for VariableDeclaration");
                                 }
                                 let dsym = &bound.symbols[dsym_id as usize];
@@ -1110,6 +1121,10 @@ impl CheckedProgram {
                         if cn.kind == NODE_PARAMETER {
                             let psym_id = decl_symbols[child as usize];
                             if psym_id == NONE {
+                                if bound.binding_group_id(child).is_some() {
+                                    child = cn.next_sibling;
+                                    continue;
+                                }
                                 return Err("missing symbol for Parameter");
                             }
                             let psym = &bound.symbols[psym_id as usize];
@@ -1150,6 +1165,10 @@ impl CheckedProgram {
                             if dn.kind == NODE_VARIABLE_DECLARATION {
                                 let dsym_id = decl_symbols[decl as usize];
                                 if dsym_id == NONE {
+                                    if bound.binding_group_id(decl).is_some() {
+                                        decl = dn.next_sibling;
+                                        continue;
+                                    }
                                     return Err("missing symbol for VariableDeclaration");
                                 }
                                 let dsym = &bound.symbols[dsym_id as usize];
@@ -1615,6 +1634,12 @@ struct Checker<'a> {
     default_fn: u32,
     default_param: u32,
     default_depth: u32,
+    binding_states: Vec<u8>,
+    deferred_binding_flow: Vec<(u32, FlowKey, u32)>,
+    active_binding: u32,
+    binding_element: u32,
+    binding_read_ahead: bool,
+    binding_inference_depth: u32,
     current_fn_ret_expected: u32,
     current_fn_inferred_ret: u32,
     current_fn_saw_return: bool,
@@ -1720,6 +1745,12 @@ impl<'a> Checker<'a> {
             default_fn: NONE,
             default_param: NONE,
             default_depth: 0,
+            binding_states: vec![0; bound.binding_groups.len()],
+            deferred_binding_flow: Vec::new(),
+            active_binding: NONE,
+            binding_element: NONE,
+            binding_read_ahead: false,
+            binding_inference_depth: 0,
             current_fn_ret_expected: TY_UNRESOLVED,
             current_fn_inferred_ret: TY_UNRESOLVED,
             current_fn_saw_return: false,
@@ -2445,9 +2476,11 @@ impl<'a> Checker<'a> {
             if let Some(sym) = self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(id)) {
                 if (self.sym_flags_ext[sym as usize] & EXT_IS_CONST) != 0 {
                     let decl = self.bound.symbols[sym as usize].value_decl;
-                    let (_, ann, init) = split_var_decl(self.ast, decl);
-                    if ann == NONE && init != NONE {
-                        id = unwrap_parens(self.ast, init);
+                    if self.ast.node(decl).kind == NODE_VARIABLE_DECLARATION {
+                        let (_, ann, init) = split_var_decl(self.ast, decl);
+                        if ann == NONE && init != NONE {
+                            id = unwrap_parens(self.ast, init);
+                        }
                     }
                 }
             }
@@ -5802,6 +5835,9 @@ impl<'a> Checker<'a> {
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
             let parameter = self.ast.parameter_parts(cur);
             let name = parameter.name;
+            if self.ast.node(name).kind == NODE_OBJECT_BINDING_PATTERN {
+                return Err(CheckError { pos: self.ast.node(name).data, reason: "object binding in a callable type signature" });
+            }
             let mut prev = first_param;
             while prev != cur {
                 let prev_name = declaration_head(self.ast, prev);
@@ -7004,6 +7040,9 @@ impl<'a> Checker<'a> {
         if let Some(pos) = self.bound.namespace_depth_error {
             return Err(CheckError { pos, reason: "namespace binding depth exceeded" });
         }
+        if let Some(pos) = self.bound.binding_depth_error {
+            return Err(CheckError { pos, reason: "binding pattern nesting depth exceeded" });
+        }
         let mut i = 0usize;
         while i < self.bound.diagnostics.len() {
             let d = self.bound.diagnostics[i];
@@ -7073,6 +7112,7 @@ impl<'a> Checker<'a> {
                 }
                 let param_start = self.params.len() as u32;
                 let mut arity = DeclaredArity::default();
+                let mut binding_params = false;
                 let first = self.ast.node(name_id).next_sibling;
                 let (mut cur, type_param_count) = self.skip_type_parameters(first);
                 self.prepare_type_parameters(first, type_param_count)?;
@@ -7080,7 +7120,35 @@ impl<'a> Checker<'a> {
                     let parameter = self.ast.parameter_parts(cur);
                     let psym = self.bound.decl_symbols[cur as usize];
                     self.add_parameter(&parameter, &mut arity);
-                    let (body_ty, argument_ty) = self.declared_parameter_types(&parameter)?;
+                    let group = self.bound.binding_group_id(cur);
+                    let (body_ty, argument_ty) = if let Some(group) = group {
+                        binding_params = true;
+                        if parameter.rest != NONE {
+                            return Err(CheckError { pos: self.ast.node(parameter.rest).data, reason: "rest object binding parameter" });
+                        }
+                        if !ambient && parameter.optional != NONE {
+                            self.error_at(self.ast.node(parameter.name).data, DIAG_OPTIONAL_BINDING_PARAMETER);
+                        }
+                        let types = if parameter.type_node == NONE && parameter.initializer == NONE {
+                            let body = self.implied_binding_type(parameter.name, 0)?;
+                            let argument = if parameter.optional != NONE { self.union_of(body, TY_UNDEFINED) } else { body };
+                            (body, argument)
+                        } else {
+                            let (body, argument) = self.declared_parameter_types(&parameter)?;
+                            let body = if parameter.optional != NONE && body != TY_UNRESOLVED {
+                                self.partition_guard(body, TY_UNDEFINED, false, false).1
+                            } else {
+                                body
+                            };
+                            (body, argument)
+                        };
+                        if ambient {
+                            self.check_ambient_binding_parameter(group, parameter.name, parameter.initializer, types.0)?;
+                        }
+                        types
+                    } else {
+                        self.declared_parameter_types(&parameter)?
+                    };
                     if psym != NONE && self.sym_types[psym as usize] == TY_UNRESOLVED {
                         self.sym_types[psym as usize] = body_ty;
                     }
@@ -7090,7 +7158,7 @@ impl<'a> Checker<'a> {
                         sym_id: psym,
                         type_node: parameter.type_node,
                         ty: argument_ty,
-                        default_flow: TY_UNRESOLVED,
+                        default_flow: if group.is_some() { body_ty } else { TY_UNRESOLVED },
                     });
                     cur = self.ast.node(cur).next_sibling;
                 }
@@ -7133,7 +7201,7 @@ impl<'a> Checker<'a> {
                     ret_ty,
                     body_checked: ambient,
                     has_circular_diag: false,
-                    default_state: if arity.defaults { PARAM_DEFAULT_PENDING } else { 0 },
+                    default_state: if !ambient && (arity.defaults || binding_params) { PARAM_DEFAULT_PENDING } else { 0 },
                 });
                 // Collect nested functions inside the body (only valid in extended mode).
                 if cur != NONE && !self.opts.reject_extended_syntax {
@@ -7213,6 +7281,29 @@ impl<'a> Checker<'a> {
             return Ok(TY_ANY);
         }
         let value_decl = self.bound.symbols[sym_id as usize].value_decl;
+        if value_decl != NONE && self.ast.node(value_decl).kind == NODE_BINDING_ELEMENT {
+            let group = self.bound.binding_group_id(value_decl).unwrap();
+            if self.ast.node(self.bound.binding_groups[group].declaration).kind == NODE_PARAMETER
+                || self.binding_states[group] == PARAM_DEFAULT_CHECKING
+                || self.binding_inference_depth >= MAX_STRUCT_DEPTH
+            {
+                return Err(CheckError { pos: self.ast.node(value_decl).data, reason: "cyclic, premature, or deeply nested binding reference" });
+            }
+            let scope = self.current_scope;
+            let flow = self.flow_floor;
+            let read_ahead = self.binding_read_ahead;
+            self.current_scope = self.bound.binding_groups[group].scope;
+            self.flow_floor = self.flow_facts.len();
+            self.binding_read_ahead = true;
+            self.binding_inference_depth += 1;
+            self.check_binding_declaration(group)?;
+            self.binding_inference_depth -= 1;
+            self.rewind_flow(self.flow_floor);
+            self.flow_floor = flow;
+            self.current_scope = scope;
+            self.binding_read_ahead = read_ahead;
+            return Ok(self.sym_types[sym_id as usize]);
+        }
         if value_decl == NONE || self.ast.node(value_decl).kind != NODE_VARIABLE_DECLARATION {
             return Ok(TY_ANY);
         }
@@ -7356,6 +7447,26 @@ impl<'a> Checker<'a> {
         if self.loop_initializer == Some((sym_id, self.current_fn_id)) {
             return Err(CheckError { pos, reason: "loop initializer refers to its own binding" });
         }
+        if self.active_binding != NONE && self.sym_types[sym_id as usize] == TY_UNRESOLVED {
+            let symbol = &self.bound.symbols[sym_id as usize];
+            if self.bound.binding_group_id(symbol.value_decl) == Some(self.active_binding as usize) {
+                let binding = self.bound.binding_groups[self.active_binding as usize];
+                if !self.is_same_function_scope(self.current_scope, binding.scope) {
+                    return Err(CheckError { pos, reason: "cyclic binding initializer through a function" });
+                }
+                let parameter = self.ast.node(binding.declaration).kind == NODE_PARAMETER;
+                let own_element = self.binding_element == symbol.value_decl;
+                if own_element || self.binding_element == NONE {
+                    self.error_at(symbol.name_start, DIAG_CIRCULAR_PARAMETER_TYPE);
+                }
+                if parameter {
+                    self.error_at(pos, if own_element { DIAG_PARAM_REFERENCES_SELF } else { DIAG_PARAM_REFERENCES_LATER });
+                } else if symbol.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 {
+                    self.error_at(pos, DIAG_BLOCK_SCOPED_USED_BEFORE_DECL);
+                }
+                return Ok(TY_ERROR);
+            }
+        }
         if self.default_fn != NONE {
             if let Some(ty) = self.read_parameter_in_initializer(sym_id, pos)? {
                 return Ok(ty);
@@ -7459,18 +7570,27 @@ impl<'a> Checker<'a> {
     fn read_parameter_in_initializer(&mut self, symbol: u32, pos: u32) -> Result<Option<u32>, CheckError> {
         let binding = &self.bound.symbols[symbol as usize];
         let function = &self.functions[self.default_fn as usize];
-        if binding.scope_id != function.scope_id
-            || binding.value_decl == NONE
-            || self.ast.node(binding.value_decl).kind != NODE_PARAMETER
-        {
+        if binding.scope_id != function.scope_id || binding.value_decl == NONE {
+            return Ok(None);
+        }
+        let group = self.bound.binding_group_id(binding.value_decl);
+        let declaration = group.map_or(binding.value_decl, |group| self.bound.binding_groups[group].declaration);
+        if self.ast.node(declaration).kind != NODE_PARAMETER {
             return Ok(None);
         }
         let start = function.param_start as usize;
         let end = start + function.param_count as usize;
-        let Some(relative) = self.params[start..end].iter().position(|parameter| parameter.sym_id == symbol) else {
+        let Some(relative) = self.params[start..end].iter().position(|parameter| parameter.node_id == declaration) else {
             return Ok(None);
         };
         let index = start + relative;
+        if group.is_some() {
+            if index > self.default_param as usize {
+                self.error_at(pos, DIAG_PARAM_REFERENCES_LATER);
+                return Ok(Some(TY_ERROR));
+            }
+            return Ok(None);
+        }
         let parameter = self.params[index];
         if index == self.default_param as usize {
             if parameter.type_node == NONE {
@@ -7499,6 +7619,9 @@ impl<'a> Checker<'a> {
     fn check_one_parameter_initializer(&mut self, index: usize) -> Result<(), CheckError> {
         let param = self.params[index];
         let initializer = self.ast.parameter_parts(param.node_id).initializer;
+        if let Some(group) = self.bound.binding_group_id(param.node_id) {
+            return self.check_binding_parameter(group, index, initializer);
+        }
         if initializer == NONE {
             return Ok(());
         }
@@ -7560,7 +7683,9 @@ impl<'a> Checker<'a> {
         let mut i = start;
         while i < end {
             let param = self.params[i];
-            if self.bound.lookup(self.bytes, body_scope, self.node_bytes(param.name_node)).is_some() {
+            if self.ast.node(param.name_node).kind == NODE_OBJECT_BINDING_PATTERN {
+                self.check_binding_body_shadowing(param.name_node, body_scope)?;
+            } else if self.bound.lookup(self.bytes, body_scope, self.node_bytes(param.name_node)).is_some() {
                 return Err(CheckError { pos: self.ast.node(param.name_node).data, reason: "body declaration shadowing a default parameter scope" });
             }
             i += 1;
@@ -8654,6 +8779,7 @@ impl<'a> Checker<'a> {
         target: u32,
         diag_pos: u32,
         fallback_code: u32,
+        capture_members: bool,
     ) -> Result<u32, CheckError> {
         let target_obj = if self.has_intersections {
             self.intersection_object_context(target).unwrap_or(target)
@@ -8665,8 +8791,8 @@ impl<'a> Checker<'a> {
         let indexed = indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE;
         if target_count == 0 && !indexed {
             // Empty object target `{}` accepts any object literal without excess property errors.
-            self.check_object_literal(obj_id, TY_UNRESOLVED)?;
-            return Ok(target);
+            let actual = self.check_object_literal(obj_id, TY_UNRESOLVED)?;
+            return Ok(if capture_members { actual } else { target });
         }
         let matched_start = self.matched_buf.len();
         self.matched_buf.resize(matched_start + target_count, 0u8);
@@ -8692,34 +8818,41 @@ impl<'a> Checker<'a> {
                 } else {
                     self.prop_scratch.push(property);
                 }
-                match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
+                let actual = match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
                     Some((local_idx, prop)) => {
                         self.matched_buf[matched_start + local_idx as usize] = 1;
-                        let r = self.check_expr_assignable_to(
+                        let r = self.check_expr_assignable_to_with_members(
                             init_id,
                             prop.ty,
                             nn.data,
                             DIAG_NOT_ASSIGNABLE,
+                            capture_members,
                         );
-                        if let Err(e) = r {
-                            self.prop_scratch.truncate(seen_start);
-                            self.matched_buf.truncate(matched_start);
-                            return Err(e);
+                        match r {
+                            Ok(ty) => ty,
+                            Err(e) => {
+                                self.prop_scratch.truncate(seen_start);
+                                self.matched_buf.truncate(matched_start);
+                                return Err(e);
+                            }
                         }
                     }
                     None => {
                         let index = self.index_for_name(indexes, name_bytes);
                         if index.node != NONE {
-                            self.check_expr_assignable_to(init_id, index.ty, nn.data, DIAG_NOT_ASSIGNABLE)?;
-                        } else if !is_dup && !indexed {
-                            self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
-                        } else if !is_dup && excess == NONE {
-                            excess = nn.data;
-                        }
-                        if index.node == NONE {
-                            self.check_expr(init_id)?;
+                            self.check_expr_assignable_to_with_members(init_id, index.ty, nn.data, DIAG_NOT_ASSIGNABLE, capture_members)?
+                        } else {
+                            if !is_dup && !indexed {
+                                self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                            } else if !is_dup && excess == NONE {
+                                excess = nn.data;
+                            }
+                            self.check_expr(init_id)?
                         }
                     }
+                };
+                if capture_members && !is_dup {
+                    self.prop_scratch.last_mut().unwrap().ty = actual;
                 }
             } else if mn.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
                 let name_id = mn.first_child;
@@ -8748,23 +8881,31 @@ impl<'a> Checker<'a> {
                         return Err(e);
                     }
                 };
-                match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
+                let actual = match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
                     Some((local_idx, prop)) => {
                         self.matched_buf[matched_start + local_idx as usize] = 1;
                         let val = self.contextual_literal(name_id, val_ty, prop.ty)?;
                         self.check_assignable(nn.data, prop.ty, val, DIAG_NOT_ASSIGNABLE);
+                        val
                     }
                     None => {
                         let index = self.index_for_name(indexes, name_bytes);
                         if index.node != NONE {
                             let val = self.contextual_literal(name_id, val_ty, index.ty)?;
                             self.check_assignable(nn.data, index.ty, val, DIAG_NOT_ASSIGNABLE);
-                        } else if !is_dup && !indexed {
-                            self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
-                        } else if !is_dup && excess == NONE {
-                            excess = nn.data;
+                            val
+                        } else {
+                            if !is_dup && !indexed {
+                                self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                            } else if !is_dup && excess == NONE {
+                                excess = nn.data;
+                            }
+                            val_ty
                         }
                     }
+                };
+                if capture_members && !is_dup {
+                    self.prop_scratch.last_mut().unwrap().ty = actual;
                 }
             } else {
                 self.prop_scratch.truncate(seen_start);
@@ -8776,7 +8917,6 @@ impl<'a> Checker<'a> {
             }
             member = mn.next_sibling;
         }
-        self.prop_scratch.truncate(seen_start);
         if excess != NONE && self.diagnostics.len() == before {
             self.error_at(excess, DIAG_EXCESS_PROPERTY);
         }
@@ -8809,6 +8949,12 @@ impl<'a> Checker<'a> {
         } else if incompatible_inherited {
             self.error_at(diag_pos, fallback_code);
         }
+        if capture_members && self.diagnostics.len() == before {
+            let actual = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+            self.finalize_object_props(actual, seen_start);
+            return Ok(actual);
+        }
+        self.prop_scratch.truncate(seen_start);
         Ok(target)
     }
 
@@ -8937,6 +9083,7 @@ impl<'a> Checker<'a> {
         Ok(actual)
     }
 
+    #[inline]
     fn check_expr_assignable_to(
         &mut self,
         expr_id: u32,
@@ -8944,12 +9091,23 @@ impl<'a> Checker<'a> {
         diag_pos: u32,
         fallback_code: u32,
     ) -> Result<u32, CheckError> {
+        self.check_expr_assignable_to_with_members(expr_id, target, diag_pos, fallback_code, false)
+    }
+
+    fn check_expr_assignable_to_with_members(
+        &mut self,
+        expr_id: u32,
+        target: u32,
+        diag_pos: u32,
+        fallback_code: u32,
+        capture_members: bool,
+    ) -> Result<u32, CheckError> {
         let inner_id = unwrap_parens(self.ast, expr_id);
         let ik = self.ast.node(inner_id).kind;
         if ik == NODE_OBJECT_LITERAL_EXPRESSION && (self.is_struct_object(target)
             || self.has_intersections && self.intersection_object_context(target).is_some())
         {
-            return self.check_object_literal_against(inner_id, target, diag_pos, fallback_code);
+            return self.check_object_literal_against(inner_id, target, diag_pos, fallback_code, capture_members);
         }
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(target) {
             return self.check_array_literal_against(inner_id, target);
@@ -8994,7 +9152,7 @@ impl<'a> Checker<'a> {
                 }
                 if count == 1 {
                     if ik == NODE_OBJECT_LITERAL_EXPRESSION {
-                        return self.check_object_literal_against(inner_id, selected, diag_pos, fallback_code);
+                        return self.check_object_literal_against(inner_id, selected, diag_pos, fallback_code, capture_members);
                     }
                     return self.check_array_literal_against(inner_id, selected);
                 }
@@ -9784,6 +9942,9 @@ impl<'a> Checker<'a> {
     fn assignment_target(
         &mut self, left_id: u32, modifying: bool,
     ) -> Result<(u32, u32, Option<FlowKey>), CheckError> {
+        if self.binding_read_ahead {
+            return Err(CheckError { pos: self.ast.first_token_start(left_id), reason: "assignment during forward binding inference" });
+        }
         let lhs = unwrap_parens(self.ast, left_id);
         let node = *self.ast.node(lhs);
         let pos = self.ast.first_token_start(left_id);
@@ -9796,7 +9957,7 @@ impl<'a> Checker<'a> {
                 }
                 let sym = &self.bound.symbols[symbol as usize];
                 if self.default_fn != NONE && sym.scope_id == self.functions[self.default_fn as usize].scope_id
-                    && sym.value_decl != NONE && self.ast.node(sym.value_decl).kind == NODE_PARAMETER
+                    && sym.value_decl != NONE && matches!(self.ast.node(sym.value_decl).kind, NODE_PARAMETER | NODE_BINDING_ELEMENT)
                 {
                     return Err(CheckError { pos, reason: "assignment to a parameter in a default initializer" });
                 }
@@ -9816,7 +9977,10 @@ impl<'a> Checker<'a> {
                 } else if sym.flags & SYMBOL_ENUM != 0 {
                     self.error_at(node.data, DIAG_ASSIGN_ENUM);
                     TY_ERROR
-                } else if flags & EXT_IS_CONST != 0 {
+                } else if flags & EXT_IS_CONST != 0 || (sym.value_decl != NONE
+                    && self.ast.node(sym.value_decl).kind == NODE_BINDING_ELEMENT
+                    && self.bound.binding_group_id(sym.value_decl).is_some_and(|group| self.bound.binding_groups[group].is_const))
+                {
                     self.error_at(node.data, DIAG_ASSIGN_CONST);
                     TY_ERROR
                 } else {
@@ -10326,6 +10490,391 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn binding_property(&self, element: u32, name: u32) -> Result<ObjectProp, CheckError> {
+        let token = self.ast.node(name);
+        if token.kind == Kind::StringLiteral as u16 {
+            if token.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
+                return Err(CheckError { pos: token.data, reason: "escaped binding property name" });
+            }
+            let name_start = token.data + 1;
+            let name_end = token.end - 1;
+            return Ok(ObjectProp {
+                hash: hash_bytes(&self.bytes[name_start as usize..name_end as usize]),
+                name_start, name_end, ty: TY_UNRESOLVED, decl_node: element,
+            });
+        }
+        let mut property = self.named_property(element, name)?;
+        property.decl_node &= !READONLY_PROP;
+        Ok(property)
+    }
+
+    fn binding_type_from_default(&mut self, initializer: u32, ty: u32, keep_literal: bool) -> Result<u32, CheckError> {
+        if !keep_literal || !matches!(ty, TY_NUMBER | TY_STRING | TY_BOOLEAN) {
+            return Ok(ty);
+        }
+        let literal = self.literal_origin(initializer);
+        let kind = self.ast.node(literal).kind;
+        if kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
+            || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
+            || (kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(literal).is_some())
+        {
+            return self.intern_literal(literal);
+        }
+        Ok(ty)
+    }
+
+    fn implied_binding_type(&mut self, pattern: u32, depth: u32) -> Result<u32, CheckError> {
+        let node = *self.ast.node(pattern);
+        if node.kind != NODE_OBJECT_BINDING_PATTERN || depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: node.data, reason: "unsupported nested parameter binding pattern" });
+        }
+        let start = self.prop_scratch.len();
+        let mut child = node.first_child;
+        while child != NONE {
+            let parts = self.ast.binding_element_parts(child);
+            let key = if parts.property == NONE { parts.name } else { parts.property };
+            if parts.rest != NONE {
+                return Err(CheckError { pos: self.ast.node(parts.rest).data, reason: "object rest binding" });
+            }
+            let mut property = self.binding_property(child, key)?;
+            let name = self.ast.node(parts.name);
+            let ty = if parts.initializer != NONE {
+                let initializer = unwrap_parens(self.ast, parts.initializer);
+                let kind = self.ast.node(initializer).kind;
+                if kind != Kind::NumericLiteral as u16 && kind != Kind::StringLiteral as u16
+                    && kind != Kind::FalseKeyword as u16 && kind != Kind::TrueKeyword as u16
+                    && kind != Kind::NullKeyword as u16
+                    && !(kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(initializer).is_some())
+                {
+                    return Err(CheckError { pos: self.ast.first_token_start(initializer), reason: "nonliteral default in an untyped binding parameter" });
+                }
+                if name.kind != Kind::Identifier as u16 {
+                    return Err(CheckError { pos: name.data, reason: "nested default in an untyped binding parameter" });
+                }
+                property.decl_node |= OPTIONAL_PROP;
+                let ty = self.check_expr(initializer)?;
+                self.union_of(ty, TY_UNDEFINED)
+            } else if name.kind != Kind::Identifier as u16 {
+                self.implied_binding_type(parts.name, depth + 1)?
+            } else {
+                self.error_at(name.data, DIAG_IMPLICIT_ANY_BINDING);
+                TY_ANY
+            };
+            property.ty = ty;
+            let mut storage = [0; 16];
+            let key = self.property_name(property, &mut storage);
+            if self.find_prop_in_scratch(start, self.prop_scratch.len(), key, property.hash).is_some() {
+                return Err(CheckError { pos: name.data, reason: "repeated key in an untyped binding parameter" });
+            }
+            self.prop_scratch.push(property);
+            child = self.ast.node(child).next_sibling;
+        }
+        let ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+        self.finalize_object_props(ty, start);
+        Ok(ty)
+    }
+
+    fn project_binding_property(&mut self, source: u32, index: u32, pos: u32, allow_missing: bool) -> Result<u32, CheckError> {
+        let source = self.effective_constraint(source);
+        if source == TY_ERROR || source == TY_ANY {
+            return Ok(source);
+        }
+        match self.lookup_indexed_type(source, index, 0) {
+            Ok(Some(ty)) => Ok(ty),
+            Ok(None) | Err(Some(_)) if allow_missing => Ok(TY_UNDEFINED),
+            Ok(None) | Err(Some(_)) => {
+                self.error_at(pos, DIAG_PROPERTY_MISSING_ON_TYPE);
+                Ok(TY_ERROR)
+            }
+            Err(None) => Err(CheckError { pos, reason: "binding property on unfinished or deeply nested type" }),
+        }
+    }
+
+    fn check_object_binding(&mut self, pattern: u32, source: u32, fresh: u32, typed: bool, assigned: u32, depth: u32) -> Result<(), CheckError> {
+        let node = *self.ast.node(pattern);
+        if node.kind != NODE_OBJECT_BINDING_PATTERN || depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: node.data, reason: "unsupported nested binding pattern" });
+        }
+        if node.first_child == NONE {
+            let source = self.effective_constraint(source);
+            let null = self.includes_type(source, TY_NULL);
+            let undefined = self.includes_type(source, TY_UNDEFINED);
+            let code = match (null, undefined) {
+                (true, true) => DIAG_OBJECT_POSSIBLY_NULL_OR_UNDEFINED,
+                (true, false) => DIAG_OBJECT_POSSIBLY_NULL,
+                (false, true) => DIAG_OBJECT_POSSIBLY_UNDEFINED,
+                (false, false) if source == TY_UNKNOWN => DIAG_OBJECT_UNKNOWN,
+                _ => 0,
+            };
+            if code != 0 {
+                self.error_at(node.data, code);
+            }
+        }
+        let is_const = self.bound.binding_groups[self.active_binding as usize].is_const;
+        let mut child = node.first_child;
+        while child != NONE {
+            let parts = self.ast.binding_element_parts(child);
+            if parts.rest != NONE {
+                return Err(CheckError { pos: self.ast.node(parts.rest).data, reason: "object rest binding" });
+            }
+            let key = if parts.property == NONE { parts.name } else { parts.property };
+            let property = self.binding_property(child, key)?;
+            let pos = self.ast.node(key).data;
+            let index = if self.ast.node(key).kind == Kind::NumericLiteral as u16 {
+                self.intern_literal(key)?
+            } else {
+                self.intern_string_range(property.name_start, property.name_end)
+            };
+            let mut projected = self.project_binding_property(source, index, pos,
+                !typed && fresh != NONE && parts.initializer != NONE)?;
+            let default = parts.initializer;
+            let actual = if default == NONE && assigned != TY_UNRESOLVED && projected != TY_ERROR {
+                self.lookup_indexed_type(assigned, index, 0).ok().flatten().unwrap_or(TY_UNRESOLVED)
+            } else {
+                TY_UNRESOLVED
+            };
+            let mut nested_fresh = NONE;
+            if fresh != NONE && !typed && self.is_struct_object(source) {
+                let mut storage = [0; 16];
+                let key = self.property_name(property, &mut storage);
+                if let Some((_, own)) = self.lookup_object_prop_with_hash(source, key, property.hash) {
+                    let assignment = self.ast.node(own.node_id());
+                    if assignment.kind == NODE_PROPERTY_ASSIGNMENT {
+                        let init = self.ast.node(assignment.first_child).next_sibling;
+                        if self.ast.node(unwrap_parens(self.ast, init)).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                            nested_fresh = init;
+                        }
+                    }
+                }
+            }
+            let symbol = self.bound.decl_symbols[child as usize];
+            if default != NONE {
+                self.binding_element = child;
+                if typed && projected != TY_ERROR {
+                    let value = self.check_expr_assignable_to(default, projected, self.ast.node(parts.name).data, DIAG_NOT_ASSIGNABLE)?;
+                    if value != TY_ANY && value != TY_UNKNOWN && value != TY_ERROR && !self.includes_type(value, TY_UNDEFINED) {
+                        projected = self.partition_guard(projected, TY_UNDEFINED, false, false).1;
+                    }
+                } else {
+                    let value = self.check_expr(default)?;
+                    let value = self.binding_type_from_default(default, value, is_const)?;
+                    if projected != TY_ERROR {
+                        let present = self.partition_guard(projected, TY_UNDEFINED, false, false).1;
+                        projected = self.union_of(present, value);
+                        if present == TY_NEVER && self.ast.node(unwrap_parens(self.ast, default)).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                            nested_fresh = default;
+                        }
+                    }
+                }
+            }
+            if symbol == NONE {
+                self.check_object_binding(parts.name, projected, nested_fresh, typed, actual, depth + 1)?;
+            } else {
+                if self.bound.symbols[symbol as usize].decl_count > 1 {
+                    return Err(CheckError { pos: self.ast.node(parts.name).data, reason: "merged binding declaration" });
+                }
+                self.sym_types[symbol as usize] = projected;
+                self.sym_flags_ext[symbol as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
+                if is_const {
+                    self.sym_flags_ext[symbol as usize] |= EXT_IS_CONST;
+                }
+                if actual != TY_UNRESOLVED {
+                    let flow = self.assigned_flow_type(projected, actual);
+                    if flow != projected {
+                        let key = FlowKey { symbol, property: NONE };
+                        if self.binding_read_ahead {
+                            self.deferred_binding_flow.push((self.active_binding, key, flow));
+                        }
+                        self.record_flow(key, flow);
+                    }
+                }
+            }
+            self.binding_element = NONE;
+            child = self.ast.node(child).next_sibling;
+        }
+        if fresh != NONE && !typed && self.is_struct_object(source) {
+            self.check_binding_excess(pattern, source)?;
+        }
+        Ok(())
+    }
+
+    fn check_binding_excess(&mut self, pattern: u32, source: u32) -> Result<(), CheckError> {
+        let object = self.struct_types[(source - TY_STRUCT_BASE) as usize];
+        let first = object.prop_start as usize;
+        for i in first..first + object.prop_count as usize {
+            let property = self.props[i];
+            let mut storage = [0; 16];
+            let name = self.property_name(property, &mut storage);
+            let mut child = self.ast.node(pattern).first_child;
+            let mut found = false;
+            while child != NONE {
+                let parts = self.ast.binding_element_parts(child);
+                let key = if parts.property == NONE { parts.name } else { parts.property };
+                let binding = self.binding_property(child, key)?;
+                if self.property_matches(binding, name, property.hash) {
+                    found = true;
+                    break;
+                }
+                child = self.ast.node(child).next_sibling;
+            }
+            if !found {
+                self.error_at(property.name_start, DIAG_EXCESS_PROPERTY);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_binding_declaration(&mut self, group: usize) -> Result<(), CheckError> {
+        if self.binding_states[group] == PARAM_DEFAULT_READY {
+            for i in 0..self.deferred_binding_flow.len() {
+                let (owner, key, flow) = self.deferred_binding_flow[i];
+                if owner == group as u32 {
+                    self.record_flow(key, flow);
+                }
+            }
+            return Ok(());
+        }
+        let binding = self.bound.binding_groups[group];
+        let (pattern, annotation, init) = split_var_decl(self.ast, binding.declaration);
+        let saved_group = self.active_binding;
+        let saved_element = self.binding_element;
+        self.active_binding = group as u32;
+        self.binding_element = NONE;
+        self.binding_states[group] = PARAM_DEFAULT_CHECKING;
+        let mut fresh = NONE;
+        let mut assigned = TY_UNRESOLVED;
+        let ty = if init == NONE {
+            self.error_at(self.ast.node(pattern).data, DIAG_BINDING_REQUIRES_INITIALIZER);
+            if annotation != NONE {
+                self.parse_annotation(annotation)?
+            } else {
+                self.implied_binding_type(pattern, 0)?
+            }
+        } else if annotation != NONE {
+            let want = self.parse_annotation(annotation)?;
+            let before = self.diagnostics.len();
+            let actual = self.check_expr_assignable_to_with_members(init, want, self.ast.node(pattern).data, DIAG_NOT_ASSIGNABLE, true)?;
+            if self.diagnostics.len() == before {
+                assigned = actual;
+            }
+            want
+        } else {
+            if self.ast.node(unwrap_parens(self.ast, init)).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                fresh = init;
+            }
+            self.check_expr(init)?
+        };
+        self.check_object_binding(pattern, ty, fresh, annotation != NONE, assigned, 0)?;
+        self.binding_states[group] = PARAM_DEFAULT_READY;
+        self.active_binding = saved_group;
+        self.binding_element = saved_element;
+        Ok(())
+    }
+
+    fn check_binding_body_shadowing(&mut self, pattern: u32, body_scope: u32) -> Result<(), CheckError> {
+        let mut element = self.ast.node(pattern).first_child;
+        while element != NONE {
+            let parts = self.ast.binding_element_parts(element);
+            if parts.name == NONE {
+                element = self.ast.node(element).next_sibling;
+                continue;
+            }
+            let name = self.ast.node(parts.name);
+            if name.kind == NODE_OBJECT_BINDING_PATTERN {
+                self.check_binding_body_shadowing(parts.name, body_scope)?;
+            } else if name.kind == Kind::Identifier as u16 {
+                if let Some(other) = self.bound.lookup(self.bytes, body_scope, self.node_bytes(parts.name)) {
+                    let declaration = &self.bound.symbols[other as usize];
+                    if declaration.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 {
+                        self.error_at(name.data, DIAG_DUPLICATE_IDENTIFIER);
+                        self.error_at(declaration.name_start, DIAG_DUPLICATE_IDENTIFIER);
+                    } else {
+                        return Err(CheckError { pos: name.data, reason: "body declaration shadowing a binding parameter" });
+                    }
+                }
+            }
+            element = self.ast.node(element).next_sibling;
+        }
+        Ok(())
+    }
+
+    fn binding_pattern_has_default(&self, pattern: u32, depth: u32) -> bool {
+        if depth >= MAX_STRUCT_DEPTH {
+            return true;
+        }
+        let mut element = self.ast.node(pattern).first_child;
+        while element != NONE {
+            let parts = self.ast.binding_element_parts(element);
+            if parts.initializer != NONE || (parts.name != NONE
+                && self.ast.node(parts.name).kind == NODE_OBJECT_BINDING_PATTERN
+                && self.binding_pattern_has_default(parts.name, depth + 1))
+            {
+                return true;
+            }
+            element = self.ast.node(element).next_sibling;
+        }
+        false
+    }
+
+    fn check_ambient_binding_parameter(&mut self, group: usize, pattern: u32, initializer: u32, ty: u32) -> Result<(), CheckError> {
+        if initializer != NONE || self.binding_pattern_has_default(pattern, 0) {
+            return Err(CheckError { pos: self.ast.node(pattern).data, reason: "default in an ambient binding parameter" });
+        }
+        let saved = self.active_binding;
+        self.active_binding = group as u32;
+        self.check_object_binding(pattern, ty, NONE, true, TY_UNRESOLVED, 0)?;
+        self.binding_states[group] = PARAM_DEFAULT_READY;
+        self.active_binding = saved;
+        Ok(())
+    }
+
+    fn check_binding_parameter(&mut self, group: usize, index: usize, initializer: u32) -> Result<(), CheckError> {
+        if self.binding_states[group] == PARAM_DEFAULT_READY {
+            return Ok(());
+        }
+        let param = self.params[index];
+        let pos = self.ast.node(param.name_node).data;
+        if self.binding_states[group] == PARAM_DEFAULT_CHECKING || self.default_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "cyclic or deeply nested binding parameter initializer" });
+        }
+        let previous_group = self.active_binding;
+        let previous_element = self.binding_element;
+        let previous_parameter = self.default_param;
+        let flow_start = self.flow_facts.len();
+        self.binding_states[group] = PARAM_DEFAULT_CHECKING;
+        self.active_binding = group as u32;
+        self.binding_element = NONE;
+        self.default_param = index as u32;
+        self.default_depth += 1;
+        let mut body = param.default_flow;
+        let mut fresh = NONE;
+        if initializer != NONE {
+            if param.type_node != NONE {
+                let value = self.check_expr_assignable_to(initializer, body, pos, DIAG_NOT_ASSIGNABLE)?;
+                if value != TY_ERROR && value != TY_ANY && value != TY_UNKNOWN && !self.includes_type(value, TY_UNDEFINED) {
+                    body = self.partition_guard(body, TY_UNDEFINED, false, false).1;
+                }
+            } else {
+                if self.binding_pattern_has_default(param.name_node, 0) {
+                    return Err(CheckError { pos, reason: "inferred whole parameter default combined with binding defaults" });
+                }
+                body = self.check_expr(initializer)?;
+                if self.ast.node(unwrap_parens(self.ast, initializer)).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                    fresh = initializer;
+                }
+                self.params[index].ty = self.union_of(body, TY_UNDEFINED);
+            }
+        }
+        self.check_object_binding(param.name_node, body, fresh, param.type_node != NONE, TY_UNRESOLVED, 0)?;
+        self.binding_states[group] = PARAM_DEFAULT_READY;
+        self.default_depth -= 1;
+        self.rewind_flow(flow_start);
+        self.active_binding = previous_group;
+        self.binding_element = previous_element;
+        self.default_param = previous_parameter;
+        Ok(())
+    }
+
     fn check_variable_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
         let list_id = declaration_head(self.ast, stmt_id);
         let ambient = ambient_declaration(self.ast, stmt_id);
@@ -10367,6 +10916,18 @@ impl<'a> Checker<'a> {
             let name_pos = self.ast.node(name_id).data;
             if !is_const && !is_let && self.active_loop() {
                 return Err(CheckError { pos: name_pos, reason: "var declaration in a repeated loop body" });
+            }
+            if self.ast.node(name_id).kind == NODE_OBJECT_BINDING_PATTERN {
+                if statement.is_none() {
+                    return Err(CheckError { pos: name_pos, reason: "object binding in a loop header" });
+                }
+                if ambient {
+                    return Err(CheckError { pos: name_pos, reason: "ambient object binding declaration" });
+                }
+                let group = self.bound.binding_group_id(decl_id).unwrap();
+                self.check_binding_declaration(group)?;
+                decl_id = decl_node.next_sibling;
+                continue;
             }
             let sym_id = self.bound.decl_symbols[decl_id as usize];
             if sym_id == NONE {
@@ -11228,6 +11789,9 @@ impl<'a> Checker<'a> {
         if declaration != NONE {
             let (name, ann, initializer) = split_var_decl(self.ast, declaration);
             let name_pos = self.ast.first_token_start(name);
+            if self.ast.node(name).kind == NODE_OBJECT_BINDING_PATTERN {
+                return Err(CheckError { pos: name_pos, reason: "object binding in a loop header" });
+            }
             if initializer != NONE {
                 return Err(CheckError { pos: name_pos, reason: "initializer in an iteration declaration" });
             }
@@ -11550,7 +12114,7 @@ impl<'a> Checker<'a> {
             let mut i = start;
             while i < end {
                 let param = self.params[i as usize];
-                if param.default_flow != TY_UNRESOLVED
+                if param.sym_id != NONE && param.default_flow != TY_UNRESOLVED
                     && param.default_flow != self.sym_types[param.sym_id as usize]
                 {
                     self.record_flow(FlowKey { symbol: param.sym_id, property: NONE }, param.default_flow);
