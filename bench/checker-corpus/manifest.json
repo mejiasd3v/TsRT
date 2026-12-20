@@ -1,0 +1,184 @@
+{
+  "notes": "Checker differential corpus metadata. Normalized primitive type tags: 1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null. Diagnostic lines are sorted and deduplicated by (line, column, code) as 'TS<code> <line> <column>'.",
+  "type_tags": {
+    "1": "number",
+    "2": "string",
+    "3": "boolean",
+    "4": "void",
+    "5": "any",
+    "6": "undefined",
+    "7": "never",
+    "8": "unknown",
+    "9": "null"
+  },
+  "valid": {
+    "annotations_and_inference.ts": {
+      "note": "explicit annotations, const literal normalization to primitive family, unary/binary inference",
+      "expected_rows": [
+        [261, 5, 12, 1],
+        [261, 24, 31, 2],
+        [261, 48, 56, 3],
+        [261, 70, 79, 3],
+        [261, 92, 99, 1],
+        [261, 117, 124, 2],
+        [261, 149, 157, 3],
+        [261, 181, 188, 1],
+        [261, 221, 228, 1],
+        [261, 255, 262, 3],
+        [261, 288, 295, 3],
+        [261, 311, 318, 2],
+        [261, 347, 358, 2],
+        [261, 389, 395, 3]
+      ]
+    },
+    "calls_and_forward.ts": {
+      "note": "forward call chain with explicit return types, leading trivia offsets, trailing commas, nested calls, inferred wrapper",
+      "expected_rows": [
+        [261, 71, 80, 1],
+        [261, 106, 132, 2],
+        [263, 179, 201, 1],
+        [170, 202, 218, 1],
+        [263, 276, 282, 1],
+        [170, 283, 284, 1],
+        [170, 293, 296, 3],
+        [263, 348, 354, 1],
+        [170, 355, 356, 1],
+        [170, 365, 372, 1],
+        [263, 425, 434, 2],
+        [170, 435, 440, 1],
+        [170, 449, 455, 1],
+        [263, 530, 538, 2],
+        [170, 539, 541, 3],
+        [261, 580, 587, 1],
+        [261, 622, 629, 2]
+      ]
+    },
+    "comments_only.ts": {
+      "allow_empty_rows": true,
+      "note": "trivia only, zero declarations",
+      "expected_rows": []
+    },
+    "crlf_valid.ts": {
+      "note": "CRLF line endings with typed/inferred declarations and function call",
+      "expected_rows": [
+        [261, 27, 33, 1],
+        [263, 61, 68, 2],
+        [170, 69, 70, 1],
+        [170, 79, 81, 2],
+        [261, 121, 129, 2],
+        [261, 164, 173, 3]
+      ]
+    },
+    "inferred_returns.ts": {
+      "note": "inferred single-return functions (number, string, boolean) consumed by typed and inferred declarations",
+      "expected_rows": [
+        [263, 8, 16, 1],
+        [170, 17, 18, 1],
+        [170, 27, 29, 1],
+        [263, 87, 95, 2],
+        [170, 96, 99, 2],
+        [170, 108, 110, 1],
+        [263, 154, 163, 3],
+        [170, 164, 165, 1],
+        [170, 174, 176, 1],
+        [263, 227, 232, 3],
+        [170, 233, 237, 3],
+        [261, 271, 278, 1],
+        [261, 309, 316, 2],
+        [261, 356, 364, 3],
+        [261, 403, 411, 3],
+        [261, 441, 451, 1],
+        [261, 472, 485, 2],
+        [261, 518, 532, 3]
+      ]
+    }
+  },
+  "errors": {
+    "assignability_and_inference.errors.ts": {
+      "tsc_diags": ["TS2322 1 7", "TS2322 2 7", "TS2322 3 5", "TS2322 5 7", "TS2322 7 5"],
+      "note": "annotated and inferred assignability mismatches"
+    },
+    "binder_and_checker.errors.ts": {
+      "tsc_diags": [
+        "TS2451 1 5",
+        "TS2451 2 7",
+        "TS2300 3 5",
+        "TS2300 4 5",
+        "TS2451 5 5",
+        "TS2451 6 5",
+        "TS2451 7 5",
+        "TS2451 8 5",
+        "TS2322 9 7",
+        "TS2300 10 14",
+        "TS2300 10 25",
+        "TS2322 10 46",
+        "TS2345 11 23",
+        "TS2451 12 5",
+        "TS2451 13 5",
+        "TS2451 14 5"
+      ],
+      "note": "binder redeclaration/duplicate-param conflicts combined with downstream checker diagnostics and 3-way dedup"
+    },
+    "calls_arity_and_types.errors.ts": {
+      "tsc_diags": ["TS2345 1 23", "TS2554 2 28", "TS2554 5 12", "TS2345 6 17", "TS2345 7 23", "TS2554 8 29"],
+      "note": "argument type and count mistakes including forward calls"
+    },
+    "crlf_errors.errors.ts": {
+      "tsc_diags": ["TS2322 2 7", "TS2365 3 16", "TS2322 4 38", "TS2345 5 24", "TS2304 6 16"],
+      "note": "CRLF 1-based line and column diagnostic positions"
+    },
+    "missing_names_and_params.errors.ts": {
+      "tsc_diags": ["TS2304 1 11", "TS2304 2 11", "TS2304 3 45", "TS7006 4 18", "TS2349 6 1"],
+      "note": "unresolved identifiers, untyped param (implicit any), and calling a non-function"
+    },
+    "operator_mistakes.errors.ts": {
+      "tsc_diags": ["TS2365 1 12", "TS2362 2 12", "TS2363 3 16", "TS2362 4 12", "TS2362 5 12", "TS2365 6 12", "TS2367 7 12", "TS2367 8 12"],
+      "note": "invalid operands for +, -, *, /, %, <, ===, !=="
+    },
+    "return_annotation.errors.ts": {
+      "tsc_diags": ["TS2322 1 38", "TS2322 2 40", "TS2322 3 39", "TS2322 5 7"],
+      "note": "bad explicit return annotations and inferred return propagation error"
+    }
+  },
+  "fixtures_expected_rows": {
+    "primitives.ts": [
+      [261, 3, 9, 1],
+      [261, 28, 34, 2],
+      [261, 57, 65, 3],
+      [261, 86, 93, 3],
+      [261, 108, 114, 1],
+      [261, 131, 143, 2]
+    ],
+    "functions.ts": [
+      [263, 8, 12, 1],
+      [170, 13, 14, 1],
+      [170, 23, 25, 1],
+      [263, 69, 76, 2],
+      [170, 77, 81, 2],
+      [170, 90, 96, 1],
+      [263, 139, 145, 3],
+      [170, 146, 150, 3],
+      [261, 192, 199, 2],
+      [261, 240, 246, 3]
+    ],
+    "forward.ts": [
+      [261, 5, 13, 1],
+      [263, 35, 41, 1],
+      [170, 42, 47, 1]
+    ],
+    "operators.ts": [
+      [261, 5, 12, 1],
+      [261, 48, 54, 3],
+      [261, 82, 87, 3],
+      [261, 119, 127, 2]
+    ]
+  },
+  "fixtures_es2026": {
+    "es2026.ts": {
+      "note": "uses ES2026 Error.isError; checked by default unless --skip-es2026 is passed if tsrs-check lacks lib.es2026.d.ts"
+    },
+    "es2026.errors.ts": {
+      "note": "uses ES2026 Error.isError; checked by default unless --skip-es2026 is passed if tsrs-check lacks lib.es2026.d.ts"
+    }
+  }
+}

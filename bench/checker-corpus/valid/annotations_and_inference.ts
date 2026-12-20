@@ -1,0 +1,14 @@
+const litNum = 42;
+const litStr = "hello";
+const litTrue = true;
+const litFalse = false;
+let annNum: number = 10;
+var annStr: string = "world";
+const annBool: boolean = false;
+const infSum = annNum + litNum * 2 - 3;
+const infNeg = -infSum + +litNum;
+const infCmp = infSum >= annNum;
+const infNot = !annBool;
+let infStr = litStr + " " + infSum;
+var infBoolStr = infCmp + ":" + infStr;
+const infEq = infNeg === 0;
