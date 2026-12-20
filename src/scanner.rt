@@ -477,7 +477,6 @@ pub struct ScanError {
     pub reason: &'static str,
 }
 
-const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 const SWAR_NOT_HI: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 const SWAR_ADD_0A: u64 = 0x7676_7676_7676_7676; // 0x80 - 0x0A
@@ -488,10 +487,13 @@ const SWAR_STAR: u64 = 0x2A2A_2A2A_2A2A_2A2A;
 const SWAR_SLASH: u64 = 0x2F2F_2F2F_2F2F_2F2F;
 const SWAR_E2: u64 = 0xE2E2_E2E2_E2E2_E2E2;
 
+// Exact borrow-free per-byte equality mask: bit 7 of byte i is set iff byte i of
+// `word` equals byte i of `splat`. Masking bit 7 before adding 0x7F bounds each
+// byte sum to 0xFE, preventing any cross-byte carry/borrow false positives.
 #[inline(always)]
 fn swar_eq_mask(word: u64, splat: u64) -> u64 {
     let x = word ^ splat;
-    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+    !((x & SWAR_NOT_HI).wrapping_add(SWAR_NOT_HI) | x) & SWAR_HI
 }
 
 // Non-zero high bit in every byte in 0x0A..=0x0D (covers \n=0x0A, \r=0x0D)
@@ -506,7 +508,10 @@ fn swar_line_hit(w: u64) -> u64 {
     ((ge_0a & !ge_0e) | w) & SWAR_HI
 }
 
-// Non-zero high bit at offsets 0..=6 where `*/` starts inside `w`, given `star = swar_eq_mask(w, SWAR_STAR)`.
+// Exact high bit at offsets 0..=6 iff `*/` starts there inside `w`, given
+// exact `star = swar_eq_mask(w, SWAR_STAR)`.
+// Both `*` and `/` use the exact borrow-free mask, so `*+/` and `*++/` never
+// produce false positives or shadow a real `*/` later in the same word.
 // Only computes the slash mask when a `*` is actually present in `w`.
 #[inline(always)]
 fn swar_star_slash_from_star(w: u64, star: u64) -> u64 {

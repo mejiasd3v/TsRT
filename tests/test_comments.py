@@ -108,6 +108,52 @@ def build_combined_corpus() -> bytes:
             b"a /",  # trailing slash at EOF (no newline)
         ]
     )
+
+    # Borrow-regression cases (`*+/`, `*++/`, etc.) across all 8/16-byte word offsets,
+    # including real `*/` later in the same word, CRLF, and chained comments.
+    borrow_pats = [
+        b"*+/",
+        b"*++/",
+        b"**+/",
+        b"***+/",
+        b"*+*/",
+        b"*+/*/",
+        b"*+/*+/",
+        b"/*+/",
+        b"*.*/",
+        b"*/./",
+        b"*/+/",
+        b"*)/",
+        b"*0/",
+    ]
+    for n in range(24):
+        pad = b"a" * n
+        for pidx, pat in enumerate(borrow_pats):
+            tag = str(pidx).encode() + b"_" + str(n).encode()
+            parts.append(b"/*" + pad + pat + b"*/bsl" + tag + b";")
+            parts.append(b"/*" + pad + pat + pad + b"*/bsp" + tag + b";")
+            parts.append(b"/*\n" + pad + pat + b"*/bmn" + tag + b";")
+            parts.append(b"/*\r\n" + pad + pat + b"*/bmc" + tag + b";")
+            parts.append(b"/*\r" + pad + pat + b"*/bmr" + tag + b";")
+            parts.append(b"/*" + LS + pad + pat + b"*/bml" + tag + b";")
+            parts.append(b"/*" + PS + pad + pat + b"*/bmp" + tag + b";")
+            parts.append(b"//c\n/*" + pad + pat + b"z*/bch" + tag + b";")
+            parts.append(b"/*x*//*y\r\n" + pad + pat + b"z*/bcn" + tag + b";")
+
+    parts.extend(
+        [
+            b"/**\n * a *+/ b\n * c *++/ d\n */jsdoc_bp;",
+            b"/*\r\n**+/*/chain_bp0;",
+            b"/*\n*+/\r\n*++/\n*/chain_bp1;",
+            b"/*\n*+/*/same_w0;",
+            b"/*\na*+/*/same_w1;",
+            b"/*\nab*+/*/same_w2;",
+            b"/*\nabc*+/*/same_w3;",
+            b"/*\n*++/*/same_w4;",
+            b"/*\n*+/ *+/ */same_w5;",
+            b"//x\r\n/**+/\r\n*/chain_bp2;",
+        ]
+    )
     return b"\n".join(parts)
 
 
@@ -173,6 +219,12 @@ def main() -> int:
             ("unterm_len_8", b"/*" + b"a" * 8, b"1:1 unsupported: unterminated comment"),
             ("unterm_len_15", b"/*" + b"a" * 15, b"1:1 unsupported: unterminated comment"),
             ("unterm_len_16", b"/*" + b"a" * 16, b"1:1 unsupported: unterminated comment"),
+            ("unterm_ml_star_plus_slash", b"/*\n *+/ trailing", b"1:1 unsupported: unterminated comment"),
+            ("unterm_crlf_star_plus_slash", b"/*\r\n**+/ trailing", b"1:1 unsupported: unterminated comment"),
+            ("unterm_ml_star_plus_plus_slash", b"/*\n*++/ trailing", b"1:1 unsupported: unterminated comment"),
+            ("unterm_chain_star_plus_slash", b"//a\n/* *+/ trailing", b"2:1 unsupported: unterminated comment"),
+            ("unterm_ls_star_plus_slash", b"/*" + LS + b"*+/ trailing", b"1:1 unsupported: unterminated comment"),
+            ("unterm_sl_star_plus_slash", b"/* *+/ trailing", b"1:1 unsupported: unterminated comment"),
         ]
         for name, raw, expected_err in unterm_cases:
             f = tmp / f"{name}.ts"
