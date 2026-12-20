@@ -23,6 +23,7 @@ use crate::parser::{
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
+use crate::parser::{NODE_ARROW_FUNCTION, NODE_FUNCTION_EXPRESSION};
 
 // TSRS `SymbolFlags` bits (`crates/tsrs_ast/src/symbolflags.rs`).
 pub const SYMBOL_NONE: u32 = 0;
@@ -187,6 +188,9 @@ pub fn loop_parts(ast: &Ast, id: u32) -> Option<(u32, u32)> {
 #[inline]
 pub fn declaration_head(ast: &Ast, id: u32) -> u32 {
     let node = ast.node(id);
+    if node.kind == NODE_FUNCTION_EXPRESSION {
+        return callable_expression_head(ast, id).0;
+    }
     if node.kind == NODE_BINDING_ELEMENT {
         return ast.binding_element_parts(id).name;
     }
@@ -198,6 +202,22 @@ pub fn declaration_head(ast: &Ast, id: u32) -> u32 {
         return first;
     }
     ast.declaration_child(node)
+}
+
+#[inline]
+pub fn is_callable_expression(kind: u16) -> bool {
+    matches!(kind, NODE_FUNCTION_EXPRESSION | NODE_ARROW_FUNCTION)
+}
+
+#[inline]
+pub fn callable_expression_head(ast: &Ast, id: u32) -> (u32, u32) {
+    let node = ast.node(id);
+    let first = node.first_child;
+    if node.kind == NODE_FUNCTION_EXPRESSION && ast.node(first).kind == Kind::Identifier as u16 {
+        (first, ast.node(first).next_sibling)
+    } else {
+        (NONE, first)
+    }
 }
 
 #[inline]
@@ -1345,7 +1365,13 @@ impl<'a> Binder<'a> {
         self.container = fn_scope;
         self.block_scope_container = fn_scope;
 
-        let mut child = name_node.next_sibling;
+        self.bind_function_parameters_and_body(name_node.next_sibling, fn_scope);
+
+        self.container = save_container;
+        self.block_scope_container = save_block;
+    }
+
+    fn bind_function_parameters_and_body(&mut self, mut child: u32, fn_scope: u32) {
         let mut body_id = NONE;
         let mut has_parameter_initializer = false;
         while child != NONE {
@@ -1374,6 +1400,12 @@ impl<'a> Binder<'a> {
             } else if cn.kind == NODE_BLOCK {
                 body_id = child;
                 break;
+            } else if cn.kind == Kind::EqualsGreaterThanToken as u16 {
+                let body = cn.next_sibling;
+                if self.ast.node(body).kind == NODE_BLOCK {
+                    body_id = body;
+                }
+                break;
             }
             child = cn.next_sibling;
         }
@@ -1388,9 +1420,59 @@ impl<'a> Binder<'a> {
             }
             self.bind_each_statement_functions_first(self.ast.node(body_id).first_child);
         }
+    }
 
-        self.container = save_container;
-        self.block_scope_container = save_block;
+    fn bind_callable_expression(&mut self, id: u32, parent: u32) {
+        let (name, first) = callable_expression_head(self.ast, id);
+        let parent = if name != NONE {
+            let lexical = self.push_scope(name, parent);
+            let token = self.ast.node(name);
+            self.check_strict_mode_eval_or_arguments(token.data, token.end);
+            self.declare_symbol(lexical, id, SYMBOL_FUNCTION, SYMBOL_FUNCTION_EXCLUDES);
+            lexical
+        } else {
+            parent
+        };
+        let scope = self.push_scope(id, parent);
+        let old_container = self.container;
+        let old_block = self.block_scope_container;
+        self.container = scope;
+        self.block_scope_container = scope;
+        self.bind_function_parameters_and_body(first, scope);
+        self.container = old_container;
+        self.block_scope_container = old_block;
+    }
+
+    // The ordinary statement pass has already established the enclosing scopes.
+    // Walk expressions only when needed and register each newly bound body's scopes
+    // before visiting that body's nested callable expressions.
+    fn bind_callable_expressions(&mut self, first: u32, root_scope: u32) {
+        let mut by_node = vec![NONE; self.ast.nodes.len()];
+        for (index, scope) in self.scopes.iter().enumerate() {
+            by_node[scope.node_id as usize] = index as u32;
+        }
+        let mut pending = vec![(first, root_scope)];
+        while let Some((mut id, enclosing)) = pending.pop() {
+            while id != NONE {
+                let node = *self.ast.node(id);
+                if is_callable_expression(node.kind) {
+                    let start = self.scopes.len();
+                    self.bind_callable_expression(id, enclosing);
+                    for index in start..self.scopes.len() {
+                        by_node[self.scopes[index].node_id as usize] = index as u32;
+                    }
+                }
+                if node.first_child != NONE {
+                    if node.next_sibling != NONE {
+                        pending.push((node.next_sibling, enclosing));
+                    }
+                    let owner = by_node[id as usize];
+                    pending.push((node.first_child, if owner == NONE { enclosing } else { owner }));
+                    break;
+                }
+                id = node.next_sibling;
+            }
+        }
     }
 
     fn bind_variable_statement(&mut self, stmt_id: u32) {
@@ -1557,7 +1639,11 @@ impl<'a> Binder<'a> {
             let root_scope = self.push_scope(self.ast.root, NONE);
             self.container = root_scope;
             self.block_scope_container = root_scope;
-            self.bind_each_statement_functions_first(self.ast.node(self.ast.root).first_child);
+            let first = self.ast.node(self.ast.root).first_child;
+            self.bind_each_statement_functions_first(first);
+            if self.ast.nodes.iter().any(|node| is_callable_expression(node.kind)) {
+                self.bind_callable_expressions(first, root_scope);
+            }
         }
         BoundProgram {
             scopes: self.scopes,

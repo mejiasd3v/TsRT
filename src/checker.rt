@@ -16,7 +16,8 @@
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
 use crate::binder::{
-    ambient_declaration, declaration_head, hash_bytes, loop_parts, BoundProgram, DIAG_DUPLICATE_IDENTIFIER,
+    ambient_declaration, callable_expression_head, declaration_head, hash_bytes, is_callable_expression,
+    loop_parts, BoundProgram, DIAG_DUPLICATE_IDENTIFIER,
     DIAG_INVALID_USE_IN_STRICT_MODE, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_CONST_ENUM, SYMBOL_ENUM,
     SYMBOL_ENUM_MEMBER, SYMBOL_FUNCTION, SYMBOL_INTERFACE,
     SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
@@ -32,6 +33,7 @@ use crate::parser::{
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
+    NODE_TEMPLATE_EXPRESSION,
     NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
     NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
@@ -212,6 +214,7 @@ const DIAG_NO_MATCHING_INDEX_SIGNATURE: u32 = 2537;
 pub const DIAG_OBJECT_POSSIBLY_NULL: u32 = 2531;
 pub const DIAG_OBJECT_POSSIBLY_UNDEFINED: u32 = 2532;
 pub const DIAG_OBJECT_POSSIBLY_NULL_OR_UNDEFINED: u32 = 2533;
+const DIAG_IMPLICIT_SYMBOL_TO_STRING: u32 = 2731;
 pub const DIAG_READONLY_PROPERTY: u32 = 2540;
 pub const DIAG_READONLY_INDEX: u32 = 2542;
 pub const DIAG_CANNOT_FIND_NAME_WITH_SUGGESTION: u32 = 2552;
@@ -367,12 +370,14 @@ pub struct FnInfo {
     pub sym_id: u32,
     pub scope_id: u32,
     pub name_node: u32,
+    first_type_parameter: u32,
     pub body_id: u32,
     pub param_start: u32,
     pub param_count: u32,
     signature_flags: u32,
     pub ret_type_node: u32,
     pub ret_ty: u32,
+    contextual_return: u32,
     pub body_checked: bool,
     pub has_circular_diag: bool,
     default_state: u8,
@@ -383,9 +388,15 @@ pub struct ParamInfo {
     pub node_id: u32,
     pub name_node: u32,
     pub sym_id: u32,
-    pub type_node: u32,
     pub ty: u32,
     default_flow: u32,
+    known_parameter_type: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CheckedCallable {
+    context: u32,
+    ty: u32,
 }
 
 pub struct CheckedProgram {
@@ -417,6 +428,11 @@ fn next_pow2_usize(mut n: usize) -> usize {
         n |= n >> 32;
     }
     n + 1
+}
+
+#[inline]
+fn is_string_literal_expression(kind: u16) -> bool {
+    kind == Kind::StringLiteral as u16 || kind == Kind::NoSubstitutionTemplateLiteral as u16
 }
 
 // ASCII specialization of TypeScript's core.getSpellingSuggestion. Diagnostics
@@ -1657,6 +1673,8 @@ struct Checker<'a> {
     in_fn_body: bool,
     direct_self_call: u32,
     resolving_fns: Vec<u32>,
+    callable_cache: Vec<Option<CheckedCallable>>,
+    callable_depth: u32,
 }
 
 impl<'a> Checker<'a> {
@@ -1768,6 +1786,8 @@ impl<'a> Checker<'a> {
             in_fn_body: false,
             direct_self_call: NONE,
             resolving_fns: Vec::new(),
+            callable_cache: Vec::new(),
+            callable_depth: 0,
         }
     }
 
@@ -1852,7 +1872,7 @@ impl<'a> Checker<'a> {
         } else if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
             let index = self.literal_origin(self.ast.node(n.first_child).next_sibling);
             let key = self.ast.node(index);
-            if key.kind != Kind::StringLiteral as u16 || key.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
+            if !is_string_literal_expression(key.kind) || key.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
                 return None;
             }
             (unwrap_parens(self.ast, n.first_child), index)
@@ -1871,7 +1891,7 @@ impl<'a> Checker<'a> {
 
     fn flow_property_name(&self, id: u32) -> &'a [u8] {
         let bytes = self.node_bytes(id);
-        if self.ast.node(id).kind == Kind::StringLiteral as u16 {
+        if is_string_literal_expression(self.ast.node(id).kind) {
             &bytes[1..bytes.len() - 1]
         } else {
             bytes
@@ -2015,7 +2035,7 @@ impl<'a> Checker<'a> {
         let value = unwrap_parens(self.ast, value);
         let kind = self.ast.node(value).kind;
         let typeof_test = left.kind == NODE_TYPEOF_EXPRESSION;
-        let target = if typeof_test && kind == Kind::StringLiteral as u16 {
+        let target = if typeof_test && is_string_literal_expression(kind) {
             let quoted = self.node_bytes(value);
             match &quoted[1..quoted.len() - 1] {
                 b"string" => TY_STRING,
@@ -2035,7 +2055,7 @@ impl<'a> Checker<'a> {
         {
             TY_UNDEFINED
         } else if !loose && !typeof_test &&
-            (kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
+            (is_string_literal_expression(kind) || kind == Kind::NumericLiteral as u16
                 || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16)
         {
             let key = self.flow_key(expr)?;
@@ -2262,8 +2282,12 @@ impl<'a> Checker<'a> {
             })?;
             return Ok(self.intern_number_literal(value));
         }
-        if n.kind == Kind::StringLiteral as u16 {
-            self.validate_string(node)?;
+        if is_string_literal_expression(n.kind) {
+            if n.kind == Kind::NoSubstitutionTemplateLiteral as u16 {
+                self.validate_template_fragment(node)?;
+            } else {
+                self.validate_string(node)?;
+            }
             if (n.flags as u32 & FLAG_CONTAINS_ESCAPE) != 0 {
                 return Err(CheckError { pos: n.data, reason: "escaped string literal type" });
             }
@@ -2461,7 +2485,7 @@ impl<'a> Checker<'a> {
                 return Ok(self.intern_enum_number(value));
             }
         }
-        if kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
+        if is_string_literal_expression(kind) || kind == Kind::NumericLiteral as u16
             || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
             || (kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(id).is_some())
         {
@@ -4444,7 +4468,7 @@ impl<'a> Checker<'a> {
         let r = unwrap_parens(self.ast, right_id);
         let lk = self.ast.node(l).kind;
         let rk = self.ast.node(r).kind;
-        if lk == Kind::StringLiteral as u16 && rk == Kind::StringLiteral as u16 {
+        if is_string_literal_expression(lk) && is_string_literal_expression(rk) {
             let lb = self.node_bytes(l);
             let rb = self.node_bytes(r);
             if lb.len() >= 2 && rb.len() >= 2 {
@@ -7074,6 +7098,84 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn contextual_parameter_type(&self, context: StructType, index: usize) -> u32 {
+        let arity = CallArity::from_signature(context);
+        if index >= arity.limit() {
+            return TY_UNRESOLVED;
+        }
+        let type_count = context.table_mask & CALLABLE_TYPE_COUNT_MASK;
+        self.type_list[(context.prop_start + type_count) as usize + arity.parameter_index(index)]
+    }
+
+    fn collect_callable_parameters(
+        &mut self, first: u32, context: Option<StructType>, ambient: bool,
+    ) -> Result<(u32, u32, u32, DeclaredArity, bool), CheckError> {
+        let param_start = self.params.len() as u32;
+        let mut arity = DeclaredArity::default();
+        let mut binding_params = false;
+        let (mut cur, type_param_count) = self.skip_type_parameters(first);
+        self.prepare_type_parameters(first, type_param_count)?;
+        while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
+            let parameter = self.ast.parameter_parts(cur);
+            let psym = self.bound.decl_symbols[cur as usize];
+            let pos = self.ast.node(parameter.name).data;
+            let contextual = if parameter.type_node == NONE {
+                context.map_or(TY_UNRESOLVED, |ty| self.contextual_parameter_type(ty, arity.count as usize))
+            } else {
+                TY_UNRESOLVED
+            };
+            if parameter.rest != NONE && contextual != TY_UNRESOLVED {
+                return Err(CheckError { pos, reason: "contextually typed rest parameter" });
+            }
+            self.add_parameter(&parameter, &mut arity);
+            let group = self.bound.binding_group_id(cur);
+            if group.is_some() {
+                binding_params = true;
+                if parameter.rest != NONE {
+                    return Err(CheckError { pos, reason: "rest object binding parameter" });
+                }
+                if !ambient && parameter.optional != NONE {
+                    self.error_at(pos, DIAG_OPTIONAL_BINDING_PARAMETER);
+                }
+            }
+            let (mut body_ty, argument_ty) = if contextual != TY_UNRESOLVED {
+                let argument = if parameter.optional != NONE || parameter.initializer != NONE {
+                    self.union_of(contextual, TY_UNDEFINED)
+                } else {
+                    contextual
+                };
+                (if parameter.optional != NONE { argument } else { contextual }, argument)
+            } else if group.is_some() && parameter.type_node == NONE && parameter.initializer == NONE {
+                let body = self.implied_binding_type(parameter.name, 0)?;
+                let argument = if parameter.optional != NONE { self.union_of(body, TY_UNDEFINED) } else { body };
+                (body, argument)
+            } else {
+                self.declared_parameter_types(&parameter)?
+            };
+            if let Some(group) = group {
+                if parameter.optional != NONE && body_ty != TY_UNRESOLVED {
+                    body_ty = self.partition_guard(body_ty, TY_UNDEFINED, false, false).1;
+                }
+                if ambient {
+                    self.check_ambient_binding_parameter(group, parameter.name, parameter.initializer, body_ty)?;
+                }
+            }
+            if psym != NONE && self.sym_types[psym as usize] == TY_UNRESOLVED {
+                self.sym_types[psym as usize] = body_ty;
+            }
+            self.params.push(ParamInfo {
+                node_id: cur,
+                name_node: parameter.name,
+                sym_id: psym,
+                ty: argument_ty,
+                default_flow: if group.is_some() { body_ty } else { TY_UNRESOLVED },
+                known_parameter_type: parameter.type_node != NONE || contextual != TY_UNRESOLVED,
+            });
+            cur = self.ast.node(cur).next_sibling;
+        }
+        Ok((cur, type_param_count, param_start, arity, binding_params))
+    }
+
     fn collect_functions_in_list(&mut self, first_stmt: u32, stop: u32) -> Result<(), CheckError> {
         let mut stmt = first_stmt;
         while stmt != stop {
@@ -7110,58 +7212,9 @@ impl<'a> Checker<'a> {
                 if fn_scope != NONE {
                     self.current_scope = fn_scope;
                 }
-                let param_start = self.params.len() as u32;
-                let mut arity = DeclaredArity::default();
-                let mut binding_params = false;
                 let first = self.ast.node(name_id).next_sibling;
-                let (mut cur, type_param_count) = self.skip_type_parameters(first);
-                self.prepare_type_parameters(first, type_param_count)?;
-                while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
-                    let parameter = self.ast.parameter_parts(cur);
-                    let psym = self.bound.decl_symbols[cur as usize];
-                    self.add_parameter(&parameter, &mut arity);
-                    let group = self.bound.binding_group_id(cur);
-                    let (body_ty, argument_ty) = if let Some(group) = group {
-                        binding_params = true;
-                        if parameter.rest != NONE {
-                            return Err(CheckError { pos: self.ast.node(parameter.rest).data, reason: "rest object binding parameter" });
-                        }
-                        if !ambient && parameter.optional != NONE {
-                            self.error_at(self.ast.node(parameter.name).data, DIAG_OPTIONAL_BINDING_PARAMETER);
-                        }
-                        let types = if parameter.type_node == NONE && parameter.initializer == NONE {
-                            let body = self.implied_binding_type(parameter.name, 0)?;
-                            let argument = if parameter.optional != NONE { self.union_of(body, TY_UNDEFINED) } else { body };
-                            (body, argument)
-                        } else {
-                            let (body, argument) = self.declared_parameter_types(&parameter)?;
-                            let body = if parameter.optional != NONE && body != TY_UNRESOLVED {
-                                self.partition_guard(body, TY_UNDEFINED, false, false).1
-                            } else {
-                                body
-                            };
-                            (body, argument)
-                        };
-                        if ambient {
-                            self.check_ambient_binding_parameter(group, parameter.name, parameter.initializer, types.0)?;
-                        }
-                        types
-                    } else {
-                        self.declared_parameter_types(&parameter)?
-                    };
-                    if psym != NONE && self.sym_types[psym as usize] == TY_UNRESOLVED {
-                        self.sym_types[psym as usize] = body_ty;
-                    }
-                    self.params.push(ParamInfo {
-                        node_id: cur,
-                        name_node: parameter.name,
-                        sym_id: psym,
-                        type_node: parameter.type_node,
-                        ty: argument_ty,
-                        default_flow: if group.is_some() { body_ty } else { TY_UNRESOLVED },
-                    });
-                    cur = self.ast.node(cur).next_sibling;
-                }
+                let (mut cur, type_param_count, param_start, arity, binding_params) =
+                    self.collect_callable_parameters(first, None, ambient)?;
                 let mut ret_type_node = NONE;
                 let mut ret_ty = TY_UNRESOLVED;
                 if cur != NONE && self.ast.node(cur).kind != NODE_BLOCK {
@@ -7189,6 +7242,8 @@ impl<'a> Checker<'a> {
                     self.sym_fn_id[fn_sym as usize] = fn_id;
                 }
                 self.functions.push(FnInfo {
+                    first_type_parameter: first,
+                    contextual_return: TY_UNRESOLVED,
                     node_id: stmt,
                     sym_id: fn_sym,
                     scope_id: fn_scope,
@@ -7278,6 +7333,9 @@ impl<'a> Checker<'a> {
             return Ok(cur_ty);
         }
         if cur_ty == TY_RESOLVING {
+            if self.callable_depth != 0 {
+                return Err(CheckError { pos: self.bound.symbols[sym_id as usize].name_start, reason: "recursive variable captured by a callable" });
+            }
             return Ok(TY_ANY);
         }
         let value_decl = self.bound.symbols[sym_id as usize].value_decl;
@@ -7359,7 +7417,8 @@ impl<'a> Checker<'a> {
             if s == decl_scope {
                 return true;
             }
-            if self.bound.scopes[s as usize].kind == NODE_FUNCTION_DECLARATION {
+            let kind = self.bound.scopes[s as usize].kind;
+            if kind == NODE_FUNCTION_DECLARATION || is_callable_expression(kind) {
                 return false;
             }
             s = self.bound.scopes[s as usize].parent;
@@ -7376,7 +7435,9 @@ impl<'a> Checker<'a> {
                 return true;
             }
             let record = &self.bound.scopes[scope as usize];
-            if record.kind == NODE_FUNCTION_DECLARATION || record.kind == NODE_MODULE_DECLARATION {
+            if matches!(record.kind, NODE_FUNCTION_DECLARATION | NODE_MODULE_DECLARATION)
+                || is_callable_expression(record.kind)
+            {
                 return false;
             }
             scope = record.parent;
@@ -7398,7 +7459,7 @@ impl<'a> Checker<'a> {
                 return true;
             }
             let record = &self.bound.scopes[scope as usize];
-            if record.kind == NODE_FUNCTION_DECLARATION {
+            if record.kind == NODE_FUNCTION_DECLARATION || is_callable_expression(record.kind) {
                 break;
             }
             scope = record.parent;
@@ -7493,7 +7554,21 @@ impl<'a> Checker<'a> {
         } else {
             declared
         };
-        Ok(self.flow_type(key, fallback))
+        let value = self.flow_type(key, fallback);
+        if self.callable_depth != 0 && value == fallback && self.flow_floor != 0 {
+            let prior = self.flow_fact_index_before(key, 0, self.flow_floor);
+            if prior != NONE {
+                let captured = self.flow_facts[prior as usize].ty;
+                let owner = self.bound.symbols[sym_id as usize].scope_id;
+                if captured != fallback && !self.is_same_function_scope(self.current_scope, owner) {
+                    if ext & EXT_IS_CONST == 0 {
+                        return Err(CheckError { pos, reason: "flow narrowing of a mutable captured variable" });
+                    }
+                    return Ok(captured);
+                }
+            }
+        }
+        Ok(value)
     }
 
     fn resolve_identifier(&mut self, name_bytes: &[u8], pos: u32, for_call: bool) -> Result<(u32, u32), CheckError> {
@@ -7533,6 +7608,9 @@ impl<'a> Checker<'a> {
         }
         if self.opts.allow_error_is_error && name_bytes == ERROR_VALUE_NAME {
             return Ok((TY_ERROR_CTOR, NONE));
+        }
+        if self.callable_depth != 0 && name_bytes == b"arguments" {
+            return Err(CheckError { pos, reason: "implicit arguments object in a callable expression" });
         }
         let code = self.unknown_value_name_diagnostic(name_bytes);
         self.error_at(pos, code);
@@ -7593,7 +7671,7 @@ impl<'a> Checker<'a> {
         }
         let parameter = self.params[index];
         if index == self.default_param as usize {
-            if parameter.type_node == NONE {
+            if !parameter.known_parameter_type {
                 self.error_at(self.ast.node(parameter.name_node).data, DIAG_CIRCULAR_PARAMETER_TYPE);
             }
             self.error_at(pos, DIAG_PARAM_REFERENCES_SELF);
@@ -7641,7 +7719,7 @@ impl<'a> Checker<'a> {
         let previous = self.default_param;
         self.default_param = index as u32;
         let declared = self.sym_types[param.sym_id as usize];
-        let (body, initial) = if param.type_node == NONE {
+        let (body, initial) = if !param.known_parameter_type {
             let ty = self.check_expr(initializer)?;
             let widened = if ty == TY_EMPTY_ARRAY { self.get_or_create_array_type(TY_NEVER) } else { ty };
             (widened, widened)
@@ -7680,15 +7758,15 @@ impl<'a> Checker<'a> {
         let start = self.functions[fn_id].param_start as usize;
         let end = start + self.functions[fn_id].param_count as usize;
         let body_scope = self.node_scope[self.functions[fn_id].body_id as usize];
-        let mut i = start;
-        while i < end {
-            let param = self.params[i];
-            if self.ast.node(param.name_node).kind == NODE_OBJECT_BINDING_PATTERN {
-                self.check_binding_body_shadowing(param.name_node, body_scope)?;
-            } else if self.bound.lookup(self.bytes, body_scope, self.node_bytes(param.name_node)).is_some() {
-                return Err(CheckError { pos: self.ast.node(param.name_node).data, reason: "body declaration shadowing a default parameter scope" });
+        if body_scope != NONE {
+            for i in start..end {
+                let param = self.params[i];
+                if self.ast.node(param.name_node).kind == NODE_OBJECT_BINDING_PATTERN {
+                    self.check_binding_body_shadowing(param.name_node, body_scope)?;
+                } else if self.bound.lookup(self.bytes, body_scope, self.node_bytes(param.name_node)).is_some() {
+                    return Err(CheckError { pos: self.ast.node(param.name_node).data, reason: "body declaration shadowing a default parameter scope" });
+                }
             }
-            i += 1;
         }
         let scope = self.current_scope;
         let floor = self.flow_floor;
@@ -7760,6 +7838,10 @@ impl<'a> Checker<'a> {
 
     fn function_value(&mut self, symbol: u32) -> Result<u32, CheckError> {
         let fn_id = self.sym_fn_id[symbol as usize] as usize;
+        self.function_type(fn_id)
+    }
+
+    fn function_type(&mut self, fn_id: usize) -> Result<u32, CheckError> {
         if self.functions[fn_id].default_state != 0 {
             self.check_parameter_initializers(fn_id)?;
         }
@@ -7770,7 +7852,7 @@ impl<'a> Checker<'a> {
         let count = flags & CALLABLE_TYPE_COUNT_MASK;
         let start = f.param_start;
         let end = start + f.param_count;
-        let mut param = self.ast.node(f.name_node).next_sibling;
+        let mut param = f.first_type_parameter;
         let mut i = 0u32;
         while i < count {
             let ty = self.resolve_type_symbol(self.bound.decl_symbols[param as usize])?;
@@ -7784,6 +7866,104 @@ impl<'a> Checker<'a> {
             i += 1;
         }
         Ok(self.finish_callable(scratch, flags, ret))
+    }
+
+    fn check_callable_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
+        let pos = self.ast.node(id).data;
+        let context = self.method_without_optional(context);
+        if self.callable_cache.is_empty() {
+            self.callable_cache.resize(self.ast.nodes.len(), None);
+        }
+        if let Some(checked) = self.callable_cache[id as usize] {
+            if checked.ty == TY_RESOLVING || (context != TY_UNRESOLVED && checked.context != context) {
+                return Err(CheckError { pos, reason: "recursive or repeated contextual callable expression" });
+            }
+            return Ok(checked.ty);
+        }
+        if self.callable_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "callable expression nesting depth exceeded" });
+        }
+        let (name, first) = callable_expression_head(self.ast, id);
+        let mut signature = self.callable_type(context);
+        if signature.is_none() && self.has_callable_arm(context) {
+            return Err(CheckError { pos, reason: "combined contextual callable signature" });
+        }
+        if signature.is_some_and(|ty| ty.table_mask & CALLABLE_TYPE_COUNT_MASK != 0) {
+            let (mut parameter, count) = self.skip_type_parameters(first);
+            if count == 0 {
+                return Err(CheckError { pos, reason: "inherited generic callable parameters" });
+            }
+            while self.ast.node(parameter).kind == NODE_PARAMETER {
+                if self.ast.parameter_parts(parameter).type_node == NONE {
+                    return Err(CheckError { pos, reason: "contextual parameter in an explicitly generic callable" });
+                }
+                parameter = self.ast.node(parameter).next_sibling;
+            }
+            signature = None;
+        }
+        self.callable_cache[id as usize] = Some(CheckedCallable { context, ty: TY_RESOLVING });
+        self.callable_depth += 1;
+        let scope = self.node_scope[id as usize];
+        let previous_scope = self.current_scope;
+        self.current_scope = scope;
+        if scope == NONE {
+            return Err(CheckError { pos, reason: "missing callable expression binding scope" });
+        }
+        let (mut child, type_count, param_start, arity, binding_params) =
+            self.collect_callable_parameters(first, signature, false)?;
+        let mut annotation = NONE;
+        let mut ret = TY_UNRESOLVED;
+        if self.ast.node(child).kind != NODE_BLOCK && self.ast.node(child).kind != Kind::EqualsGreaterThanToken as u16 {
+            annotation = child;
+            ret = self.resolve_type_node(child)?;
+            child = self.ast.node(child).next_sibling;
+        }
+        let body = if self.ast.node(child).kind == Kind::EqualsGreaterThanToken as u16 {
+            self.ast.node(child).next_sibling
+        } else {
+            child
+        };
+        let block = self.ast.node(body).kind == NODE_BLOCK;
+        let symbol = self.bound.decl_symbols[id as usize];
+        let index = self.functions.len();
+        let signature_flags = self.signature_flags(&arity, type_count, pos)?;
+        self.functions.push(FnInfo {
+            node_id: id,
+            sym_id: symbol,
+            scope_id: scope,
+            name_node: if name == NONE { id } else { name },
+            first_type_parameter: first,
+            body_id: body,
+            param_start,
+            param_count: arity.count,
+            signature_flags,
+            ret_type_node: annotation,
+            ret_ty: ret,
+            contextual_return: signature.map_or(TY_UNRESOLVED, |ty| ty.type_sym_id),
+            body_checked: false,
+            has_circular_diag: false,
+            default_state: if arity.defaults || binding_params { PARAM_DEFAULT_PENDING } else { 0 },
+        });
+        if symbol != NONE {
+            self.sym_fn_id[symbol as usize] = index as u32;
+        }
+        if block {
+            let body_scope = self.node_scope[body as usize];
+            if body_scope != NONE {
+                self.current_scope = body_scope;
+            }
+            self.collect_functions_in_list(self.ast.node(body).first_child, NONE)?;
+        }
+        let end = self.functions.len();
+        self.current_scope = previous_scope;
+        self.check_function(index)?;
+        for nested in index + 1..end {
+            self.check_function(nested)?;
+        }
+        let ty = self.function_type(index)?;
+        self.callable_cache[id as usize] = Some(CheckedCallable { context, ty });
+        self.callable_depth -= 1;
+        Ok(ty)
     }
 
     fn has_callable_arm(&self, ty: u32) -> bool {
@@ -7800,6 +7980,52 @@ impl<'a> Checker<'a> {
             }
         }
         false
+    }
+
+    fn check_immediately_invoked_expression(
+        &mut self, callee: u32, mut argument: u32, type_arguments: u32, pos: u32,
+    ) -> Result<Option<u32>, CheckError> {
+        let (_, first) = callable_expression_head(self.ast, callee);
+        let (mut child, generics) = self.skip_type_parameters(first);
+        let mut count = 0u32;
+        let mut inferred = 0u32;
+        let mut plain = true;
+        while self.ast.node(child).kind == NODE_PARAMETER {
+            let parts = self.ast.parameter_parts(child);
+            if parts.type_node == NONE && parts.initializer == NONE {
+                inferred += 1;
+            }
+            plain &= parts.rest == NONE && parts.optional == NONE
+                && self.ast.node(parts.name).kind == Kind::Identifier as u16;
+            count += 1;
+            child = self.ast.node(child).next_sibling;
+        }
+        if inferred == 0 {
+            return Ok(None);
+        }
+        if !plain || count != inferred || generics != 0 || type_arguments != 0 {
+            return Err(CheckError { pos, reason: "mixed parameters in an immediately invoked callable" });
+        }
+        let start = self.callable_scratch.len();
+        let mut supplied = 0u32;
+        let mut excess = NONE;
+        while argument != NONE {
+            let ty = self.check_expr(argument)?;
+            if supplied < count {
+                let ty = if ty == TY_EMPTY_ARRAY { self.get_or_create_array_type(TY_NEVER) } else { ty };
+                self.callable_scratch.push(ty);
+            } else if excess == NONE {
+                excess = self.ast.first_token_start(argument);
+            }
+            supplied += 1;
+            argument = self.ast.node(argument).next_sibling;
+        }
+        let context = self.finish_callable(start, 0, TY_UNRESOLVED);
+        let callable = self.check_callable_expression(callee, context)?;
+        if supplied != count {
+            self.error_at(if excess == NONE { pos } else { excess }, DIAG_WRONG_ARG_COUNT);
+        }
+        Ok(Some(self.callable_type(callable).unwrap().type_sym_id))
     }
 
     fn check_call(&mut self, call_id: u32, context: u32) -> Result<u32, CheckError> {
@@ -7820,6 +8046,12 @@ impl<'a> Checker<'a> {
         let save_direct_self = self.direct_self_call;
         self.direct_self_call = NONE;
         let callee_node = *self.ast.node(inner_callee_id);
+        if is_callable_expression(callee_node.kind) {
+            if let Some(result) = self.check_immediately_invoked_expression(inner_callee_id, first_arg, type_arg_count, outer_callee_pos)? {
+                self.direct_self_call = save_direct_self;
+                return Ok(result);
+            }
+        }
         let (callee_pos, callee_ty, fn_id) = if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             let obj_id = callee_node.first_child;
             let prop_id = self.ast.node(obj_id).next_sibling;
@@ -7885,7 +8117,7 @@ impl<'a> Checker<'a> {
                 NONE
             };
             (pos, ty, fid)
-        } else if matches!(callee_node.kind, NODE_ELEMENT_ACCESS_EXPRESSION | NODE_CALL_EXPRESSION
+        } else if is_callable_expression(callee_node.kind) || matches!(callee_node.kind, NODE_ELEMENT_ACCESS_EXPRESSION | NODE_CALL_EXPRESSION
             | NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION | NODE_CONDITIONAL_EXPRESSION)
         {
             let ty = self.check_expr(inner_callee_id)?;
@@ -7918,7 +8150,7 @@ impl<'a> Checker<'a> {
             let valid_type_count = type_arg_count == 0 || type_arg_count == generic_count
                 || (self.has_generic_clauses && type_arg_count < generic_count
                     && type_arg_count >= self.minimum_type_arguments(
-                        self.ast.node(self.functions[fid].name_node).next_sibling, generic_count,
+                        self.functions[fid].first_type_parameter, generic_count,
                     ));
             let valid_arity = arity.accepts(arg_count);
             if !valid_type_count {
@@ -7932,7 +8164,10 @@ impl<'a> Checker<'a> {
                     j += 1;
                 }
             } else if !valid_arity {
-                self.check_call_arity_error(node_buf_start, arg_count, arity.required, arity.limit(), callee_pos)?;
+                let parameters = (generic_count == 0).then_some(CallParams {
+                    start: self.functions[fid].param_start, arity, type_start: NONE, type_count: 0, arena: false,
+                });
+                self.check_call_arity_error(node_buf_start, arg_count, arity.required, arity.limit(), callee_pos, parameters)?;
             } else if generic_count != 0 {
                 let call_ty = self.check_generic_call(
                     fid, node_buf_start, arg_count, first_type_arg, type_arg_count,
@@ -7951,8 +8186,8 @@ impl<'a> Checker<'a> {
                     let inner_arg = unwrap_parens(self.ast, arg_id);
                     let ik = self.ast.node(inner_arg).kind;
                     if want >= TY_STRUCT_BASE
-                        && (ik == NODE_OBJECT_LITERAL_EXPRESSION
-                            || ik == NODE_ARRAY_LITERAL_EXPRESSION)
+                        && (matches!(ik, NODE_OBJECT_LITERAL_EXPRESSION | NODE_ARRAY_LITERAL_EXPRESSION)
+                            || is_callable_expression(ik))
                     {
                         let diag_before = self.diagnostics.len();
                         self.check_expr_assignable_to(
@@ -8228,7 +8463,7 @@ impl<'a> Checker<'a> {
         let params = CallParams {
             start: info.param_start,
             arity: CallArity::new(info.param_count, info.signature_flags),
-            type_start: self.ast.node(info.name_node).next_sibling,
+            type_start: info.first_type_parameter,
             type_count: info.signature_flags & CALLABLE_TYPE_COUNT_MASK,
             arena: false,
         };
@@ -8272,6 +8507,66 @@ impl<'a> Checker<'a> {
             || self.has_indexed_types && self.index_type_parts(bound, STRUCT_KEYOF).is_some()
     }
 
+    fn unresolved_callback_input(&self, ty: u32, bindings: usize, pos: u32) -> Result<bool, CheckError> {
+        let mut pending = vec![ty];
+        let mut visited = Vec::new();
+        while let Some(ty) = pending.pop() {
+            if ty < TY_STRUCT_BASE || visited.contains(&ty) {
+                continue;
+            }
+            if visited.len() >= (MAX_STRUCT_DEPTH as usize) * 4 {
+                return Err(CheckError { pos, reason: "generic callback input is too deeply structured" });
+            }
+            visited.push(ty);
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            let start = slot.prop_start as usize;
+            match slot.kind {
+                STRUCT_TYPE_PARAMETER => {
+                    if self.matching_binding(ty, bindings).is_some_and(|i| self.bindings[i].argument == TY_UNRESOLVED) {
+                        return Ok(true);
+                    }
+                }
+                STRUCT_ARRAY => pending.push(slot.prop_start),
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE
+                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => {
+                    pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
+                    if slot.kind == STRUCT_CALLABLE {
+                        pending.push(slot.type_sym_id);
+                    }
+                }
+                STRUCT_OBJECT => {
+                    pending.extend(self.props[start..start + slot.prop_count as usize].iter().map(|property| property.ty));
+                    for index in self.indexes(ty) {
+                        pending.push(index.ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn check_inferred_callback(&mut self, id: u32, expected: u32, bindings: usize) -> Result<u32, CheckError> {
+        let pos = self.ast.node(id).data;
+        let want = self.substitute_type(expected, bindings, pos, 0)?;
+        if let Some(signature) = self.callable_type(self.method_without_optional(want)) {
+            let (_, first) = callable_expression_head(self.ast, id);
+            let (mut child, _) = self.skip_type_parameters(first);
+            let mut index = 0usize;
+            while self.ast.node(child).kind == NODE_PARAMETER {
+                let argument = self.contextual_parameter_type(signature, index);
+                if self.ast.parameter_parts(child).type_node == NONE
+                    && argument != TY_UNRESOLVED && self.unresolved_callback_input(argument, bindings, pos)?
+                {
+                    return Err(CheckError { pos, reason: "callback parameter depends on an unresolved type argument" });
+                }
+                child = self.ast.node(child).next_sibling;
+                index += 1;
+            }
+        }
+        self.check_callable_expression(id, want)
+    }
+
     fn check_generic_application(
         &mut self,
         params: CallParams,
@@ -8304,18 +8599,27 @@ impl<'a> Checker<'a> {
             self.bind_type_arguments(params.type_start, arg, params.type_count, type_arg_count)?;
         }
         if type_arg_count == 0 {
+            let mut deferred_callbacks = false;
             let mut i = 0usize;
             while i < supplied {
                 let arg = self.arg_nodes_buf[nodes + i];
                 let pattern = self.call_parameter_type(params, i);
                 let inner = unwrap_parens(self.ast, arg);
                 let k = self.ast.node(inner).kind;
+                if is_callable_expression(k) && self.callable_type(self.method_without_optional(pattern)).is_some() {
+                    // Fixed inputs and the call site's expected result can determine
+                    // contextual parameter types before the callback contributes its result.
+                    self.args_buf.push((TY_UNRESOLVED, TY_UNRESOLVED));
+                    deferred_callbacks = true;
+                    i += 1;
+                    continue;
+                }
                 let value = if k == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(pattern) {
                     self.check_tuple_literal(inner, TY_UNRESOLVED, self.ast.first_token_start(arg), DIAG_ARG_NOT_ASSIGNABLE)?
                 } else {
                     self.check_expr(arg)?
                 };
-                let inferred = if (k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
+                let inferred = if (is_string_literal_expression(k) || k == Kind::NumericLiteral as u16
                     || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16
                     || (k == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(inner).is_some()))
                     && self.preserve_inferred_literal(pattern, ret, value)
@@ -8330,6 +8634,17 @@ impl<'a> Checker<'a> {
                 self.args_buf.push((value, inferred));
                 self.infer_type_argument(pattern, inferred, start, 0, true);
                 i += 1;
+            }
+            if deferred_callbacks {
+                for i in 0..supplied {
+                    if self.args_buf[raw_start + i].0 == TY_UNRESOLVED {
+                        let arg = unwrap_parens(self.ast, self.arg_nodes_buf[nodes + i]);
+                        let pattern = self.call_parameter_type(params, i);
+                        let value = self.check_inferred_callback(arg, pattern, start)?;
+                        self.args_buf[raw_start + i] = (value, value);
+                        self.infer_type_argument(pattern, value, start, 0, true);
+                    }
+                }
             }
             if context != TY_UNRESOLVED {
                 self.infer_type_argument(ret, context, start, 0, false);
@@ -8362,6 +8677,8 @@ impl<'a> Checker<'a> {
                     && want != raw && want >= TY_STRUCT_BASE
                 {
                     self.check_expr_assignable_to(arg, want, arg_pos, DIAG_ARG_NOT_ASSIGNABLE)?;
+                } else if is_callable_expression(inner) {
+                    self.check_callable_assignment(unwrap_parens(self.ast, arg), arg_pos, want, inferred, DIAG_ARG_NOT_ASSIGNABLE);
                 } else {
                     self.check_assignable(arg_pos, want, inferred, DIAG_ARG_NOT_ASSIGNABLE);
                 }
@@ -8445,7 +8762,7 @@ impl<'a> Checker<'a> {
                 }
                 let supplied = self.arg_nodes_buf.len() - nodes;
                 if supplied < required || supplied > supplied_max {
-                    self.check_call_arity_error(nodes, supplied, required, supplied_max, pos)?;
+                    self.check_call_arity_error(nodes, supplied, required, supplied_max, pos, None)?;
                     self.arg_nodes_buf.truncate(nodes);
                     return Ok(TY_ERROR);
                 }
@@ -8482,10 +8799,22 @@ impl<'a> Checker<'a> {
         required: usize,
         limit: usize,
         pos: u32,
+        parameters: Option<CallParams>,
     ) -> Result<(), CheckError> {
         let mut i = 0usize;
         while i < supplied {
-            self.check_expr(self.arg_nodes_buf[nodes + i])?;
+            let arg = self.arg_nodes_buf[nodes + i];
+            let inner = unwrap_parens(self.ast, arg);
+            if is_callable_expression(self.ast.node(inner).kind) {
+                if let Some(params) = parameters {
+                    let context = if i < params.arity.limit() { self.call_parameter_type(params, i) } else { TY_UNRESOLVED };
+                    self.check_callable_expression(inner, context)?;
+                } else {
+                    return Err(CheckError { pos: self.ast.first_token_start(arg), reason: "contextual callback without a matching arity" });
+                }
+            } else {
+                self.check_expr(arg)?;
+            }
             i += 1;
         }
         let loc = if supplied < required {
@@ -8533,7 +8862,7 @@ impl<'a> Checker<'a> {
             if minimum == usize::MAX {
                 self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
             } else if supplied < minimum || supplied > maximum {
-                self.check_call_arity_error(nodes, supplied, minimum, maximum, pos)?;
+                self.check_call_arity_error(nodes, supplied, minimum, maximum, pos, None)?;
             } else {
                 self.error_at(pos, DIAG_NO_OVERLOAD_ARG_COUNT);
             }
@@ -8549,7 +8878,11 @@ impl<'a> Checker<'a> {
         let before = self.diagnostics.len();
         let mut i = 0usize;
         while i < supplied {
-            self.check_expr(self.arg_nodes_buf[nodes + i])?;
+            let arg = self.arg_nodes_buf[nodes + i];
+            if is_callable_expression(self.ast.node(unwrap_parens(self.ast, arg)).kind) {
+                return Err(CheckError { pos: self.ast.first_token_start(arg), reason: "contextual callback in overload resolution" });
+            }
+            self.check_expr(arg)?;
             i += 1;
         }
         let mut type_arg = first_type_arg;
@@ -8624,7 +8957,10 @@ impl<'a> Checker<'a> {
             return Ok(TY_ERROR);
         }
         if !arity.accepts(supplied) {
-            self.check_call_arity_error(nodes, supplied, arity.required, arity.limit(), pos)?;
+            let parameters = (type_count == 0).then_some(CallParams {
+                start: value_start as u32, arity, type_start: NONE, type_count: 0, arena: true,
+            });
+            self.check_call_arity_error(nodes, supplied, arity.required, arity.limit(), pos, parameters)?;
             return Ok(TY_ERROR);
         }
         if type_count != 0 {
@@ -8690,16 +9026,26 @@ impl<'a> Checker<'a> {
                 let mut storage = [0; 16];
                 let name_bytes = self.property_name(property, &mut storage);
                 let phash = property.hash;
-                let init_ty = match self.check_expr(init_id) {
+                let expected = if context != TY_UNRESOLVED {
+                    self.contextual_property(context, name_bytes, phash)
+                } else {
+                    TY_UNRESOLVED
+                };
+                let inner = unwrap_parens(self.ast, init_id);
+                let result = if expected != TY_UNRESOLVED && is_callable_expression(self.ast.node(inner).kind) {
+                    self.check_callable_expression(inner, expected)
+                } else {
+                    self.check_expr(init_id)
+                };
+                let init_ty = match result {
                     Ok(t) => t,
                     Err(e) => {
                         self.prop_scratch.truncate(scratch_start);
                         return Err(e);
                     }
                 };
-                let init_ty = if context != TY_UNRESOLVED {
-                    let want = self.contextual_property(context, name_bytes, phash);
-                    self.contextual_literal(init_id, init_ty, want)?
+                let init_ty = if expected != TY_UNRESOLVED {
+                    self.contextual_literal(init_id, init_ty, expected)?
                 } else {
                     init_ty
                 };
@@ -9104,6 +9450,11 @@ impl<'a> Checker<'a> {
     ) -> Result<u32, CheckError> {
         let inner_id = unwrap_parens(self.ast, expr_id);
         let ik = self.ast.node(inner_id).kind;
+        if is_callable_expression(ik) {
+            let got = self.check_callable_expression(inner_id, target)?;
+            self.check_callable_assignment(inner_id, diag_pos, target, got, fallback_code);
+            return Ok(got);
+        }
         if ik == NODE_OBJECT_LITERAL_EXPRESSION && (self.is_struct_object(target)
             || self.has_intersections && self.intersection_object_context(target).is_some())
         {
@@ -9191,6 +9542,38 @@ impl<'a> Checker<'a> {
         Ok(got)
     }
 
+    fn check_callable_assignment(&mut self, expr: u32, pos: u32, want: u32, got: u32, code: u32) {
+        if self.is_assignable(want, got) {
+            return;
+        }
+        if self.ast.node(expr).kind == parser::NODE_ARROW_FUNCTION {
+            if let (Some(target), Some(source)) = (self.callable_type(self.method_without_optional(want)), self.callable_type(got)) {
+                let (mut child, _) = self.skip_type_parameters(self.ast.node(expr).first_child);
+                while self.ast.node(child).kind == NODE_PARAMETER {
+                    child = self.ast.node(child).next_sibling;
+                }
+                if self.ast.node(child).kind == Kind::EqualsGreaterThanToken as u16 {
+                    let body = self.ast.node(child).next_sibling;
+                    if self.ast.node(body).kind != NODE_BLOCK && target.type_sym_id != TY_VOID
+                        && (target.table_mask | source.table_mask) & CALLABLE_TYPE_COUNT_MASK == 0
+                        && !self.is_assignable(target.type_sym_id, source.type_sym_id)
+                    {
+                        let scratch = self.callable_scratch.len();
+                        let start = source.prop_start as usize;
+                        let end = start + source.prop_count as usize;
+                        self.callable_scratch.extend_from_slice(&self.type_list[start..end]);
+                        let with_result = self.finish_callable(scratch, source.table_mask, target.type_sym_id);
+                        if self.is_assignable(want, with_result) {
+                            self.error_at(self.ast.first_token_start(body), DIAG_NOT_ASSIGNABLE);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.check_assignable(pos, want, got, code);
+    }
+
     fn check_object_union_literal(
         &mut self,
         id: u32,
@@ -9266,7 +9649,7 @@ impl<'a> Checker<'a> {
         }
         let literal = self.literal_origin(name);
         let node = self.ast.node(literal);
-        if node.kind == Kind::StringLiteral as u16 && node.flags as u32 & FLAG_CONTAINS_ESCAPE == 0 {
+        if is_string_literal_expression(node.kind) && node.flags as u32 & FLAG_CONTAINS_ESCAPE == 0 {
             let bytes = self.node_bytes(literal);
             return Some(&bytes[1..bytes.len() - 1]);
         }
@@ -9597,7 +9980,7 @@ impl<'a> Checker<'a> {
         if origin != NONE {
             let node = *self.ast.node(origin);
             let kind = node.kind;
-            if kind == Kind::StringLiteral as u16 {
+            if is_string_literal_expression(kind) {
                 let quoted = self.node_bytes(origin);
                 let key = &quoted[1..quoted.len() - 1];
                 return self.read_element_name(base, key, write_pos);
@@ -9649,7 +10032,7 @@ impl<'a> Checker<'a> {
         if self.bound.has_enums {
             if let Some(symbol) = self.enum_receiver(base_id) {
                 let constant = self.bound.symbols[symbol as usize].flags & SYMBOL_CONST_ENUM != 0;
-                if constant && self.ast.node(idx_id).kind != Kind::StringLiteral as u16 {
+                if constant && !is_string_literal_expression(self.ast.node(idx_id).kind) {
                     self.check_expr(idx_id)?;
                     self.error_at(idx_pos, DIAG_CONST_ENUM_INDEX);
                     return Ok(TY_ERROR);
@@ -9692,7 +10075,7 @@ impl<'a> Checker<'a> {
         }
         let inner_idx = self.literal_origin(idx_id);
         let index_node = self.ast.node(inner_idx);
-        let string_key = index_node.kind == Kind::StringLiteral as u16;
+        let string_key = is_string_literal_expression(index_node.kind);
         if string_key && index_node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0
             && (writing || !self.object_indexes.is_empty())
         {
@@ -9786,7 +10169,7 @@ impl<'a> Checker<'a> {
                 TupleIndex::Position(0) => TupleIndex::Position(0),
                 _ => TupleIndex::Negative,
             }
-        } else if node.kind == Kind::StringLiteral as u16 {
+        } else if is_string_literal_expression(node.kind) {
             let text = self.node_bytes(origin);
             let name = &text[1..text.len() - 1];
             if let Some(ty) = self.read_property(base, name, hash_bytes(name)) {
@@ -10174,6 +10557,7 @@ impl<'a> Checker<'a> {
             NODE_ARRAY_LITERAL_EXPRESSION if self.has_tuple_arm(target) => {
                 return Err(CheckError { pos: self.ast.first_token_start(id), reason: "contextual tuple assertion" });
             }
+            kind if is_callable_expression(kind) => self.check_callable_expression(inner, target)?,
             _ => self.check_expr(operand)?,
         };
         let source = if let Some((start, end)) = self.union_range(actual) {
@@ -10261,6 +10645,44 @@ impl<'a> Checker<'a> {
             self.error_at(right_pos, DIAG_RHS_ARITHMETIC);
         }
         TY_NUMBER
+    }
+
+    fn validate_template_fragment(&self, id: u32) -> Result<(), CheckError> {
+        let node = self.ast.node(id);
+        if node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0
+            || self.bytes[node.data as usize..node.end as usize].contains(&b'\r')
+        {
+            return Err(CheckError { pos: node.data, reason: "template text requiring escape or line-ending normalization" });
+        }
+        Ok(())
+    }
+
+    fn check_template_expression(&mut self, id: u32) -> Result<u32, CheckError> {
+        let head = self.ast.node(id).first_child;
+        self.validate_template_fragment(head)?;
+        let mut span = self.ast.node(head).next_sibling;
+        let mut constant = true;
+        while span != NONE {
+            let expression = self.ast.node(span).first_child;
+            let tail = self.ast.node(expression).next_sibling;
+            let ty = self.check_expr(expression)?;
+            let ty = self.effective_constraint(ty);
+            if self.includes_type(ty, TY_SYMBOL) {
+                self.error_at(self.ast.first_token_start(expression), DIAG_IMPLICIT_SYMBOL_TO_STRING);
+            }
+            let literal = self.literal_origin(expression);
+            let kind = self.ast.node(literal).kind;
+            constant &= is_string_literal_expression(kind) || self.numeric_literal_number(literal).is_some()
+                || matches!(ty, TY_NULL | TY_UNDEFINED) || self.literal_base(ty) != ty
+                || self.enum_member_type(ty).is_some()
+                || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16;
+            self.validate_template_fragment(tail)?;
+            span = self.ast.node(span).next_sibling;
+        }
+        if constant {
+            return Err(CheckError { pos: self.ast.node(id).data, reason: "constant template interpolation type" });
+        }
+        Ok(TY_STRING)
     }
 
     fn check_expr(&mut self, id: u32) -> Result<u32, CheckError> {
@@ -10392,6 +10814,13 @@ impl<'a> Checker<'a> {
             self.validate_string(id)?;
             return Ok(TY_STRING);
         }
+        if k == Kind::NoSubstitutionTemplateLiteral as u16 {
+            self.validate_template_fragment(id)?;
+            return Ok(TY_STRING);
+        }
+        if k == NODE_TEMPLATE_EXPRESSION {
+            return self.check_template_expression(id);
+        }
         if k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16 {
             return Ok(TY_BOOLEAN);
         }
@@ -10484,6 +10913,9 @@ impl<'a> Checker<'a> {
         if k == Kind::NullKeyword as u16 && !self.opts.reject_extended_syntax {
             return Ok(TY_NULL);
         }
+        if is_callable_expression(k) {
+            return self.check_callable_expression(id, TY_UNRESOLVED);
+        }
         Err(CheckError {
             pos: self.ast.first_token_start(id),
             reason: "expression",
@@ -10514,7 +10946,7 @@ impl<'a> Checker<'a> {
         }
         let literal = self.literal_origin(initializer);
         let kind = self.ast.node(literal).kind;
-        if kind == Kind::StringLiteral as u16 || kind == Kind::NumericLiteral as u16
+        if is_string_literal_expression(kind) || kind == Kind::NumericLiteral as u16
             || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
             || (kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(literal).is_some())
         {
@@ -10541,7 +10973,7 @@ impl<'a> Checker<'a> {
             let ty = if parts.initializer != NONE {
                 let initializer = unwrap_parens(self.ast, parts.initializer);
                 let kind = self.ast.node(initializer).kind;
-                if kind != Kind::NumericLiteral as u16 && kind != Kind::StringLiteral as u16
+                if kind != Kind::NumericLiteral as u16 && !is_string_literal_expression(kind)
                     && kind != Kind::FalseKeyword as u16 && kind != Kind::TrueKeyword as u16
                     && kind != Kind::NullKeyword as u16
                     && !(kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(initializer).is_some())
@@ -10849,7 +11281,7 @@ impl<'a> Checker<'a> {
         let mut body = param.default_flow;
         let mut fresh = NONE;
         if initializer != NONE {
-            if param.type_node != NONE {
+            if param.known_parameter_type {
                 let value = self.check_expr_assignable_to(initializer, body, pos, DIAG_NOT_ASSIGNABLE)?;
                 if value != TY_ERROR && value != TY_ANY && value != TY_UNKNOWN && !self.includes_type(value, TY_UNDEFINED) {
                     body = self.partition_guard(body, TY_UNDEFINED, false, false).1;
@@ -10865,7 +11297,7 @@ impl<'a> Checker<'a> {
                 self.params[index].ty = self.union_of(body, TY_UNDEFINED);
             }
         }
-        self.check_object_binding(param.name_node, body, fresh, param.type_node != NONE, TY_UNRESOLVED, 0)?;
+        self.check_object_binding(param.name_node, body, fresh, param.known_parameter_type, TY_UNRESOLVED, 0)?;
         self.binding_states[group] = PARAM_DEFAULT_READY;
         self.default_depth -= 1;
         self.rewind_flow(flow_start);
@@ -11208,7 +11640,12 @@ impl<'a> Checker<'a> {
             self.direct_self_call = save_direct_self;
             return Ok(());
         }
-        let val_ty = self.check_expr(expr_id)?;
+        let context = self.functions[self.current_fn_id as usize].contextual_return;
+        let val_ty = if context == TY_UNRESOLVED || context == TY_VOID {
+            self.check_expr(expr_id)?
+        } else {
+            self.check_conditional_value(expr_id, context)?
+        };
         self.direct_self_call = save_direct_self;
         if !self.current_fn_saw_return {
             self.current_fn_inferred_ret = val_ty;
@@ -11276,6 +11713,7 @@ impl<'a> Checker<'a> {
             NODE_ARRAY_LITERAL_EXPRESSION if self.has_tuple_arm(context) => {
                 return Err(CheckError { pos: self.ast.first_token_start(id), reason: "contextual tuple conditional" });
             }
+            kind if is_callable_expression(kind) => self.check_callable_expression(inner, context)?,
             _ => self.check_expr(id)?,
         };
         self.contextual_literal(id, ty, context)
@@ -11508,7 +11946,7 @@ impl<'a> Checker<'a> {
         let origin = self.literal_origin(id);
         let actual = self.check_expr(id)?;
         let label = match self.ast.node(origin).kind {
-            k if k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
+            k if is_string_literal_expression(k) || k == Kind::NumericLiteral as u16
                 || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16 => self.intern_literal(origin)?,
             NODE_PREFIX_UNARY_EXPRESSION => {
                 let value = self.try_enum_integer(origin).ok_or(CheckError {
@@ -12039,7 +12477,8 @@ impl<'a> Checker<'a> {
         }
         self.functions[fn_id].body_checked = true;
         let body_id = self.functions[fn_id].body_id;
-        let fn_scope = if has_defaults { self.node_scope[body_id as usize] } else { self.functions[fn_id].scope_id };
+        let body_scope = self.node_scope[body_id as usize];
+        let fn_scope = if has_defaults && body_scope != NONE { body_scope } else { self.functions[fn_id].scope_id };
         let annotated_ret = self.functions[fn_id].ret_ty;
         let is_inferred = annotated_ret == TY_UNRESOLVED;
         if is_inferred {
@@ -12091,6 +12530,7 @@ impl<'a> Checker<'a> {
         let save_reachable = self.reachable;
         let saved_default_fn = self.default_fn;
         let saved_default_param = self.default_param;
+        let saved_direct_self = self.direct_self_call;
 
         self.current_scope = fn_scope;
         self.current_fn_id = fn_id as u32;
@@ -12107,6 +12547,7 @@ impl<'a> Checker<'a> {
         self.reachable = true;
         self.default_fn = NONE;
         self.default_param = NONE;
+        self.direct_self_call = NONE;
 
         if has_defaults {
             let start = self.functions[fn_id].param_start;
@@ -12123,10 +12564,27 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let mut cur = body_node.first_child;
-        while cur != NONE {
-            self.check_statement(cur)?;
-            cur = self.ast.node(cur).next_sibling;
+        if body_node.kind == NODE_BLOCK {
+            let mut cur = body_node.first_child;
+            while cur != NONE {
+                self.check_statement(cur)?;
+                cur = self.ast.node(cur).next_sibling;
+            }
+        } else {
+            let pos = self.ast.first_token_start(body_id);
+            let value = if is_inferred {
+                let context = self.functions[fn_id].contextual_return;
+                if context == TY_UNRESOLVED || context == TY_VOID {
+                    self.check_expr(body_id)?
+                } else {
+                    self.check_conditional_value(body_id, context)?
+                }
+            } else {
+                self.check_expr_assignable_to(body_id, annotated_ret, pos, DIAG_NOT_ASSIGNABLE)?
+            };
+            self.current_fn_saw_return = true;
+            self.current_fn_inferred_ret = value;
+            self.reachable = false;
         }
 
         let saw_ret = self.current_fn_saw_return;
@@ -12146,6 +12604,7 @@ impl<'a> Checker<'a> {
         self.in_fn_body = save_in_fn;
         self.default_fn = saved_default_fn;
         self.default_param = saved_default_param;
+        self.direct_self_call = saved_direct_self;
 
         if is_inferred {
             self.resolving_fns.pop();

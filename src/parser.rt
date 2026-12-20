@@ -2499,7 +2499,6 @@ impl<'a> Parser<'a> {
     fn parse_function_expression(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "function expression");
         self.next_token();
         if self.token == Kind::AsteriskToken {
             return self.set_error(self.token_start(), "generator function expression");
@@ -3387,7 +3386,6 @@ impl<'a> Parser<'a> {
         mut last: u32,
         allow_arrow_result: bool,
     ) -> u32 {
-        self.require_type_semantics(start, "arrow function");
         let arrow_token = self.parse_token_node();
         self.link_child(&mut first, &mut last, arrow_token);
         let body = if self.token == Kind::OpenBraceToken {
@@ -4018,7 +4016,6 @@ impl<'a> Parser<'a> {
         let pos = self.node_pos();
         let start = self.token_start();
         let substituted = self.token == Kind::TemplateHead;
-        self.require_type_semantics(start, "template literal");
         let head = self.parse_template_token();
         if self.error.is_some() {
             return NONE;
