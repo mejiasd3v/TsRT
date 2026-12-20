@@ -195,7 +195,8 @@ impl<'a> Program<'a> {
             first_child: NONE, next_sibling: NONE,
         });
         Program {
-            files: Vec::new(), source: String::new(), ast: Ast { nodes, root: 0 }, tail: NONE,
+            files: Vec::new(), source: String::new(),
+            ast: Ast { nodes, root: 0, unsupported_type_semantics: None }, tail: NONE,
         }
     }
 
@@ -206,6 +207,13 @@ impl<'a> Program<'a> {
         }
         let start = self.source.len() as u32;
         let end = start + file.text.len() as u32;
+        if self.ast.unsupported_type_semantics.is_none() {
+            if let Some(error) = ast.unsupported_type_semantics {
+                self.ast.unsupported_type_semantics = Some(parser::ParseError {
+                    pos: start + error.pos, reason: error.reason,
+                });
+            }
+        }
         let offset = self.ast.nodes.len() as u32;
         self.files.push(FileRange { file, start, end });
         self.source.push_str(file.text.as_str());

@@ -9588,5 +9588,8 @@ pub fn check(
     bound: &BoundProgram,
     opts: CheckOptions,
 ) -> Result<CheckedProgram, CheckError> {
+    if let Some(unsupported) = ast.unsupported_type_semantics {
+        return Err(CheckError { pos: unsupported.pos, reason: unsupported.reason });
+    }
     Checker::new(source, ast, bound, opts).run()
 }

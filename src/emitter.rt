@@ -1450,12 +1450,15 @@ impl<'a> Emitter<'a> {
             if preserve {
                 self.w.write_ascii('(');
             }
-            self.emit_inline_comments(lparen + 1, inner_start, true, !preserve);
+            self.emit_inline_comments(lparen + 1, inner_start, preserve, !preserve);
             self.emit_expr(inner)?;
             let inner_end = self.ast.node(inner).end;
-            self.emit_inline_comments(inner_end, rparen, true, false);
             if preserve {
+                self.emit_inline_comments(inner_end, rparen, true, false);
                 self.w.write_ascii(')');
+            } else {
+                self.emit_trailing_comments(inner_end, rparen);
+                self.emit_next_leading_comments(inner_end, rparen);
             }
             return Ok(());
         }
@@ -1475,22 +1478,17 @@ impl<'a> Emitter<'a> {
                     reason: "unsupported unary operator",
                 });
             };
-            self.w.write_str(op_text);
-            let operand = n.first_child;
-            let operand_node = *self.ast.node(self.emitted_value(operand));
-            let need_space = (op_kind == Kind::MinusToken as u16
-                && operand_node.kind == NODE_PREFIX_UNARY_EXPRESSION
-                && (operand_node.flags == Kind::MinusToken as u16
-                    || operand_node.flags == Kind::MinusMinusToken as u16))
-                || (op_kind == Kind::PlusToken as u16
-                    && operand_node.kind == NODE_PREFIX_UNARY_EXPRESSION
-                    && (operand_node.flags == Kind::PlusToken as u16
-                        || operand_node.flags == Kind::PlusPlusToken as u16));
-            let operand_start = self.ast.first_token_start(operand);
-            let emitted_c = self.emit_inline_comments(n.data + 1, operand_start, true, true);
-            if need_space && !emitted_c {
+            // Erasure can bring two unary operators together. Inspect the written text
+            // so an intervening comment or parenthesis can still separate them.
+            if (op_kind == Kind::PlusToken as u16 || op_kind == Kind::MinusToken as u16)
+                && self.w.buf.ends_with(op_text)
+            {
                 self.w.write_space();
             }
+            self.w.write_str(op_text);
+            let operand = n.first_child;
+            let operand_start = self.ast.first_token_start(operand);
+            self.emit_inline_comments(n.data + 1, operand_start, true, true);
             return self.emit_grouped_expr(operand, self.needs_parentheses(operand, PREC_UNARY));
         }
         if k == NODE_TYPEOF_EXPRESSION {
