@@ -18,6 +18,7 @@
 use crate::binder::{
     hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER, DIAG_INVALID_USE_IN_STRICT_MODE,
     SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_FUNCTION, SYMBOL_INTERFACE, SYMBOL_TYPE_ALIAS,
+    SYMBOL_TYPE_PARAMETER,
 };
 use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
@@ -51,6 +52,7 @@ pub const TAG_NULL: u8 = 9;
 pub const TAG_OBJECT: u8 = 10;
 pub const TAG_ARRAY: u8 = 11;
 pub const TAG_UNION: u8 = 12;
+pub const TAG_TYPE_PARAMETER: u8 = 13;
 
 // Internal `u32` type IDs: 0..=9 match the public primitive TAG_* values directly.
 const TY_UNRESOLVED: u32 = 0;
@@ -77,9 +79,11 @@ const STRUCT_OBJECT: u8 = 0;
 const STRUCT_ARRAY: u8 = 1;
 const STRUCT_UNION: u8 = 2;
 const STRUCT_LITERAL: u8 = 3;
+const STRUCT_TYPE_PARAMETER: u8 = 4;
 const OPTIONAL_PROP: u32 = 1 << 31;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
+const MAX_GENERIC_CACHE: usize = 1 << 16;
 
 // Per-symbol checker flags (`sym_flags_ext`).
 const EXT_FIRST_DECL_CHECKED: u8 = 1 << 0;
@@ -96,9 +100,12 @@ pub const DIAG_CONST_INIT: u32 = 1155;
 pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
 pub const DIAG_RECURSIVE_BASE_TYPE: u32 = 2310;
 pub const DIAG_EXTENDS_NON_OBJECT: u32 = 2312;
+pub const DIAG_GENERIC_TYPE_ARITY: u32 = 2314;
+pub const DIAG_TYPE_NOT_GENERIC: u32 = 2315;
 pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
 pub const DIAG_PROPERTY_MISSING_ON_TYPE: u32 = 2339;
 pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
+pub const DIAG_UNTYPED_CALL_TYPE_ARGS: u32 = 2347;
 pub const DIAG_NOT_CALLABLE: u32 = 2349;
 pub const DIAG_EXCESS_PROPERTY: u32 = 2353;
 pub const DIAG_LHS_ARITHMETIC: u32 = 2362;
@@ -120,6 +127,7 @@ pub const DIAG_OBJECT_POSSIBLY_UNDEFINED: u32 = 2532;
 pub const DIAG_OBJECT_POSSIBLY_NULL_OR_UNDEFINED: u32 = 2533;
 pub const DIAG_NO_COMMON_PROPERTIES: u32 = 2559;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
+pub const DIAG_WRONG_TYPE_ARG_COUNT: u32 = 2558;
 pub const DIAG_PROP_MODIFIERS: u32 = 2687;
 pub const DIAG_VOID_TRUTHINESS: u32 = 1345;
 pub const DIAG_OBJECT_UNKNOWN: u32 = 2571;
@@ -233,6 +241,7 @@ pub struct FnInfo {
     pub body_id: u32,
     pub param_start: u32,
     pub param_count: u32,
+    pub type_param_count: u32,
     pub ret_type_node: u32,
     pub ret_ty: u32,
     pub body_checked: bool,
@@ -258,7 +267,7 @@ pub struct CheckedProgram {
 
 #[inline(always)]
 pub fn is_observable_tag(tag: u8) -> bool {
-    tag >= TAG_NUMBER && tag <= TAG_UNION
+    tag >= TAG_NUMBER && tag <= TAG_TYPE_PARAMETER
 }
 
 #[inline]
@@ -611,6 +620,7 @@ impl CheckedProgram {
                     STRUCT_ARRAY => TAG_ARRAY,
                     STRUCT_UNION => TAG_UNION,
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
+                    STRUCT_TYPE_PARAMETER => TAG_TYPE_PARAMETER,
                     _ => TAG_UNRESOLVED,
                 };
             }
@@ -981,6 +991,21 @@ struct Guard {
     when_false: u32,
 }
 
+#[derive(Clone, Copy)]
+struct TypeBinding {
+    parameter: u32,
+    argument: u32,
+}
+
+#[derive(Clone, Copy)]
+struct GenericInstance {
+    symbol: u32,
+    args_start: u32,
+    args_count: u32,
+    result: u32,
+    hash: u32,
+}
+
 struct Checker<'a> {
     bytes: &'a [u8],
     ast: &'a Ast,
@@ -1002,6 +1027,10 @@ struct Checker<'a> {
     union_scratch: Vec<u32>,
     type_slots: Vec<u32>,
     type_slot_count: usize,
+    bindings: Vec<TypeBinding>,
+    instance_args: Vec<u32>,
+    instance_slots: Vec<u32>,
+    instances: Vec<GenericInstance>,
     matched_buf: Vec<u8>,
     arg_nodes_buf: Vec<u32>,
     resolving_types: Vec<u32>,
@@ -1070,6 +1099,10 @@ impl<'a> Checker<'a> {
             union_scratch: Vec::new(),
             type_slots: Vec::new(),
             type_slot_count: 0,
+            bindings: Vec::new(),
+            instance_args: Vec::new(),
+            instance_slots: Vec::new(),
+            instances: Vec::new(),
             matched_buf: Vec::new(),
             arg_nodes_buf: Vec::new(),
             resolving_types: Vec::new(),
@@ -1187,6 +1220,9 @@ impl<'a> Checker<'a> {
     }
 
     fn partition_guard(&mut self, ty: u32, target: u32, loose: bool, typeof_test: bool) -> (u32, u32) {
+        if self.is_type_parameter(ty) {
+            return (ty, ty);
+        }
         if ty == TY_UNKNOWN {
             let yes = if typeof_test && target == TY_NULL { TY_UNKNOWN }
                 else if loose && (target == TY_NULL || target == TY_UNDEFINED) {
@@ -1205,7 +1241,7 @@ impl<'a> Checker<'a> {
             let mut i = start;
             while i < end {
                 let arm = self.union_arms[i];
-                if self.guard_arm_matches(arm, target, loose, typeof_test) {
+                if self.is_type_parameter(arm) || self.guard_arm_matches(arm, target, loose, typeof_test) {
                     self.push_union_arm(arm);
                 }
                 i += 1;
@@ -1213,15 +1249,11 @@ impl<'a> Checker<'a> {
             if self.union_scratch.len() == scratch {
                 return (TY_NEVER, ty);
             }
-            if self.union_scratch.len() - scratch == end - start {
-                self.union_scratch.truncate(scratch);
-                return (ty, TY_NEVER);
-            }
             let yes = self.finish_union(scratch);
             let mut i = start;
             while i < end {
                 let arm = self.union_arms[i];
-                if !self.guard_arm_matches(arm, target, loose, typeof_test) {
+                if self.is_type_parameter(arm) || !self.guard_arm_matches(arm, target, loose, typeof_test) {
                     self.push_union_arm(arm);
                 }
                 i += 1;
@@ -1370,6 +1402,12 @@ impl<'a> Checker<'a> {
     fn is_struct_array(&self, ty: u32) -> bool {
         ty >= TY_STRUCT_BASE
             && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_ARRAY
+    }
+
+    #[inline]
+    fn is_type_parameter(&self, ty: u32) -> bool {
+        ty >= TY_STRUCT_BASE
+            && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_TYPE_PARAMETER
     }
 
     #[inline]
@@ -1562,7 +1600,8 @@ impl<'a> Checker<'a> {
             }
             return false;
         }
-        self.is_assignable(a, b) || self.is_assignable(b, a)
+        self.is_type_parameter(a) || self.is_type_parameter(b)
+            || self.is_assignable(a, b) || self.is_assignable(b, a)
     }
 
     #[inline]
@@ -1976,7 +2015,7 @@ impl<'a> Checker<'a> {
         if sa.kind != sb.kind {
             return false;
         }
-        if sa.kind == STRUCT_LITERAL {
+        if sa.kind == STRUCT_LITERAL || sa.kind == STRUCT_TYPE_PARAMETER {
             return false;
         }
         if sa.kind == STRUCT_ARRAY {
@@ -2103,6 +2142,9 @@ impl<'a> Checker<'a> {
         let literal_base = self.literal_base(source);
         if literal_base != source && target == literal_base {
             return true;
+        }
+        if self.is_type_parameter(target) || self.is_type_parameter(source) {
+            return false;
         }
         if source == TY_EMPTY_ARRAY && self.is_struct_array(target) {
             return true;
@@ -2235,7 +2277,7 @@ impl<'a> Checker<'a> {
         let mut count = 0u32;
         if sym.first_decl != NONE {
             let k = self.ast.node(sym.first_decl).kind;
-            if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION {
+            if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION && k != NODE_TYPE_PARAMETER {
                 count += 1;
             }
         }
@@ -2243,7 +2285,7 @@ impl<'a> Checker<'a> {
         while link != NONE {
             let d_id = self.bound.extra_decls[link as usize].node_id;
             let k = self.ast.node(d_id).kind;
-            if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION {
+            if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION && k != NODE_TYPE_PARAMETER {
                 count += 1;
                 if count > 1 {
                     return true;
@@ -2342,6 +2384,207 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn skip_type_parameters(&self, mut node: u32) -> (u32, u32) {
+        let mut count = 0u32;
+        while node != NONE && self.ast.node(node).kind == NODE_TYPE_PARAMETER {
+            count += 1;
+            node = self.ast.node(node).next_sibling;
+        }
+        (node, count)
+    }
+
+    fn bind_type_arguments(&mut self, mut param: u32, mut arg: u32, count: u32) -> Result<(), CheckError> {
+        let mut i = 0u32;
+        while i < count {
+            let sym = self.bound.decl_symbols[param as usize];
+            let parameter = self.resolve_type_symbol(sym)?;
+            let argument = if arg == NONE {
+                TY_UNRESOLVED
+            } else {
+                let ty = self.resolve_type_node(arg)?;
+                arg = self.ast.node(arg).next_sibling;
+                ty
+            };
+            self.bindings.push(TypeBinding { parameter, argument });
+            param = self.ast.node(param).next_sibling;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn lookup_instance(&self, symbol: u32, start: usize, hash: u32) -> Option<u32> {
+        if self.instance_slots.is_empty() {
+            return None;
+        }
+        let mask = self.instance_slots.len() - 1;
+        let mut i = (hash as usize) & mask;
+        while self.instance_slots[i] != NONE {
+            let entry = self.instances[self.instance_slots[i] as usize];
+            if entry.hash == hash && entry.symbol == symbol
+                && entry.args_count as usize == self.bindings.len() - start
+            {
+                let mut j = 0usize;
+                while j < entry.args_count as usize
+                    && self.instance_args[entry.args_start as usize + j] == self.bindings[start + j].argument
+                {
+                    j += 1;
+                }
+                if j == entry.args_count as usize {
+                    return Some(entry.result);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+        None
+    }
+
+    fn cache_instance(&mut self, symbol: u32, start: usize, hash: u32, result: u32) {
+        if self.instances.len() >= MAX_GENERIC_CACHE {
+            return;
+        }
+        if self.instances.len() * 2 >= self.instance_slots.len() {
+            let cap = if self.instance_slots.is_empty() { 16 } else { self.instance_slots.len() * 2 };
+            let mut slots = vec![NONE; cap];
+            let mut i = 0usize;
+            while i < self.instances.len() {
+                let mut slot = (self.instances[i].hash as usize) & (cap - 1);
+                while slots[slot] != NONE {
+                    slot = (slot + 1) & (cap - 1);
+                }
+                slots[slot] = i as u32;
+                i += 1;
+            }
+            self.instance_slots = slots;
+        }
+        let args_start = self.instance_args.len() as u32;
+        let mut i = start;
+        while i < self.bindings.len() {
+            self.instance_args.push(self.bindings[i].argument);
+            i += 1;
+        }
+        let mask = self.instance_slots.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.instance_slots[slot] != NONE {
+            slot = (slot + 1) & mask;
+        }
+        self.instance_slots[slot] = self.instances.len() as u32;
+        self.instances.push(GenericInstance {
+            symbol,
+            args_start,
+            args_count: (self.bindings.len() - start) as u32,
+            result,
+            hash,
+        });
+    }
+
+    fn substitute_type(&mut self, ty: u32, start: usize, pos: u32, depth: u32) -> Result<u32, CheckError> {
+        if ty < TY_STRUCT_BASE {
+            return Ok(ty);
+        }
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "generic substitution depth exceeded" });
+        }
+        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        if slot.kind == STRUCT_TYPE_PARAMETER {
+            let mut i = start;
+            while i < self.bindings.len() {
+                let binding = self.bindings[i];
+                if binding.parameter == ty {
+                    return Ok(binding.argument);
+                }
+                i += 1;
+            }
+            return Ok(ty);
+        }
+        if slot.kind == STRUCT_ARRAY {
+            let elem = self.substitute_type(slot.prop_start, start, pos, depth + 1)?;
+            return Ok(if elem == slot.prop_start { ty } else { self.get_or_create_array_type(elem) });
+        }
+        if slot.kind == STRUCT_UNION {
+            let scratch = self.union_scratch.len();
+            let mut i = 0u32;
+            while i < slot.prop_count {
+                let arm = self.union_arms[(slot.prop_start + i) as usize];
+                let actual = self.substitute_type(arm, start, pos, depth + 1)?;
+                self.push_union_arm(actual);
+                i += 1;
+            }
+            return Ok(self.finish_union(scratch));
+        }
+        if slot.kind == STRUCT_OBJECT {
+            let scratch = self.prop_scratch.len();
+            let mut changed = false;
+            let mut i = 0u32;
+            while i < slot.prop_count {
+                let mut p = self.props[(slot.prop_start + i) as usize];
+                let actual = self.substitute_type(p.ty, start, pos, depth + 1)?;
+                changed |= actual != p.ty;
+                p.ty = actual;
+                self.prop_scratch.push(p);
+                i += 1;
+            }
+            if changed {
+                let result = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+                self.finalize_object_props(result, scratch);
+                return Ok(result);
+            }
+            self.prop_scratch.truncate(scratch);
+        }
+        Ok(ty)
+    }
+
+    fn resolve_type_reference(&mut self, symbol: u32, mut arg: u32, pos: u32) -> Result<u32, CheckError> {
+        let decl = self.bound.symbols[symbol as usize].type_decl;
+        let first = self.ast.node(self.ast.node(decl).first_child).next_sibling;
+        if arg == NONE && (first == NONE || self.ast.node(first).kind != NODE_TYPE_PARAMETER) {
+            return self.resolve_type_symbol(symbol);
+        }
+        let (_, count) = self.skip_type_parameters(first);
+        let first_arg = arg;
+        let mut supplied = 0u32;
+        while arg != NONE {
+            supplied += 1;
+            arg = self.ast.node(arg).next_sibling;
+        }
+        if count == 0 || count != supplied {
+            self.error_at(pos, if count == 0 { DIAG_TYPE_NOT_GENERIC } else { DIAG_GENERIC_TYPE_ARITY });
+            return Ok(TY_ERROR);
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "generic reference depth exceeded" });
+        }
+        let template = self.resolve_type_symbol(symbol)?;
+        let start = self.bindings.len();
+        self.struct_depth += 1;
+        self.bind_type_arguments(first, first_arg, count)?;
+        self.struct_depth -= 1;
+        let mut hash = (symbol ^ 0x811c9dc5).wrapping_mul(0x01000193);
+        let mut identity = true;
+        let mut i = start;
+        while i < self.bindings.len() {
+            let b = self.bindings[i];
+            identity &= b.parameter == b.argument;
+            hash = (hash ^ b.argument).wrapping_mul(0x01000193);
+            i += 1;
+        }
+        let result = if identity || template == TY_ERROR {
+            template
+        } else if let Some(ty) = self.lookup_instance(symbol, start, hash) {
+            ty
+        } else {
+            if (self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE) != 0
+                && (self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED) == 0
+            {
+                return Err(CheckError { pos, reason: "recursive generic interface specialization" });
+            }
+            let result = self.substitute_type(template, start, pos, 0)?;
+            self.cache_instance(symbol, start, hash, result);
+            result
+        };
+        self.bindings.truncate(start);
+        Ok(result)
+    }
+
     fn resolve_type_node(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
@@ -2398,12 +2641,6 @@ impl<'a> Checker<'a> {
             self.struct_depth -= 1;
             return Ok(self.finish_union(start));
         }
-        if k == NODE_TYPE_PARAMETER {
-            return Err(CheckError {
-                pos: self.ast.first_token_start(id),
-                reason: "generic type parameter",
-            });
-        }
         if k == parser::NODE_TYPE_REFERENCE {
             let name_id = n.first_child;
             if name_id == NONE {
@@ -2413,18 +2650,12 @@ impl<'a> Checker<'a> {
                 });
             }
             let name_node = *self.ast.node(name_id);
-            if name_node.next_sibling != NONE {
-                return Err(CheckError {
-                    pos: self.ast.first_token_start(name_node.next_sibling),
-                    reason: "type arguments",
-                });
-            }
             let name_bytes = &self.bytes[name_node.data as usize..name_node.end as usize];
             if self.current_scope != NONE {
                 if let Some(sym_id) =
                     self.bound.resolve_type(self.bytes, self.current_scope, name_bytes)
                 {
-                    return self.resolve_type_symbol(sym_id);
+                    return self.resolve_type_reference(sym_id, name_node.next_sibling, name_node.data);
                 }
                 if self
                     .bound
@@ -2714,6 +2945,14 @@ impl<'a> Checker<'a> {
             });
         }
         let bflags = self.bound.symbols[base_sym_id as usize].flags;
+        let decl = self.bound.symbols[base_sym_id as usize].type_decl;
+        if decl != NONE {
+            let first = self.ast.node(self.ast.node(decl).first_child).next_sibling;
+            if first != NONE && self.ast.node(first).kind == NODE_TYPE_PARAMETER {
+                self.error_at(base_name_pos, DIAG_GENERIC_TYPE_ARITY);
+                return Ok(TY_ERROR);
+            }
+        }
         if (bflags & SYMBOL_TYPE_ALIAS) != 0 {
             // Check alias-chain guard to avoid infinite loops on `type A = B; type B = A;`.
             let mut gi = guard_start;
@@ -2746,6 +2985,14 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let tnn = *self.ast.node(target_name_id);
+                if tnn.next_sibling != NONE {
+                    let ty = self.resolve_type_symbol(base_sym_id)?;
+                    if ty == TY_ERROR || self.is_struct_object(ty) {
+                        return Ok(ty);
+                    }
+                    self.error_at(base_name_pos, DIAG_EXTENDS_NON_OBJECT);
+                    return Ok(TY_ERROR);
+                }
                 let tname_bytes = &self.bytes[tnn.data as usize..tnn.end as usize];
                 let alias_scope = self.bound.symbols[base_sym_id as usize].scope_id;
                 if let Some(next_sym) =
@@ -2802,7 +3049,7 @@ impl<'a> Checker<'a> {
         emit_diags: bool,
     ) -> Result<(), CheckError> {
         let name_id = self.ast.node(decl_id).first_child;
-        let mut member = self.ast.node(name_id).next_sibling;
+        let (mut member, _) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
         let mut saw_prop = false;
         while member != NONE {
             let mn = *self.ast.node(member);
@@ -2813,10 +3060,9 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if mn.kind != NODE_PROPERTY_SIGNATURE {
-                let reason = if mn.kind == NODE_TYPE_PARAMETER { "generic interface" } else { "interface member" };
                 return Err(CheckError {
                     pos: self.ast.first_token_start(member),
-                    reason,
+                    reason: "interface member",
                 });
             }
             saw_prop = true;
@@ -2902,7 +3148,9 @@ impl<'a> Checker<'a> {
                 reason: "type nesting depth exceeded",
             });
         }
-        let owner_scope = self.bound.symbols[sym_id as usize].scope_id;
+        let symbol = &self.bound.symbols[sym_id as usize];
+        let param_scope = self.node_scope[symbol.type_decl as usize];
+        let owner_scope = if param_scope == NONE { symbol.scope_id } else { param_scope };
         let save_scope = self.current_scope;
         self.current_scope = owner_scope;
 
@@ -2929,7 +3177,13 @@ impl<'a> Checker<'a> {
         while di < decls.len() {
             let d_id = decls[di];
             let name_id = self.ast.node(d_id).first_child;
-            let first_after_name = self.ast.node(name_id).next_sibling;
+            let (first_after_name, count) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
+            if count != 0 && decls.len() != 1 {
+                return Err(CheckError {
+                    pos: self.ast.node(name_id).data,
+                    reason: "merged generic interfaces",
+                });
+            }
             if first_after_name != NONE && self.ast.node(first_after_name).kind == NODE_HERITAGE_CLAUSE {
                 if !has_heritage {
                     heritage_name_pos = self.ast.node(name_id).data;
@@ -3111,9 +3365,15 @@ impl<'a> Checker<'a> {
             return Ok(TY_ERROR);
         }
         let flags = self.bound.symbols[sym_id as usize].flags;
+        if (flags & SYMBOL_TYPE_PARAMETER) != 0 {
+            let ty = self.alloc_struct_slot(STRUCT_TYPE_PARAMETER, sym_id);
+            self.type_sym_types[sym_id as usize] = ty;
+            return Ok(ty);
+        }
         let owner_scope = self.bound.symbols[sym_id as usize].scope_id;
         let save_scope = self.current_scope;
-        self.current_scope = owner_scope;
+        let param_scope = self.node_scope[type_decl as usize];
+        self.current_scope = if param_scope == NONE { owner_scope } else { param_scope };
 
         if (flags & SYMBOL_INTERFACE) != 0 {
             let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, sym_id);
@@ -3141,7 +3401,7 @@ impl<'a> Checker<'a> {
 
         if (flags & SYMBOL_TYPE_ALIAS) != 0 {
             let name_id = self.ast.node(type_decl).first_child;
-            let mut rhs_id = self.ast.node(name_id).next_sibling;
+            let (mut rhs_id, _) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
             while rhs_id != NONE && self.ast.node(rhs_id).kind == NODE_PARENTHESIZED_TYPE {
                 rhs_id = self.ast.node(rhs_id).first_child;
             }
@@ -3312,13 +3572,7 @@ impl<'a> Checker<'a> {
                 }
                 let param_start = self.params.len() as u32;
                 let mut param_count = 0u32;
-                let mut cur = self.ast.node(name_id).next_sibling;
-                if cur != NONE && self.ast.node(cur).kind == NODE_TYPE_PARAMETER {
-                    return Err(CheckError {
-                        pos: self.ast.first_token_start(cur),
-                        reason: "generic function",
-                    });
-                }
+                let (mut cur, type_param_count) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
                 while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
                     let pname_id = self.ast.node(cur).first_child;
                     let ppos = self.ast.node(pname_id).data;
@@ -3369,6 +3623,7 @@ impl<'a> Checker<'a> {
                     body_id: cur,
                     param_start,
                     param_count,
+                    type_param_count,
                     ret_type_node,
                     ret_ty,
                     body_checked: false,
@@ -3572,7 +3827,17 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_call(&mut self, call_id: u32, callee_id: u32, first_arg: u32) -> Result<u32, CheckError> {
+    fn check_call(&mut self, call_id: u32, context: u32) -> Result<u32, CheckError> {
+        let call = self.ast.node(call_id);
+        let callee_id = call.first_child;
+        let type_arg_count = call.data;
+        let first_type_arg = self.ast.node(callee_id).next_sibling;
+        let mut first_arg = first_type_arg;
+        let mut type_arg = 0u32;
+        while type_arg < type_arg_count {
+            first_arg = self.ast.node(first_arg).next_sibling;
+            type_arg += 1;
+        }
         let is_paren_callee = self.ast.node(callee_id).kind == NODE_PARENTHESIZED_EXPRESSION;
         let outer_callee_pos = self.ast.first_token_start(callee_id);
         let inner_callee_id = unwrap_parens(self.ast, callee_id);
@@ -3660,20 +3925,34 @@ impl<'a> Checker<'a> {
                 cur = self.ast.node(cur).next_sibling;
             }
             let arg_count = self.arg_nodes_buf.len() - node_buf_start;
-            if arg_count != expected_count {
+            let generic_count = self.functions[fn_id as usize].type_param_count;
+            let valid_type_count = type_arg_count == 0 || type_arg_count == generic_count;
+            if !valid_type_count {
+                self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
+            }
+            if arg_count != expected_count || !valid_type_count {
                 let mut j = 0usize;
                 while j < arg_count {
                     let arg_id = self.arg_nodes_buf[node_buf_start + j];
                     self.check_expr(arg_id)?;
                     j += 1;
                 }
-                if arg_count < expected_count {
-                    self.error_at(callee_pos, DIAG_WRONG_ARG_COUNT);
-                } else {
-                    let extra_id = self.arg_nodes_buf[node_buf_start + expected_count];
-                    let extra_pos = self.ast.first_token_start(extra_id);
-                    self.error_at(extra_pos, DIAG_WRONG_ARG_COUNT);
+                if valid_type_count {
+                    let pos = if arg_count < expected_count {
+                        callee_pos
+                    } else {
+                        self.ast.first_token_start(self.arg_nodes_buf[node_buf_start + expected_count])
+                    };
+                    self.error_at(pos, DIAG_WRONG_ARG_COUNT);
                 }
+            } else if generic_count != 0 {
+                let call_ty = self.check_generic_call(
+                    fn_id as usize, node_buf_start, first_type_arg, type_arg_count,
+                    context, callee_pos, is_direct_self,
+                )?;
+                self.arg_nodes_buf.truncate(node_buf_start);
+                self.direct_self_call = save_direct_self;
+                return Ok(call_ty);
             } else {
                 let pstart = self.functions[fn_id as usize].param_start as usize;
                 let mut j = 0usize;
@@ -3709,12 +3988,17 @@ impl<'a> Checker<'a> {
                 }
             }
             self.arg_nodes_buf.truncate(node_buf_start);
-            if is_direct_self && fn_id == self.current_fn_id {
+            if !valid_type_count || (generic_count != 0 && arg_count != expected_count) {
+                TY_ERROR
+            } else if is_direct_self && fn_id == self.current_fn_id {
                 TY_NEVER
             } else {
                 self.get_return_type_of_fn(fn_id as usize)?
             }
         } else if callee_ty == TY_IS_ERROR {
+            if type_arg_count != 0 {
+                self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
+            }
             let args_start = self.args_buf.len();
             let mut cur = first_arg;
             while cur != NONE {
@@ -3733,6 +4017,9 @@ impl<'a> Checker<'a> {
             self.args_buf.truncate(args_start);
             TY_BOOLEAN
         } else {
+            if type_arg_count != 0 && callee_ty == TY_ANY {
+                self.error_at(callee_pos, DIAG_UNTYPED_CALL_TYPE_ARGS);
+            }
             let mut cur = first_arg;
             while cur != NONE {
                 self.check_expr(cur)?;
@@ -3745,6 +4032,196 @@ impl<'a> Checker<'a> {
             }
         };
         self.direct_self_call = save_direct_self;
+        Ok(result)
+    }
+
+    fn matching_binding(&self, parameter: u32, start: usize) -> Option<usize> {
+        let mut i = start;
+        while i < self.bindings.len() {
+            if self.bindings[i].parameter == parameter {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn infer_type_argument(&mut self, pattern: u32, actual: u32, start: usize, depth: u32, merge: bool) {
+        if pattern < TY_STRUCT_BASE || actual == TY_ERROR || depth >= MAX_STRUCT_DEPTH {
+            return;
+        }
+        if self.is_type_parameter(pattern) {
+            if let Some(i) = self.matching_binding(pattern, start) {
+                let old = self.bindings[i].argument;
+                if old == TY_UNRESOLVED {
+                    self.bindings[i].argument = actual;
+                } else if merge && old != actual && self.literal_base(old) == self.literal_base(actual) {
+                    self.bindings[i].argument = self.union_of(old, actual);
+                }
+            }
+            return;
+        }
+        if self.is_struct_array(pattern) {
+            if self.is_struct_array(actual) || actual == TY_EMPTY_ARRAY {
+                let elem = if actual == TY_EMPTY_ARRAY { TY_NEVER } else { self.array_elem_type(actual) };
+                self.infer_type_argument(self.array_elem_type(pattern), elem, start, depth + 1, merge);
+            }
+            return;
+        }
+        if let Some((from, end)) = self.union_range(pattern) {
+            let mut variable = NONE;
+            let mut i = from;
+            while i < end {
+                let arm = self.union_arms[i];
+                i += 1;
+                if self.is_type_parameter(arm) && self.matching_binding(arm, start).is_some() {
+                    if variable == NONE {
+                        variable = arm;
+                    } else {
+                        // Multiple unconstrained candidates in one union have no unique inference.
+                        variable = TY_UNRESOLVED;
+                    }
+                } else if self.is_assignable(arm, actual) {
+                    return;
+                }
+            }
+            if variable != NONE && variable != TY_UNRESOLVED {
+                if let Some((actual_start, actual_end)) = self.union_range(actual) {
+                    let scratch = self.union_scratch.len();
+                    let mut j = actual_start;
+                    while j < actual_end {
+                        let candidate = self.union_arms[j];
+                        let mut covered = false;
+                        let mut k = from;
+                        while k < end {
+                            let arm = self.union_arms[k];
+                            if arm != variable && self.is_assignable(arm, candidate) {
+                                covered = true;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if !covered {
+                            self.push_union_arm(candidate);
+                        }
+                        j += 1;
+                    }
+                    let candidate = self.finish_union(scratch);
+                    if candidate != TY_NEVER {
+                        self.infer_type_argument(variable, candidate, start, depth + 1, merge);
+                    }
+                } else {
+                    self.infer_type_argument(variable, actual, start, depth + 1, merge);
+                }
+            } else {
+                let mut i = from;
+                while i < end {
+                    let arm = self.union_arms[i];
+                    if !self.is_type_parameter(arm) {
+                        self.infer_type_argument(arm, actual, start, depth + 1, merge);
+                    }
+                    i += 1;
+                }
+            }
+            return;
+        }
+        if self.is_struct_object(pattern) {
+            let slot = self.struct_types[(pattern - TY_STRUCT_BASE) as usize];
+            let mut i = 0u32;
+            while i < slot.prop_count {
+                let p = self.props[(slot.prop_start + i) as usize];
+                let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+                if let Some(ty) = self.read_property(actual, name, p.hash) {
+                    self.infer_type_argument(p.ty, ty, start, depth + 1, merge);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    fn check_generic_call(
+        &mut self,
+        fn_id: usize,
+        nodes: usize,
+        first_type_arg: u32,
+        type_arg_count: u32,
+        context: u32,
+        pos: u32,
+        direct_self: bool,
+    ) -> Result<u32, CheckError> {
+        let param_start = self.functions[fn_id].param_start as usize;
+        let param_count = self.functions[fn_id].param_count as usize;
+        let first_param = self.ast.node(self.functions[fn_id].name_node).next_sibling;
+        let type_param_count = self.functions[fn_id].type_param_count;
+        let ret = if direct_self && fn_id as u32 == self.current_fn_id {
+            TY_NEVER
+        } else {
+            self.get_return_type_of_fn(fn_id)?
+        };
+        let start = self.bindings.len();
+        let raw_start = self.args_buf.len();
+        self.bind_type_arguments(first_param, if type_arg_count == 0 { NONE } else { first_type_arg }, type_param_count)?;
+        if type_arg_count == 0 {
+            let mut i = 0usize;
+            while i < param_count {
+                let arg = self.arg_nodes_buf[nodes + i];
+                let pattern = self.params[param_start + i].ty;
+                let value = self.check_expr(arg)?;
+                let inner = unwrap_parens(self.ast, arg);
+                let k = self.ast.node(inner).kind;
+                let inferred = if self.is_type_parameter(pattern) && ret == pattern && (
+                    k == Kind::StringLiteral as u16 || k == Kind::NumericLiteral as u16
+                        || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16
+                ) {
+                    match self.intern_literal(inner) {
+                        Ok(literal) => literal,
+                        Err(_) => value,
+                    }
+                } else {
+                    value
+                };
+                self.args_buf.push((value, inferred));
+                self.infer_type_argument(pattern, inferred, start, 0, true);
+                i += 1;
+            }
+            if context != TY_UNRESOLVED {
+                self.infer_type_argument(ret, context, start, 0, false);
+            }
+            let mut i = start;
+            while i < self.bindings.len() {
+                if self.bindings[i].argument == TY_UNRESOLVED {
+                    self.bindings[i].argument = TY_UNKNOWN;
+                }
+                i += 1;
+            }
+        }
+        let mut i = 0usize;
+        while i < param_count {
+            let arg = self.arg_nodes_buf[nodes + i];
+            let arg_pos = self.ast.first_token_start(arg);
+            let want = self.substitute_type(self.params[param_start + i].ty, start, arg_pos, 0)?;
+            let before = self.diagnostics.len();
+            if type_arg_count != 0 {
+                self.check_expr_assignable_to(arg, want, arg_pos, DIAG_ARG_NOT_ASSIGNABLE)?;
+            } else {
+                let (raw, inferred) = self.args_buf[raw_start + i];
+                let inner = self.ast.node(unwrap_parens(self.ast, arg)).kind;
+                if (inner == NODE_OBJECT_LITERAL_EXPRESSION || inner == NODE_ARRAY_LITERAL_EXPRESSION)
+                    && want != raw && want >= TY_STRUCT_BASE
+                {
+                    self.check_expr_assignable_to(arg, want, arg_pos, DIAG_ARG_NOT_ASSIGNABLE)?;
+                } else {
+                    self.check_assignable(arg_pos, want, inferred, DIAG_ARG_NOT_ASSIGNABLE);
+                }
+            }
+            if self.diagnostics.len() != before {
+                break;
+            }
+            i += 1;
+        }
+        let result = self.substitute_type(ret, start, pos, 0)?;
+        self.args_buf.truncate(raw_start);
+        self.bindings.truncate(start);
         Ok(result)
     }
 
@@ -4081,7 +4558,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let got = self.check_expr(expr_id)?;
+        let got = if ik == NODE_CALL_EXPRESSION {
+            self.check_call(inner_id, target)?
+        } else {
+            self.check_expr(expr_id)?
+        };
         let got = self.contextual_literal(expr_id, got, target)?;
         self.check_assignable(diag_pos, target, got, fallback_code);
         Ok(got)
@@ -4443,15 +4924,7 @@ impl<'a> Checker<'a> {
             return Ok(ty);
         }
         if k == NODE_CALL_EXPRESSION {
-            let callee = n.first_child;
-            let first_arg = self.ast.node(callee).next_sibling;
-            if n.data != 0 {
-                return Err(CheckError {
-                    pos: self.ast.first_token_start(first_arg),
-                    reason: "call type arguments",
-                });
-            }
-            return self.check_call(id, callee, first_arg);
+            return self.check_call(id, TY_UNRESOLVED);
         }
         if k == NODE_TYPEOF_EXPRESSION {
             let operand = unwrap_parens(self.ast, n.first_child);

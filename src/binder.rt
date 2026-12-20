@@ -18,7 +18,7 @@
 
 use crate::parser::{
     Ast, NODE_BLOCK, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT,
-    NODE_INTERFACE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION,
+    NODE_INTERFACE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
 
@@ -38,6 +38,7 @@ pub const SYMBOL_OBJECT_LITERAL: u32 = 1 << 12;
 pub const SYMBOL_METHOD: u32 = 1 << 13;
 pub const SYMBOL_GET_ACCESSOR: u32 = 1 << 15;
 pub const SYMBOL_SET_ACCESSOR: u32 = 1 << 16;
+pub const SYMBOL_TYPE_PARAMETER: u32 = 1 << 18;
 pub const SYMBOL_TYPE_ALIAS: u32 = 1 << 19;
 
 pub const SYMBOL_VALUE: u32 = SYMBOL_FUNCTION_SCOPED_VARIABLE
@@ -54,7 +55,7 @@ pub const SYMBOL_VALUE: u32 = SYMBOL_FUNCTION_SCOPED_VARIABLE
     | SYMBOL_GET_ACCESSOR
     | SYMBOL_SET_ACCESSOR;
 
-pub const SYMBOL_TYPE: u32 = SYMBOL_INTERFACE | SYMBOL_TYPE_ALIAS;
+pub const SYMBOL_TYPE: u32 = SYMBOL_INTERFACE | SYMBOL_TYPE_ALIAS | SYMBOL_TYPE_PARAMETER;
 
 pub const SYMBOL_FUNCTION_SCOPED_VARIABLE_EXCLUDES: u32 =
     SYMBOL_VALUE & !SYMBOL_FUNCTION_SCOPED_VARIABLE;
@@ -868,7 +869,9 @@ impl<'a> Binder<'a> {
         let mut body_id = NONE;
         while child != NONE {
             let cn = self.ast.node(child);
-            if cn.kind == NODE_PARAMETER {
+            if cn.kind == NODE_TYPE_PARAMETER {
+                self.declare_symbol(fn_scope, child, SYMBOL_TYPE_PARAMETER, SYMBOL_TYPE);
+            } else if cn.kind == NODE_PARAMETER {
                 let pname = self.ast.node(cn.first_child);
                 if pname.end - pname.data == 4 || pname.end - pname.data == 9 {
                     self.check_strict_mode_eval_or_arguments(pname.data, pname.end);
@@ -985,6 +988,7 @@ impl<'a> Binder<'a> {
                 SYMBOL_INTERFACE,
                 SYMBOL_INTERFACE_EXCLUDES,
             );
+            self.bind_type_parameters(stmt_id);
         } else if n.kind == NODE_TYPE_ALIAS_DECLARATION {
             self.declare_symbol(
                 self.block_scope_container,
@@ -992,6 +996,7 @@ impl<'a> Binder<'a> {
                 SYMBOL_TYPE_ALIAS,
                 SYMBOL_TYPE_ALIAS_EXCLUDES,
             );
+            self.bind_type_parameters(stmt_id);
         } else if n.kind == NODE_BLOCK {
             self.bind_nested_block(stmt_id);
         } else if n.kind == NODE_IF_STATEMENT {
@@ -1003,6 +1008,19 @@ impl<'a> Binder<'a> {
             }
         } else if n.kind == NODE_FUNCTION_DECLARATION {
             self.bind_function_declaration(stmt_id);
+        }
+    }
+
+    fn bind_type_parameters(&mut self, decl: u32) {
+        let name = self.ast.node(decl).first_child;
+        let mut param = self.ast.node(name).next_sibling;
+        if param == NONE || self.ast.node(param).kind != NODE_TYPE_PARAMETER {
+            return;
+        }
+        let scope = self.push_scope(decl, self.block_scope_container);
+        while param != NONE && self.ast.node(param).kind == NODE_TYPE_PARAMETER {
+            self.declare_symbol(scope, param, SYMBOL_TYPE_PARAMETER, SYMBOL_TYPE);
+            param = self.ast.node(param).next_sibling;
         }
     }
 
