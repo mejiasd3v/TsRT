@@ -174,9 +174,59 @@ Use `./bench/build-tsrs-emitter.sh --fetch` on a fresh checkout to prefetch
 locked dependencies and build the upstream reference driver (`build/tsrs-emit`;
 plain `./bench/build-tsrs-emitter.sh` runs offline thereafter). See
 [bench/EMITTER.md](bench/EMITTER.md) for the emitter differential harness,
-corpus, and measurements, and [tests/README.md](tests/README.md) for the sparse
+corpus, and measurements, `bench/STRUCTURAL.md` (upcoming structural suite
+benchmark results), and [tests/README.md](tests/README.md) for the sparse
 upstream TypeScript 7.1.2 comparison (`tests/conformance.py`). No performance
 conclusions are reported here.
+
+### Pinned TypeScript 7.1.2 conformance snapshots (`215764f` vs `e911fe8`)
+
+These are **bounded, reproducible strict ES2026 comparisons on pinned upstream
+`microsoft/TypeScript` `v7.1.2` (`715a8bf8d11b6ffac48be74167ea8caefa09e7a7`)
+sources** using `tests/differential.py` flags (no JS execution), **not**
+upstream baseline pass rates or overall TypeScript compatibility percentages.
+Measured with a private native Rattle stage5 `-O3` build of `e911fe8`
+(`build/coverage/emitter/integrated/rts-o3`, `sha256=cd21c240f628...`, pinned
+to CPUs 1–2; all prior `215764f` reports preserved):
+
+| Suite | Scanned / Excluded / Eligible | Directive class | `215764f` (`pass` / `unsupported` / diffs) | `e911fe8` (`pass` / `unsupported` / diffs) |
+| --- | --- | --- | --- | --- |
+| `default` | 277 / 161 / 116 | `zero_directives` | 1 / 0 / 0 | 1 / 0 / 0 |
+| `default` | 277 / 161 / 116 | `target_only_retargeted` | 9 / 106 / 0 | 12 / 103 / 0 |
+| `structural` | 68 / 23 / 45 | `zero_directives` | 0 / 0 / 0 | 0 / 0 / 0 |
+| `structural` | 68 / 23 / 45 | `target_only_retargeted` | 0 / 45 / 0 | 3 / 42 / 0 |
+
+Excluded counts are unchanged (`default`: `incompatible_module_syntax`=79,
+`incompatible_strict_false`=48, `incompatible_emit_or_checker_opt`=15,
+`incompatible_other_directive`=12, `incompatible_multifile`=5,
+`incompatible_ref_or_require`=1, `non_ts_tsx`=1; `structural`:
+`incompatible_emit_or_checker_opt`=7, `incompatible_strict_false`=7,
+`incompatible_module_syntax`=5, `incompatible_other_directive`=4). Nearly all
+eligible files carry single-value `@target:` headers retargeted to strict
+ES2026 (`target_only_retargeted`), kept separate from `zero_directives`.
+
+- **Newly passing in `default` (+3, 0 regressions, 0 diffs)**:
+  `scanner/ecmascript5/scannerAdditiveExpression1.ts`,
+  `types/primitives/null/directReferenceToNull.ts`, and
+  `types/primitives/undefined/directReferenceToUndefined.ts`.
+- **Newly passing in `structural` (+3, 0 regressions, 0 diffs)**:
+  `types/objectTypeLiteral/objectTypeLiteralSyntax.ts`,
+  `interfaces/interfaceDeclarations/interfaceThatHidesBaseProperty.ts`, and
+  `interfaces/interfaceDeclarations/interfaceThatHidesBaseProperty2.ts`
+  (`TS2430`).
+- **Diagnostics fix at `e911fe8`**: shorthand object properties `{ x }` now
+  distinguish type-only names (`TS2693`) from missing names (`TS18004`), and
+  same-function early reads of block-scoped `let`/`const` emit
+  `TS2448`/`TS2454` (ordinary reads and shorthand) without false positives
+  across function boundaries.
+- **Still unsupported / known gaps**: direct self-initializer TDZ
+  (`const a = a;`, `const a = { a };`, `let a = a;` where `pos > sym.name_start`
+  does not emit `TS7022`/`TS2448`); heterogeneous array literals (no unions);
+  multi-base/generic/qualified `interface extends`; call, construct, index, and
+  method signatures; optional properties; classes, modules, namespaces,
+  assignments, control flow, spread, destructuring, `undefined`/`null` type
+  annotations in compiler mode, non-ASCII input outside comments, and syntax
+  error recovery (`TS1005`/`TS1070`/`TS1212`/`TS2427`/`TS2457`).
 
 ### Checker CLI (`build/rts --check FILE.ts REPEATS` / `--check-time`)
 
