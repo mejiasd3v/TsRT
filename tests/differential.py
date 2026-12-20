@@ -89,7 +89,7 @@ def main():
                 print("Checked 1 supported array input")
             # Outside the supported grammar, require an explicit failure and no partial JS.
             source = Path(output) / "unsupported.ts"
-            for snippet in ("const xs = [1, ...a];", "function f() { return 1;", "let n: Date = 2;"):
+            for snippet in ("const xs = f(...a);", "function f() { return 1;", "let n: Date = 2;"):
                 source.write_text("const ok = 0;\n" + snippet)
                 result = subprocess.run([args.compiler.resolve(), source], capture_output=True)
                 if (result.returncode != 1 or result.stdout

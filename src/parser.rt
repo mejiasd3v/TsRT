@@ -131,6 +131,8 @@ pub const NODE_FLAG_CONST: u16 = 2;
 // Literal and binding list flags. Binding patterns use only the trailing-comma bit.
 pub const NODE_FLAG_MULTILINE: u16 = 1;
 pub const NODE_FLAG_TRAILING_COMMA: u16 = 2;
+// Set on array literals with a direct SpreadElement child.
+pub const NODE_FLAG_ARRAY_SPREAD: u16 = 4;
 pub const NODE_FLAG_BINDING_ELEMENT_PROPERTY: u16 = 1;
 pub const NODE_FLAG_BINDING_ELEMENT_DEFAULT: u16 = 2;
 
@@ -3786,7 +3788,7 @@ impl<'a> Parser<'a> {
     fn parse_arguments(&mut self, mut last: u32) {
         self.next_token(); // (
         while !self.parse_optional(Kind::CloseParenToken) {
-            let arg = self.parse_array_or_argument_element();
+            let arg = self.parse_array_or_argument_element(Some("spread element"));
             if self.error.is_some() {
                 return;
             }
@@ -3875,7 +3877,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_spread(&mut self, kind: u16, reason: &'static str) -> u32 {
+    fn parse_spread(&mut self, kind: u16, marker: Option<&'static str>) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
         self.next_token();
@@ -3883,13 +3885,15 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        self.require_type_semantics(start, reason);
+        if let Some(reason) = marker {
+            self.require_type_semantics(start, reason);
+        }
         self.alloc_node(kind, 0, pos, self.node_pos(), value, start)
     }
 
-    fn parse_array_or_argument_element(&mut self) -> u32 {
+    fn parse_array_or_argument_element(&mut self, marker: Option<&'static str>) -> u32 {
         if self.token == Kind::DotDotDotToken {
-            return self.parse_spread(NODE_SPREAD_ELEMENT, "spread element");
+            return self.parse_spread(NODE_SPREAD_ELEMENT, marker);
         }
         self.parse_assignment_expression_allow_in()
     }
@@ -3912,9 +3916,12 @@ impl<'a> Parser<'a> {
                 if self.token == Kind::CommaToken {
                     return self.set_error(self.token_start(), "array elision");
                 }
-                let elem = self.parse_array_or_argument_element();
+                let elem = self.parse_array_or_argument_element(None);
                 if self.error.is_some() {
                     return NONE;
+                }
+                if self.nodes[elem as usize].kind == NODE_SPREAD_ELEMENT {
+                    flags |= NODE_FLAG_ARRAY_SPREAD;
                 }
                 self.link_child(&mut first, &mut last, elem);
                 if self.parse_optional(Kind::CloseBracketToken) {
@@ -3986,7 +3993,7 @@ impl<'a> Parser<'a> {
     fn parse_object_literal_element(&mut self) -> u32 {
         let pos = self.node_pos();
         if self.token == Kind::DotDotDotToken {
-            return self.parse_spread(NODE_SPREAD_ASSIGNMENT, "spread property");
+            return self.parse_spread(NODE_SPREAD_ASSIGNMENT, Some("spread property"));
         }
         let start = self.token_start();
         let mut first = NONE;

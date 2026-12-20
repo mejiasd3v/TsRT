@@ -37,13 +37,13 @@ use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BINDING_ELEMENT, NODE_BLOCK,
     NODE_BREAK_STATEMENT, NODE_CALL_EXPRESSION, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION, NODE_DEFAULT_CLAUSE,
     NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
-    NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
+    NODE_EXPRESSION_STATEMENT, NODE_FLAG_ARRAY_SPREAD, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
     NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INDEXED_ACCESS_TYPE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
     NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
     NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
-    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
+    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SPREAD_ELEMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
     NODE_TEMPLATE_EXPRESSION,
     NODE_THIS_TYPE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
@@ -9795,13 +9795,20 @@ impl<'a> Checker<'a> {
     }
 
     fn check_array_literal(&mut self, arr_id: u32, elem_context: u32) -> Result<u32, CheckError> {
-        let mut elem = self.ast.node(arr_id).first_child;
+        let array = self.ast.node(arr_id);
+        let mut elem = array.first_child;
         if elem == NONE {
             return Ok(TY_EMPTY_ARRAY);
         }
+        let has_spread = array.flags & NODE_FLAG_ARRAY_SPREAD != 0;
+        if has_spread && elem_context != TY_UNRESOLVED {
+            return Err(self.array_spread_limit(arr_id, "spread in an array union or numeric index context"));
+        }
         let mut elem_ty = TY_NEVER;
         while elem != NONE {
-            let next_ty = if elem_context == TY_UNRESOLVED {
+            let next_ty = if has_spread && self.ast.node(elem).kind == NODE_SPREAD_ELEMENT {
+                self.check_array_spread_element(elem)?.0
+            } else if elem_context == TY_UNRESOLVED {
                 self.check_expr(elem)?
             } else {
                 let pos = self.ast.first_token_start(elem);
@@ -9817,7 +9824,12 @@ impl<'a> Checker<'a> {
         &mut self,
         arr_id: u32,
         target_arr: u32,
+        diag_pos: u32,
+        fallback_code: u32,
     ) -> Result<u32, CheckError> {
+        if self.ast.node(arr_id).flags & NODE_FLAG_ARRAY_SPREAD != 0 {
+            return self.check_spread_array_against(arr_id, target_arr, diag_pos, fallback_code);
+        }
         let elem_target = self.array_elem_type(target_arr);
         let mut elem = self.ast.node(arr_id).first_child;
         while elem != NONE {
@@ -9826,6 +9838,90 @@ impl<'a> Checker<'a> {
             elem = self.ast.node(elem).next_sibling;
         }
         Ok(target_arr)
+    }
+
+    // The second result records operands whose fixed positions can affect
+    // TypeScript's error locations in a contextual array literal.
+    fn check_array_spread_element(&mut self, spread: u32) -> Result<(u32, bool), CheckError> {
+        let operand = self.ast.node(spread).first_child;
+        let inner = self.ast.node(unwrap_parens(self.ast, operand));
+        let literal = inner.kind == NODE_ARRAY_LITERAL_EXPRESSION;
+        if literal && inner.first_child == NONE {
+            return Ok((TY_NEVER, false));
+        }
+        let ty = self.check_expr(operand)?;
+        let pos = self.ast.first_token_start(operand);
+        let fixed_positions = literal || self.has_tuple_arm(self.effective_constraint(ty));
+        Ok((self.iteration_element(ty, pos, true)?, fixed_positions))
+    }
+
+    fn array_spread_limit(&self, array: u32, reason: &'static str) -> CheckError {
+        let mut elem = self.ast.node(array).first_child;
+        while elem != NONE {
+            let node = self.ast.node(elem);
+            if node.kind == NODE_SPREAD_ELEMENT {
+                return CheckError { pos: node.data, reason };
+            }
+            elem = node.next_sibling;
+        }
+        CheckError { pos: self.ast.first_token_start(array), reason }
+    }
+
+    fn check_spread_array_against(
+        &mut self, array: u32, target: u32, diag_pos: u32, fallback_code: u32,
+    ) -> Result<u32, CheckError> {
+        let first = self.ast.node(array).first_child;
+        let mut elem = first;
+        let mut spread_seen = false;
+        let mut has_value = false;
+        let mut spread_before_value = false;
+        while elem != NONE {
+            let node = self.ast.node(elem);
+            if node.kind == NODE_SPREAD_ELEMENT {
+                spread_seen = true;
+            } else {
+                has_value = true;
+                spread_before_value |= spread_seen;
+            }
+            elem = node.next_sibling;
+        }
+        let before = self.diagnostics.len();
+        let expected = self.array_elem_type(target);
+        let mut inferred = TY_NEVER;
+        let mut fixed_positions = false;
+        let mut mismatch = false;
+        elem = first;
+        while elem != NONE {
+            let node = *self.ast.node(elem);
+            let pos = self.ast.first_token_start(elem);
+            if node.kind == NODE_SPREAD_ELEMENT {
+                let (element_type, fixed) = self.check_array_spread_element(elem)?;
+                fixed_positions |= fixed;
+                if has_value {
+                    let local_before = self.diagnostics.len();
+                    self.check_assignable(pos, expected, element_type, DIAG_NOT_ASSIGNABLE);
+                    mismatch |= self.diagnostics.len() != local_before;
+                } else {
+                    inferred = self.join_inferred(inferred, element_type);
+                }
+            } else {
+                let local_before = self.diagnostics.len();
+                self.check_expr_assignable_to(elem, expected, pos, DIAG_NOT_ASSIGNABLE)?;
+                mismatch |= self.diagnostics.len() != local_before;
+            }
+            elem = node.next_sibling;
+        }
+        if mismatch && (spread_before_value || fixed_positions) {
+            return Err(self.array_spread_limit(array, "spread mismatch with fixed array positions"));
+        }
+        if !has_value && self.diagnostics.len() == before && !self.is_assignable(expected, inferred) {
+            if fixed_positions {
+                return Err(self.array_spread_limit(array, "spread mismatch with fixed array positions"));
+            }
+            let actual = self.get_or_create_array_type(inferred);
+            self.check_assignable(diag_pos, target, actual, fallback_code);
+        }
+        Ok(target)
     }
 
     fn has_tuple_arm(&self, ty: u32) -> bool {
@@ -9887,6 +9983,9 @@ impl<'a> Checker<'a> {
         diag_pos: u32,
         code: u32,
     ) -> Result<u32, CheckError> {
+        if self.ast.node(id).flags & NODE_FLAG_ARRAY_SPREAD != 0 {
+            return Err(self.array_spread_limit(id, "spread in a fixed tuple or tuple-like context"));
+        }
         let first = self.ast.node(id).first_child;
         let mut len = 0usize;
         if self.union_range(target).is_some() {
@@ -9951,7 +10050,7 @@ impl<'a> Checker<'a> {
             return self.check_object_literal_against(inner_id, target, diag_pos, fallback_code, capture_members);
         }
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(target) {
-            return self.check_array_literal_against(inner_id, target);
+            return self.check_array_literal_against(inner_id, target, diag_pos, fallback_code);
         }
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(target) {
             return self.check_tuple_literal(inner_id, target, diag_pos, fallback_code);
@@ -9995,7 +10094,7 @@ impl<'a> Checker<'a> {
                     if ik == NODE_OBJECT_LITERAL_EXPRESSION {
                         return self.check_object_literal_against(inner_id, selected, diag_pos, fallback_code, capture_members);
                     }
-                    return self.check_array_literal_against(inner_id, selected);
+                    return self.check_array_literal_against(inner_id, selected, diag_pos, fallback_code);
                 }
                 if count > 1 && ik == NODE_OBJECT_LITERAL_EXPRESSION {
                     return self.check_object_union_literal(inner_id, target, diag_pos, fallback_code);
@@ -12808,12 +12907,13 @@ impl<'a> Checker<'a> {
             )
     }
 
-    fn iteration_element(&mut self, ty: u32, pos: u32) -> Result<u32, CheckError> {
+    fn iteration_element(&mut self, ty: u32, pos: u32, spread: bool) -> Result<u32, CheckError> {
+        let ty = if spread { self.effective_constraint(ty) } else { ty };
         if let Some((start, end)) = self.union_range(ty) {
             let scratch = self.union_scratch.len();
             for i in start..end {
                 let arm = self.type_list[i];
-                let elem = self.iteration_element(arm, pos)?;
+                let elem = self.iteration_element(arm, pos, spread)?;
                 self.push_union_arm(elem);
             }
             return Ok(self.finish_union(scratch));
@@ -12822,10 +12922,14 @@ impl<'a> Checker<'a> {
             return Ok(ty);
         }
         if self.literal_base(ty) == TY_STRING {
+            if spread {
+                return Err(CheckError { pos, reason: "string iterator in an array spread" });
+            }
             return Ok(TY_STRING);
         }
         if ty == TY_EMPTY_ARRAY {
-            return Err(CheckError { pos, reason: "evolving empty array in for-of" });
+            let reason = if spread { "evolving empty array in spread" } else { "evolving empty array in for-of" };
+            return Err(CheckError { pos, reason });
         }
         if let Some(ty) = self.read_array_element(ty) {
             return Ok(ty);
@@ -12908,9 +13012,9 @@ impl<'a> Checker<'a> {
             TY_NEVER
         } else if source != TY_NULL && source != TY_UNDEFINED && self.report_nullish_operand(rhs, source) {
             let defined = self.without_nullish(source);
-            self.iteration_element(defined, rhs_pos)?
+            self.iteration_element(defined, rhs_pos, false)?
         } else {
-            self.iteration_element(source, rhs_pos)?
+            self.iteration_element(source, rhs_pos, false)?
         };
         if symbol != NONE {
             let ty = if annotation == NONE { actual } else { annotation };
