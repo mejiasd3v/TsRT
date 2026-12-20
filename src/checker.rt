@@ -56,6 +56,7 @@ pub const TAG_UNION: u8 = 12;
 pub const TAG_TYPE_PARAMETER: u8 = 13;
 pub const TAG_TUPLE: u8 = 14;
 pub const TAG_CALLABLE: u8 = 15;
+pub const TAG_SYMBOL: u8 = 16;
 
 // Internal `u32` type IDs: 0..=9 match the public primitive TAG_* values directly.
 const TY_UNRESOLVED: u32 = 0;
@@ -85,7 +86,7 @@ const TY_LABEL_OBJECT: u32 = 22;
 const TY_LABEL_FUNCTION: u32 = 23;
 const TY_LABEL_SYMBOL: u32 = 24;
 const TY_LABEL_BIGINT: u32 = 25;
-const TY_PRIMITIVE_TO_STRING: u32 = 26;
+const TY_SYMBOL: u32 = 26;
 const TY_STRUCT_BASE: u32 = 27;
 
 const STRUCT_OBJECT: u8 = 0;
@@ -95,7 +96,16 @@ const STRUCT_LITERAL: u8 = 3;
 const STRUCT_TYPE_PARAMETER: u8 = 4;
 const STRUCT_TUPLE: u8 = 5;
 const STRUCT_CALLABLE: u8 = 6;
+const STRUCT_BOXED: u8 = 7;
+const STRUCT_OVERLOAD: u8 = 8;
 const METHOD_CALLABLE: u32 = 1 << 31;
+const OPTIONAL_LAST_PARAMETER: u32 = 1 << 30;
+const CALLABLE_TYPE_COUNT_MASK: u32 = !(METHOD_CALLABLE | OPTIONAL_LAST_PARAMETER);
+const BOX_OBJECT: usize = 0;
+const BOX_STRING: usize = 1;
+const BOX_NUMBER: usize = 2;
+const BOX_BOOLEAN: usize = 3;
+const BOX_NAMES: [&[u8]; 4] = [b"Object", b"String", b"Number", b"Boolean"];
 const OPTIONAL_PROP: u32 = 1 << 31;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
@@ -121,6 +131,7 @@ pub const DIAG_TYPE_NOT_GENERIC: u32 = 2315;
 pub const DIAG_NOT_ASSIGNABLE: u32 = 2322;
 pub const DIAG_PROPERTY_MISSING_ON_TYPE: u32 = 2339;
 pub const DIAG_ARG_NOT_ASSIGNABLE: u32 = 2345;
+pub const DIAG_NO_MATCHING_OVERLOAD: u32 = 2769;
 pub const DIAG_UNTYPED_CALL_TYPE_ARGS: u32 = 2347;
 pub const DIAG_NOT_CALLABLE: u32 = 2349;
 pub const DIAG_EXCESS_PROPERTY: u32 = 2353;
@@ -131,6 +142,7 @@ pub const DIAG_COMPARISON_UNINTENTIONAL: u32 = 2367;
 pub const DIAG_MISSING_END_RETURN: u32 = 2366;
 pub const DIAG_EXPECT_RETURN: u32 = 2355;
 pub const DIAG_DUPLICATE_FUNCTION: u32 = 2393;
+pub const DIAG_OVERLOAD_OPTIONALITY: u32 = 2386;
 pub const DIAG_SUBSEQUENT_VAR_TYPE: u32 = 2403;
 pub const DIAG_INCORRECTLY_EXTENDS: u32 = 2430;
 pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
@@ -147,6 +159,7 @@ pub const DIAG_CANNOT_FIND_NAME_WITH_SUGGESTION: u32 = 2552;
 pub const DIAG_NO_COMMON_PROPERTIES: u32 = 2559;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
 pub const DIAG_WRONG_TYPE_ARG_COUNT: u32 = 2558;
+pub const DIAG_NO_OVERLOAD_ARG_COUNT: u32 = 2575;
 pub const DIAG_PROP_MODIFIERS: u32 = 2687;
 pub const DIAG_VOID_TRUTHINESS: u32 = 1345;
 pub const DIAG_OBJECT_UNKNOWN: u32 = 2571;
@@ -293,7 +306,7 @@ pub struct CheckedProgram {
 
 #[inline(always)]
 pub fn is_observable_tag(tag: u8) -> bool {
-    tag >= TAG_NUMBER && tag <= TAG_CALLABLE
+    tag >= TAG_NUMBER && tag <= TAG_SYMBOL
 }
 
 #[inline]
@@ -708,8 +721,8 @@ impl CheckedProgram {
         if is_typeof_label(ty) {
             return TAG_STRING;
         }
-        if ty == TY_PRIMITIVE_TO_STRING {
-            return TAG_CALLABLE;
+        if ty == TY_SYMBOL {
+            return TAG_SYMBOL;
         }
         if ty >= TY_STRUCT_BASE {
             let idx = (ty - TY_STRUCT_BASE) as usize;
@@ -721,7 +734,8 @@ impl CheckedProgram {
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
                     STRUCT_TYPE_PARAMETER => TAG_TYPE_PARAMETER,
                     STRUCT_TUPLE => TAG_TUPLE,
-                    STRUCT_CALLABLE => TAG_CALLABLE,
+                    STRUCT_CALLABLE | STRUCT_OVERLOAD => TAG_CALLABLE,
+                    STRUCT_BOXED => TAG_OBJECT,
                     _ => TAG_UNRESOLVED,
                 };
             }
@@ -1116,6 +1130,36 @@ struct CallParams {
     arena: bool,
 }
 
+// Shared signatures from the pinned TypeScript lib.es5, lib.es2015.core, and
+// lib.es2022.string declarations. The cache materializes only used signatures.
+#[derive(Clone, Copy)]
+enum LibSignature {
+    StringValue,
+    NumberValue,
+    BooleanValue,
+    SymbolValue,
+    ObjectValue,
+    PropertyKeyTest,
+    PrototypeTest,
+    StringAtNumber,
+    NumberAtNumber,
+    StringAtOptionalNumber,
+    MaybeNumberAtNumber,
+    MaybeStringAtNumber,
+}
+
+const LIB_SIGNATURE_COUNT: usize = LibSignature::MaybeStringAtNumber as usize + 1;
+
+fn boxed_family_of_name(name: &[u8]) -> Option<usize> {
+    match name {
+        b"Object" => Some(BOX_OBJECT),
+        b"String" => Some(BOX_STRING),
+        b"Number" => Some(BOX_NUMBER),
+        b"Boolean" => Some(BOX_BOOLEAN),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TupleIndex {
     Position(u32),
@@ -1221,6 +1265,11 @@ struct Checker<'a> {
     method_params: Vec<(u32, u32)>,
     method_param_floor: usize,
     relation_params: Vec<(u32, u32)>,
+    boxed_types: [u32; 4],
+    box_symbols: [u32; 4],
+    has_box_augmentations: bool,
+    lib_signatures: [u32; LIB_SIGNATURE_COUNT],
+    property_key_ty: u32,
     type_slots: Vec<u32>,
     type_slot_count: usize,
     bindings: Vec<TypeBinding>,
@@ -1299,6 +1348,11 @@ impl<'a> Checker<'a> {
             method_params: Vec::new(),
             method_param_floor: 0,
             relation_params: Vec::new(),
+            boxed_types: [TY_UNRESOLVED; 4],
+            box_symbols: [NONE; 4],
+            has_box_augmentations: false,
+            lib_signatures: [TY_UNRESOLVED; LIB_SIGNATURE_COUNT],
+            property_key_ty: TY_UNRESOLVED,
             type_slots: Vec::new(),
             type_slot_count: 0,
             bindings: Vec::new(),
@@ -1421,7 +1475,8 @@ impl<'a> Checker<'a> {
             return self.callable_type(arm).is_some();
         }
         typeof_test && target == TY_NULL && (self.is_struct_object(arm)
-            || self.is_struct_array(arm) || self.tuple_range(arm).is_some() || arm == TY_EMPTY_ARRAY)
+            || self.is_struct_array(arm) || self.tuple_range(arm).is_some()
+            || self.boxed_family(arm).is_some() || arm == TY_EMPTY_ARRAY)
     }
 
     fn partition_guard(&mut self, ty: u32, target: u32, loose: bool, typeof_test: bool) -> (u32, u32) {
@@ -1476,7 +1531,8 @@ impl<'a> Checker<'a> {
             return arm;
         }
         if typeof_test && (target == TY_STRING || target == TY_NUMBER || target == TY_BOOLEAN)
-            && self.is_struct_object(arm) && self.is_assignable(arm, target)
+            && (self.is_struct_object(arm) || self.boxed_family(arm) == Some(BOX_OBJECT))
+            && self.is_assignable(arm, target)
         {
             return target;
         }
@@ -1520,6 +1576,7 @@ impl<'a> Checker<'a> {
                 b"undefined" => TY_UNDEFINED,
                 b"object" => TY_NULL,
                 b"function" => TY_FUNCTION,
+                b"symbol" => TY_SYMBOL,
                 _ => return None,
             }
         } else if !typeof_test && kind == Kind::NullKeyword as u16 {
@@ -1869,16 +1926,6 @@ impl<'a> Checker<'a> {
 
     #[inline]
     fn callable_type(&self, ty: u32) -> Option<StructType> {
-        if ty == TY_PRIMITIVE_TO_STRING {
-            return Some(StructType {
-                kind: STRUCT_CALLABLE,
-                prop_start: 0,
-                prop_count: 0,
-                table_offset: 0,
-                table_mask: METHOD_CALLABLE,
-                type_sym_id: TY_STRING,
-            });
-        }
         if ty >= TY_STRUCT_BASE {
             let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             if slot.kind == STRUCT_CALLABLE {
@@ -1888,9 +1935,65 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn finish_callable(&mut self, start: usize, type_params: u32, ret: u32, method: bool) -> u32 {
+    fn overload_slot(&self, ty: u32) -> Option<StructType> {
+        if ty >= TY_STRUCT_BASE {
+            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_OVERLOAD {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn merge_overloads(&mut self, prior: u32, added: u32, keep_group: bool) -> u32 {
+        let start = self.callable_scratch.len();
+        let slot = self.overload_slot(prior);
+        let old_group = if keep_group { slot.map(|s| s.table_mask).unwrap_or(1) } else { 0 };
+        let prior_len = slot.map(|s| s.prop_count).unwrap_or(1);
+        let prior_start = slot.map(|s| s.prop_start).unwrap_or(0) as usize;
+        let mut i = 0u32;
+        while i < old_group {
+            let ty = if slot.is_some() { self.type_list[prior_start + i as usize] } else { prior };
+            self.callable_scratch.push(ty);
+            i += 1;
+        }
+        let added_count = if let Some(other) = self.overload_slot(added) {
+            let from = other.prop_start as usize;
+            self.callable_scratch.extend_from_slice(&self.type_list[from..from + other.prop_count as usize]);
+            other.prop_count
+        } else {
+            self.callable_scratch.push(added);
+            1
+        };
+        while i < prior_len {
+            let ty = if slot.is_some() { self.type_list[prior_start + i as usize] } else { prior };
+            self.callable_scratch.push(ty);
+            i += 1;
+        }
         let end = self.callable_scratch.len();
-        let flags = type_params | if method { METHOD_CALLABLE } else { 0 };
+        let group = old_group + added_count;
+        let mut hash = (group ^ 0x4fdeab91).wrapping_mul(0x01000193);
+        let mut i = start;
+        while i < end {
+            hash = (hash ^ self.callable_scratch[i]).wrapping_mul(0x01000193);
+            i += 1;
+        }
+        let ty = self.intern_type_list(STRUCT_OVERLOAD, start, end, hash, group, NONE);
+        self.callable_scratch.truncate(start);
+        ty
+    }
+
+    fn method_without_optional(&self, ty: u32) -> u32 {
+        if let Some((start, end)) = self.union_range(ty) {
+            if end - start == 2 && self.type_list[start] == TY_UNDEFINED {
+                return self.type_list[start + 1];
+            }
+        }
+        ty
+    }
+
+    fn finish_callable(&mut self, start: usize, flags: u32, ret: u32) -> u32 {
+        let end = self.callable_scratch.len();
         let mut hash = (flags ^ ret ^ 0x6a2c2f79).wrapping_mul(0x01000193);
         let mut i = start;
         while i < end {
@@ -1899,6 +2002,71 @@ impl<'a> Checker<'a> {
         }
         let ty = self.intern_type_list(STRUCT_CALLABLE, start, end, hash, flags, ret);
         self.callable_scratch.truncate(start);
+        ty
+    }
+
+    fn boxed_type(&mut self, family: usize) -> u32 {
+        let cached = self.boxed_types[family];
+        if cached != TY_UNRESOLVED {
+            return cached;
+        }
+        let ty = self.alloc_struct_slot(STRUCT_BOXED, NONE);
+        self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start = family as u32;
+        self.boxed_types[family] = ty;
+        ty
+    }
+
+    fn boxed_family(&self, ty: u32) -> Option<usize> {
+        if ty >= TY_STRUCT_BASE {
+            let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if slot.kind == STRUCT_BOXED {
+                return Some(slot.prop_start as usize);
+            }
+        }
+        None
+    }
+
+    fn property_key_type(&mut self) -> u32 {
+        if self.property_key_ty == TY_UNRESOLVED {
+            let start = self.union_scratch.len();
+            self.push_union_arm(TY_STRING);
+            self.push_union_arm(TY_NUMBER);
+            self.push_union_arm(TY_SYMBOL);
+            self.property_key_ty = self.finish_union(start);
+        }
+        self.property_key_ty
+    }
+
+    fn lib_signature(&mut self, spec: LibSignature) -> u32 {
+        let index = spec as usize;
+        let cached = self.lib_signatures[index];
+        if cached != TY_UNRESOLVED {
+            return cached;
+        }
+        let start = self.callable_scratch.len();
+        let mut flags = METHOD_CALLABLE;
+        let (param, ret) = match spec {
+            LibSignature::StringValue => (TY_UNRESOLVED, TY_STRING),
+            LibSignature::NumberValue => (TY_UNRESOLVED, TY_NUMBER),
+            LibSignature::BooleanValue => (TY_UNRESOLVED, TY_BOOLEAN),
+            LibSignature::SymbolValue => (TY_UNRESOLVED, TY_SYMBOL),
+            LibSignature::ObjectValue => (TY_UNRESOLVED, self.boxed_type(BOX_OBJECT)),
+            LibSignature::PropertyKeyTest => (self.property_key_type(), TY_BOOLEAN),
+            LibSignature::PrototypeTest => (self.boxed_type(BOX_OBJECT), TY_BOOLEAN),
+            LibSignature::StringAtNumber => (TY_NUMBER, TY_STRING),
+            LibSignature::NumberAtNumber => (TY_NUMBER, TY_NUMBER),
+            LibSignature::StringAtOptionalNumber => {
+                flags |= OPTIONAL_LAST_PARAMETER;
+                (self.union_of(TY_NUMBER, TY_UNDEFINED), TY_STRING)
+            }
+            LibSignature::MaybeNumberAtNumber => (TY_NUMBER, self.union_of(TY_NUMBER, TY_UNDEFINED)),
+            LibSignature::MaybeStringAtNumber => (TY_NUMBER, self.union_of(TY_STRING, TY_UNDEFINED)),
+        };
+        if param != TY_UNRESOLVED {
+            self.callable_scratch.push(param);
+        }
+        let ty = self.finish_callable(start, flags, ret);
+        self.lib_signatures[index] = ty;
         ty
     }
 
@@ -1949,6 +2117,13 @@ impl<'a> Checker<'a> {
         }
         self.is_type_parameter(a) || self.is_type_parameter(b)
             || self.is_assignable(a, b) || self.is_assignable(b, a)
+    }
+
+    fn comparison_types_overlap(&mut self, left: u32, right: u32) -> bool {
+        if left != right && self.is_type_parameter(left) && self.is_type_parameter(right) {
+            return self.same_type_parameter(left, right);
+        }
+        self.types_overlap(left, right)
     }
 
     #[inline]
@@ -2074,7 +2249,7 @@ impl<'a> Checker<'a> {
         self.ensure_type_slots();
         let entries = if kind == STRUCT_UNION {
             &self.union_scratch[start..end]
-        } else if kind == STRUCT_CALLABLE {
+        } else if kind == STRUCT_CALLABLE || kind == STRUCT_OVERLOAD {
             &self.callable_scratch[start..end]
         } else {
             &self.tuple_scratch[start..end]
@@ -2299,32 +2474,107 @@ impl<'a> Checker<'a> {
     }
 
     #[inline]
-    fn lookup_prop_on_type(&self, ty: u32, name: &[u8], hash: u64) -> Option<(u32, bool)> {
+    fn lookup_prop_on_type(&mut self, ty: u32, name: &[u8], hash: u64) -> Option<(u32, bool)> {
         if ty >= TY_STRUCT_BASE {
             let st = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             if st.kind == STRUCT_OBJECT {
                 if let Some((_, p)) = self.lookup_object_prop_with_hash(ty, name, hash) {
                     return Some((p.ty, p.is_optional()));
                 }
-                return None;
+                return self.lookup_boxed_member(BOX_OBJECT, name, hash);
+            }
+            if st.kind == STRUCT_BOXED {
+                return self.lookup_boxed_member(st.prop_start as usize, name, hash);
             }
             if st.kind == STRUCT_TUPLE && name == b"length" {
                 return Some((st.table_mask, false));
             }
-        }
-        if name == b"length" && (self.literal_base(ty) == TY_STRING || ty == TY_EMPTY_ARRAY || self.is_struct_array(ty)) {
-            return Some((TY_NUMBER, false));
-        }
-        if name == b"toString" {
-            let base = self.literal_base(ty);
-            if base == TY_STRING || base == TY_NUMBER || base == TY_BOOLEAN {
-                return Some((TY_PRIMITIVE_TO_STRING, false));
+            if st.kind == STRUCT_ARRAY || st.kind == STRUCT_TUPLE
+                || st.kind == STRUCT_CALLABLE || st.kind == STRUCT_OVERLOAD
+            {
+                if st.kind == STRUCT_ARRAY && name == b"length" {
+                    return Some((TY_NUMBER, false));
+                }
+                return self.lookup_boxed_member(BOX_OBJECT, name, hash);
             }
+        }
+        if ty == TY_EMPTY_ARRAY {
+            return if name == b"length" { Some((TY_NUMBER, false)) }
+                else { self.lookup_boxed_member(BOX_OBJECT, name, hash) };
+        }
+        match self.literal_base(ty) {
+            TY_STRING => self.lookup_boxed_member(BOX_STRING, name, hash),
+            TY_NUMBER => self.lookup_boxed_member(BOX_NUMBER, name, hash),
+            TY_BOOLEAN => self.lookup_boxed_member(BOX_BOOLEAN, name, hash),
+            TY_SYMBOL if name == b"valueOf" => Some((self.lib_signature(LibSignature::SymbolValue), false)),
+            TY_SYMBOL => self.lookup_boxed_member(BOX_OBJECT, name, hash),
+            _ => None,
+        }
+    }
+
+    fn lookup_boxed_member(&mut self, family: usize, name: &[u8], hash: u64) -> Option<(u32, bool)> {
+        if let Some(member) = self.own_boxed_member(family, name, hash) {
+            return Some(member);
+        }
+        if family != BOX_OBJECT {
+            return self.own_boxed_member(BOX_OBJECT, name, hash);
         }
         None
     }
 
-    fn count_missing_props(&self, target_obj: u32, source_ty: u32) -> u32 {
+    fn own_boxed_member(&mut self, family: usize, name: &[u8], hash: u64) -> Option<(u32, bool)> {
+        let symbol = self.box_symbols[family];
+        if symbol != NONE {
+            let ty = self.type_sym_types[symbol as usize];
+            if self.is_struct_object(ty) {
+                if let Some((_, prop)) = self.lookup_object_prop_with_hash(ty, name, hash) {
+                    if !prop.is_optional() && self.ast.node(prop.node_id()).kind == NODE_METHOD_SIGNATURE {
+                        if let Some(spec) = Self::boxed_method_signature(family, name) {
+                            let builtin = self.lib_signature(spec);
+                            return Some((self.merge_overloads(builtin, prop.ty, false), false));
+                        }
+                    }
+                    return Some((prop.ty, prop.is_optional()));
+                }
+            }
+        }
+        if family == BOX_STRING && name == b"length" {
+            return Some((TY_NUMBER, false));
+        }
+        Self::boxed_method_signature(family, name).map(|signature| (self.lib_signature(signature), false))
+    }
+
+    fn boxed_method_signature(family: usize, name: &[u8]) -> Option<LibSignature> {
+        Some(match family {
+            BOX_OBJECT => match name {
+                b"toString" => LibSignature::StringValue,
+                b"valueOf" => LibSignature::ObjectValue,
+                b"hasOwnProperty" | b"propertyIsEnumerable" => LibSignature::PropertyKeyTest,
+                b"isPrototypeOf" => LibSignature::PrototypeTest,
+                _ => return None,
+            },
+            BOX_NUMBER => match name {
+                b"toString" | b"toFixed" | b"toExponential" | b"toPrecision" => LibSignature::StringAtOptionalNumber,
+                b"valueOf" => LibSignature::NumberValue,
+                _ => return None,
+            },
+            BOX_STRING => match name {
+                b"toString" | b"valueOf" => LibSignature::StringValue,
+                b"charAt" => LibSignature::StringAtNumber,
+                b"charCodeAt" => LibSignature::NumberAtNumber,
+                b"codePointAt" => LibSignature::MaybeNumberAtNumber,
+                b"at" => LibSignature::MaybeStringAtNumber,
+                _ => return None,
+            },
+            BOX_BOOLEAN => match name {
+                b"valueOf" => LibSignature::BooleanValue,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn count_missing_props(&mut self, target_obj: u32, source_ty: u32) -> u32 {
         let st = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize];
         if st.kind != STRUCT_OBJECT {
             return 0;
@@ -2344,7 +2594,7 @@ impl<'a> Checker<'a> {
         missing
     }
 
-    fn is_weak_disjoint_object(&self, target: u32, source: u32) -> bool {
+    fn is_weak_disjoint_object(&mut self, target: u32, source: u32) -> bool {
         let t = self.struct_types[(target - TY_STRUCT_BASE) as usize];
         if t.prop_count == 0 {
             return false;
@@ -2383,11 +2633,30 @@ impl<'a> Checker<'a> {
         if sa.kind == STRUCT_TYPE_PARAMETER {
             return self.same_type_parameter(a, b);
         }
-        if sa.kind == STRUCT_LITERAL {
+        if sa.kind == STRUCT_LITERAL || sa.kind == STRUCT_BOXED {
             return false;
         }
         if sa.kind == STRUCT_CALLABLE {
             return self.compare_callables(a, b, sa, sb, true);
+        }
+        if sa.kind == STRUCT_OVERLOAD {
+            if sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
+                return false;
+            }
+            self.struct_depth += 1;
+            let mut ok = true;
+            let mut i = 0u32;
+            while i < sa.prop_count {
+                let at = self.type_list[(sa.prop_start + i) as usize];
+                let bt = self.type_list[(sb.prop_start + i) as usize];
+                if !self.types_structurally_equal(at, bt) {
+                    ok = false;
+                    break;
+                }
+                i += 1;
+            }
+            self.struct_depth -= 1;
+            return ok;
         }
         if sa.kind == STRUCT_ARRAY {
             if self.struct_depth >= MAX_STRUCT_DEPTH {
@@ -2556,12 +2825,38 @@ impl<'a> Checker<'a> {
         if self.struct_depth >= MAX_STRUCT_DEPTH {
             return false;
         }
+        if let Some(overload) = self.overload_slot(target) {
+            let mut i = 0u32;
+            while i < overload.prop_count {
+                if !self.is_assignable(self.type_list[(overload.prop_start + i) as usize], source) {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
         if let Some(want) = self.callable_type(target) {
-            return if let Some(got) = self.callable_type(source) {
-                self.compare_callables(target, source, want, got, false)
-            } else {
-                false
-            };
+            if let Some(got) = self.callable_type(source) {
+                return self.compare_callables(target, source, want, got, false);
+            }
+            if let Some(overload) = self.overload_slot(source) {
+                let mut i = 0u32;
+                while i < overload.prop_count {
+                    if self.is_assignable(target, self.type_list[(overload.prop_start + i) as usize]) {
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+            return false;
+        }
+        if let Some(family) = self.boxed_family(target) {
+            self.coinductive_pairs.push((target, source));
+            self.struct_depth += 1;
+            let result = self.is_assignable_to_boxed(family, source);
+            self.struct_depth -= 1;
+            self.coinductive_pairs.pop();
+            return result;
         }
         if self.is_struct_array(target) {
             let t_elem = self.array_elem_type(target);
@@ -2657,6 +2952,45 @@ impl<'a> Checker<'a> {
         false
     }
 
+    fn is_assignable_to_boxed(&mut self, family: usize, source: u32) -> bool {
+        let base = self.literal_base(source);
+        let source_box = self.boxed_family(source);
+        if source_box == Some(family)
+            || (family == BOX_NUMBER && base == TY_NUMBER)
+            || (family == BOX_STRING && base == TY_STRING)
+            || (family == BOX_BOOLEAN && base == TY_BOOLEAN)
+        {
+            return true;
+        }
+        if family == BOX_OBJECT {
+            if source == TY_UNKNOWN || source == TY_NULL || source == TY_UNDEFINED || source == TY_VOID {
+                return false;
+            }
+        } else {
+            let receiver_is_object = self.is_struct_object(source) || source_box.is_some();
+            if !receiver_is_object {
+                return false;
+            }
+            let names: &[&[u8]] = match family {
+                BOX_STRING => &[b"length", b"valueOf", b"charAt", b"charCodeAt", b"codePointAt", b"at"],
+                BOX_NUMBER => &[b"toString", b"valueOf", b"toFixed", b"toExponential", b"toPrecision"],
+                BOX_BOOLEAN => &[b"valueOf"],
+                _ => &[],
+            };
+            for name in names {
+                let hash = hash_bytes(name);
+                let want = self.lookup_boxed_member(family, name, hash);
+                let got = self.lookup_prop_on_type(source, name, hash);
+                match (want, got) {
+                    (Some((a, opt_a)), Some((b, opt_b))) if (opt_a || !opt_b) && self.is_assignable(a, b) => {}
+                    _ => return false,
+                }
+            }
+        }
+        let symbol = self.box_symbols[family];
+        symbol == NONE || self.is_assignable(self.type_sym_types[symbol as usize], source)
+    }
+
     fn same_type_parameter(&self, a: u32, b: u32) -> bool {
         let mut i = self.relation_params.len();
         while i > 0 {
@@ -2677,9 +3011,13 @@ impl<'a> Checker<'a> {
         got: StructType,
         equal: bool,
     ) -> bool {
-        let count = want.table_mask & !METHOD_CALLABLE;
-        if count != (got.table_mask & !METHOD_CALLABLE) || got.prop_count > want.prop_count
-            || (equal && want.prop_count != got.prop_count) || self.struct_depth >= MAX_STRUCT_DEPTH
+        let count = want.table_mask & CALLABLE_TYPE_COUNT_MASK;
+        let got_optional = u32::from(got.table_mask & OPTIONAL_LAST_PARAMETER != 0);
+        if count != (got.table_mask & CALLABLE_TYPE_COUNT_MASK)
+            || got.prop_count - got_optional > want.prop_count
+            || (equal && (want.prop_count != got.prop_count
+                || (want.table_mask ^ got.table_mask) & OPTIONAL_LAST_PARAMETER != 0))
+            || self.struct_depth >= MAX_STRUCT_DEPTH
         {
             return false;
         }
@@ -2697,7 +3035,7 @@ impl<'a> Checker<'a> {
         self.coinductive_pairs.push((target, source));
         self.struct_depth += 1;
         let mut ok = true;
-        while i < got.prop_count {
+        while i < got.prop_count.min(want.prop_count) {
             let a = self.type_list[(want.prop_start + i) as usize];
             let b = self.type_list[(got.prop_start + i) as usize];
             let matches = if equal {
@@ -3003,7 +3341,7 @@ impl<'a> Checker<'a> {
         }
         if slot.kind == STRUCT_CALLABLE {
             let scratch = self.callable_scratch.len();
-            let type_params = slot.table_mask & !METHOD_CALLABLE;
+            let type_params = slot.table_mask & CALLABLE_TYPE_COUNT_MASK;
             let mut i = 0u32;
             while i < slot.prop_count {
                 let part = self.type_list[(slot.prop_start + i) as usize];
@@ -3016,7 +3354,7 @@ impl<'a> Checker<'a> {
                 i += 1;
             }
             let ret = self.substitute_type(slot.type_sym_id, start, pos, depth + 1)?;
-            return Ok(self.finish_callable(scratch, type_params, ret, slot.table_mask & METHOD_CALLABLE != 0));
+            return Ok(self.finish_callable(scratch, slot.table_mask, ret));
         }
         if slot.kind == STRUCT_TUPLE {
             let scratch = self.tuple_scratch.len();
@@ -3066,6 +3404,11 @@ impl<'a> Checker<'a> {
         let decl = self.bound.symbols[symbol as usize].type_decl;
         let first = self.ast.node(self.ast.node(decl).first_child).next_sibling;
         if arg == NONE && (first == NONE || self.ast.node(first).kind != NODE_TYPE_PARAMETER) {
+            if self.has_box_augmentations {
+                if let Some(family) = self.box_symbols.iter().position(|&s| s == symbol) {
+                    return Ok(self.boxed_type(family));
+                }
+            }
             return self.resolve_type_symbol(symbol);
         }
         let (_, count) = self.skip_type_parameters(first);
@@ -3125,6 +3468,9 @@ impl<'a> Checker<'a> {
         }
         if k == Kind::BooleanKeyword as u16 {
             return Ok(TY_BOOLEAN);
+        }
+        if k == Kind::SymbolKeyword as u16 {
+            return Ok(TY_SYMBOL);
         }
         if k == Kind::VoidKeyword as u16 {
             return Ok(TY_VOID);
@@ -3206,6 +3552,20 @@ impl<'a> Checker<'a> {
                     self.error_at(name_node.data, DIAG_VALUE_AS_TYPE);
                     return Ok(TY_ERROR);
                 }
+            }
+            if let Some(family) = boxed_family_of_name(name_bytes) {
+                if name_node.next_sibling != NONE {
+                    self.error_at(name_node.data, DIAG_TYPE_NOT_GENERIC);
+                    return Ok(TY_ERROR);
+                }
+                return Ok(self.boxed_type(family));
+            }
+            if name_bytes == b"PropertyKey" {
+                if name_node.next_sibling != NONE {
+                    self.error_at(name_node.data, DIAG_TYPE_NOT_GENERIC);
+                    return Ok(TY_ERROR);
+                }
+                return Ok(self.property_key_type());
             }
             if is_builtin_lib_type(name_bytes) {
                 return Err(CheckError {
@@ -3318,7 +3678,7 @@ impl<'a> Checker<'a> {
             cur = self.ast.node(cur).next_sibling;
         }
         let ret = self.resolve_type_node(cur)?;
-        let ty = self.finish_callable(scratch, type_params, ret, true);
+        let ty = self.finish_callable(scratch, type_params | METHOD_CALLABLE, ret);
         self.method_params.truncate(names_start);
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
@@ -3694,6 +4054,12 @@ impl<'a> Checker<'a> {
         emit_diags: bool,
     ) -> Result<(), CheckError> {
         let name_id = self.ast.node(decl_id).first_child;
+        let owner = self.bound.decl_symbols[decl_id as usize];
+        let family = if self.has_box_augmentations {
+            self.box_symbols.iter().position(|&symbol| symbol == owner)
+        } else {
+            None
+        };
         let (mut member, _) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
         let mut saw_prop = false;
         while member != NONE {
@@ -3717,6 +4083,13 @@ impl<'a> Checker<'a> {
             let pname_bytes = &self.bytes[pnn.data as usize..pnn.end as usize];
             let phash = hash_bytes(pname_bytes);
             let pty = self.resolve_member_type(mn.kind, ptype_id, optional)?;
+            if let Some(family) = family {
+                if emit_diags && optional != 0 && mn.kind == NODE_METHOD_SIGNATURE
+                    && Self::boxed_method_signature(family, pname_bytes).is_some()
+                {
+                    self.error_at(pnn.data, DIAG_OVERLOAD_OPTIONALITY);
+                }
+            }
             if let Some(prev_idx) =
                 self.find_prop_in_scratch_fast(scratch_start, scratch_map, pname_bytes, phash)
             {
@@ -3726,7 +4099,25 @@ impl<'a> Checker<'a> {
                 if prev_iface != NONE && mn.kind == NODE_METHOD_SIGNATURE
                     && self.ast.node(prev_prop.node_id()).kind == NODE_METHOD_SIGNATURE
                 {
-                    return Err(CheckError { pos: pnn.data, reason: "method overloads" });
+                    if family.is_none() {
+                        return Err(CheckError { pos: pnn.data, reason: "method overloads" });
+                    }
+                    if emit_diags && prev_prop.is_optional() != (optional != 0) {
+                        self.error_at(pnn.data, DIAG_OVERLOAD_OPTIONALITY);
+                    }
+                    let old = self.method_without_optional(prev_prop.ty);
+                    let new = self.method_without_optional(pty);
+                    let merged = self.merge_overloads(old, new, prev_iface == decl_id);
+                    let ty = if prev_prop.is_optional() && optional != 0 {
+                        self.union_of(merged, TY_UNDEFINED)
+                    } else {
+                        merged
+                    };
+                    self.prop_scratch[prev_idx].ty = ty;
+                    self.prop_scratch[prev_idx].decl_node = member | (optional & prev_prop.decl_node);
+                    self.prop_decl_scratch[owner_slot] = decl_id;
+                    member = mn.next_sibling;
+                    continue;
                 }
                 if prev_iface == NONE {
                     // Inherited property from a base interface: allow safe narrower overrides,
@@ -4502,17 +4893,17 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(self.params[i as usize].ty);
             i += 1;
         }
-        Ok(self.finish_callable(scratch, count, ret, false))
+        Ok(self.finish_callable(scratch, count, ret))
     }
 
     fn has_callable_arm(&self, ty: u32) -> bool {
-        if self.callable_type(ty).is_some() {
+        if self.callable_type(ty).is_some() || self.overload_slot(ty).is_some() {
             return true;
         }
         if let Some((start, end)) = self.union_range(ty) {
             let mut i = start;
             while i < end {
-                if self.callable_type(self.type_list[i]).is_some() {
+                if self.callable_type(self.type_list[i]).is_some() || self.overload_slot(self.type_list[i]).is_some() {
                     return true;
                 }
                 i += 1;
@@ -4789,8 +5180,8 @@ impl<'a> Checker<'a> {
         if let Some(p) = self.callable_type(pattern) {
             if let Some(a) = self.callable_type(actual) {
                 self.infer_type_argument(p.type_sym_id, a.type_sym_id, start, depth + 1, merge);
-                let from = p.table_mask & !METHOD_CALLABLE;
-                let got = a.table_mask & !METHOD_CALLABLE;
+                let from = p.table_mask & CALLABLE_TYPE_COUNT_MASK;
+                let got = a.table_mask & CALLABLE_TYPE_COUNT_MASK;
                 let count = (p.prop_count - from).min(a.prop_count - got);
                 let mut i = 0u32;
                 while i < count {
@@ -5023,7 +5414,9 @@ impl<'a> Checker<'a> {
             arg = self.ast.node(arg).next_sibling;
         }
         let result = if let Some(sig) = self.callable_type(ty) {
-            self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos)?
+            self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, false)?
+        } else if let Some(overload) = self.overload_slot(ty) {
+            self.check_overload_application(overload, nodes, first_type_arg, type_arg_count, context, pos)?
         } else if let Some((start, end)) = self.union_range(ty) {
             let has_null = self.includes_type(ty, TY_NULL);
             let has_undefined = self.includes_type(ty, TY_UNDEFINED);
@@ -5034,30 +5427,54 @@ impl<'a> Checker<'a> {
                 self.error_at(callee_start, code);
             }
             let mut i = start;
-            let mut expected = NONE;
+            let mut required = 0usize;
+            let mut supplied_max = 0usize;
             let mut expected_type_args = NONE;
             let mut valid = true;
             while i < end {
                 let arm = self.type_list[i];
                 if let Some(sig) = self.callable_type(arm) {
-                    let type_count = sig.table_mask & !METHOD_CALLABLE;
-                    let count = sig.prop_count - type_count;
-                    if expected != NONE && (expected != count || expected_type_args != type_count) {
-                        return Err(CheckError { pos, reason: "union call signatures with different arity" });
+                    let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
+                    if expected_type_args != NONE && expected_type_args != type_count {
+                        return Err(CheckError { pos, reason: "union call signatures with different type arity" });
                     }
-                    expected = count;
+                    let count = (sig.prop_count - type_count) as usize;
+                    let minimum = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
+                    required = required.max(minimum);
+                    supplied_max = supplied_max.max(count);
                     expected_type_args = type_count;
+                } else if self.overload_slot(arm).is_some() {
+                    if !has_null && !has_undefined || end - start != 2 {
+                        return Err(CheckError { pos, reason: "union of different overload sets" });
+                    }
                 } else if arm != TY_UNDEFINED && arm != TY_NULL {
                     valid = false;
                 }
                 i += 1;
             }
             if valid {
+                let mut i = start;
+                while i < end {
+                    if let Some(overload) = self.overload_slot(self.type_list[i]) {
+                        let ret = self.check_overload_application(
+                            overload, nodes, first_type_arg, type_arg_count, context, pos,
+                        )?;
+                        self.arg_nodes_buf.truncate(nodes);
+                        return Ok(ret);
+                    }
+                    i += 1;
+                }
+                let supplied = self.arg_nodes_buf.len() - nodes;
+                if supplied < required || supplied > supplied_max {
+                    self.check_call_arity_error(nodes, supplied, required, supplied_max, pos)?;
+                    self.arg_nodes_buf.truncate(nodes);
+                    return Ok(TY_ERROR);
+                }
                 let scratch = self.union_scratch.len();
                 let mut i = start;
                 while i < end {
                     if let Some(sig) = self.callable_type(self.type_list[i]) {
-                        let ret = self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos)?;
+                        let ret = self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, true)?;
                         self.push_union_arm(ret);
                     }
                     i += 1;
@@ -5079,6 +5496,137 @@ impl<'a> Checker<'a> {
         Ok(result)
     }
 
+    fn check_call_arity_error(
+        &mut self,
+        nodes: usize,
+        supplied: usize,
+        required: usize,
+        limit: usize,
+        pos: u32,
+    ) -> Result<(), CheckError> {
+        let mut i = 0usize;
+        while i < supplied {
+            self.check_expr(self.arg_nodes_buf[nodes + i])?;
+            i += 1;
+        }
+        let loc = if supplied < required {
+            pos
+        } else {
+            self.ast.first_token_start(self.arg_nodes_buf[nodes + limit])
+        };
+        self.error_at(loc, DIAG_WRONG_ARG_COUNT);
+        Ok(())
+    }
+
+    fn check_overload_application(
+        &mut self,
+        overload: StructType,
+        nodes: usize,
+        first_type_arg: u32,
+        type_arg_count: u32,
+        context: u32,
+        pos: u32,
+    ) -> Result<u32, CheckError> {
+        let from = overload.prop_start as usize;
+        let end = from + overload.prop_count as usize;
+        let supplied = self.arg_nodes_buf.len() - nodes;
+        let mut minimum = usize::MAX;
+        let mut maximum = 0usize;
+        let mut matching_arity = 0usize;
+        let mut only_candidate = from;
+        let mut i = from;
+        while i < end {
+            if let Some(sig) = self.callable_type(self.type_list[i]) {
+                let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
+                if type_arg_count == 0 || type_arg_count == type_count {
+                    let count = (sig.prop_count - type_count) as usize;
+                    let required = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
+                    minimum = minimum.min(required);
+                    maximum = maximum.max(count);
+                    if required <= supplied && supplied <= count {
+                        matching_arity += 1;
+                        only_candidate = i;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if matching_arity == 0 {
+            if minimum == usize::MAX {
+                self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
+            } else if supplied < minimum || supplied > maximum {
+                self.check_call_arity_error(nodes, supplied, minimum, maximum, pos)?;
+            } else {
+                self.error_at(pos, DIAG_NO_OVERLOAD_ARG_COUNT);
+            }
+            return Ok(TY_ERROR);
+        }
+        if matching_arity == 1 {
+            if let Some(sig) = self.callable_type(self.type_list[only_candidate]) {
+                return self.check_member_signature(sig, nodes, first_type_arg, type_arg_count, context, pos, false);
+            }
+        }
+        // Check arguments in their original context once so trying one signature
+        // cannot discard diagnostics from lazy declarations or nested calls.
+        let before = self.diagnostics.len();
+        let mut i = 0usize;
+        while i < supplied {
+            self.check_expr(self.arg_nodes_buf[nodes + i])?;
+            i += 1;
+        }
+        let mut type_arg = first_type_arg;
+        let mut i = 0u32;
+        while i < type_arg_count {
+            self.resolve_type_node(type_arg)?;
+            type_arg = self.ast.node(type_arg).next_sibling;
+            i += 1;
+        }
+        if self.diagnostics.len() != before {
+            return Ok(TY_ERROR);
+        }
+        let mut failure_pos = pos;
+        let mut prioritize_literals = true;
+        loop {
+            let mut i = from;
+            while i < end {
+                let Some(sig) = self.callable_type(self.type_list[i]) else {
+                    i += 1;
+                    continue;
+                };
+                let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
+                let count = (sig.prop_count - type_count) as usize;
+                let required = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
+                if (type_arg_count == 0 || type_arg_count == type_count) && required <= supplied && supplied <= count {
+                    let value_start = sig.prop_start + type_count;
+                    let mut literal = false;
+                    let mut j = value_start;
+                    while j < sig.prop_start + sig.prop_count {
+                        let param = self.type_list[j as usize];
+                        literal |= self.literal_base(param) != param;
+                        j += 1;
+                    }
+                    if literal == prioritize_literals {
+                        let ret = self.check_member_signature(
+                            sig, nodes, first_type_arg, type_arg_count, context, pos, false,
+                        )?;
+                        if self.diagnostics.len() == before {
+                            return Ok(ret);
+                        }
+                        failure_pos = self.diagnostics[before].pos;
+                        self.diagnostics.truncate(before);
+                    }
+                }
+                i += 1;
+            }
+            if !prioritize_literals {
+                break;
+            }
+            prioritize_literals = false;
+        }
+        self.error_at(failure_pos, DIAG_NO_MATCHING_OVERLOAD);
+        Ok(TY_ERROR)
+    }
+
     fn check_member_signature(
         &mut self,
         sig: StructType,
@@ -5087,25 +5635,20 @@ impl<'a> Checker<'a> {
         type_arg_count: u32,
         context: u32,
         pos: u32,
+        permit_extra: bool,
     ) -> Result<u32, CheckError> {
-        let type_count = sig.table_mask & !METHOD_CALLABLE;
+        let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
         let value_start = (sig.prop_start + type_count) as usize;
         let count = (sig.prop_count - type_count) as usize;
-        let supplied = self.arg_nodes_buf.len() - nodes;
+        let actual = self.arg_nodes_buf.len() - nodes;
+        let supplied = if permit_extra { actual.min(count) } else { actual };
         if type_arg_count != 0 && type_arg_count != type_count {
             self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
             return Ok(TY_ERROR);
         }
-        if supplied != count {
-            let mut i = 0usize;
-            while i < supplied {
-                self.check_expr(self.arg_nodes_buf[nodes + i])?;
-                i += 1;
-            }
-            let loc = if supplied < count { pos } else {
-                self.ast.first_token_start(self.arg_nodes_buf[nodes + count])
-            };
-            self.error_at(loc, DIAG_WRONG_ARG_COUNT);
+        let required = count - usize::from(sig.table_mask & OPTIONAL_LAST_PARAMETER != 0);
+        if supplied < required || supplied > count {
+            self.check_call_arity_error(nodes, supplied, required, count, pos)?;
             return Ok(TY_ERROR);
         }
         if type_count != 0 {
@@ -5119,7 +5662,7 @@ impl<'a> Checker<'a> {
             return self.check_generic_application(params, sig.type_sym_id, nodes, first_type_arg, type_arg_count, context, pos);
         }
         let mut i = 0usize;
-        while i < count {
+        while i < supplied {
             let arg = self.arg_nodes_buf[nodes + i];
             let want = self.type_list[value_start + i];
             let before = self.diagnostics.len();
@@ -5252,6 +5795,7 @@ impl<'a> Checker<'a> {
         obj_id: u32,
         target_obj: u32,
         diag_pos: u32,
+        fallback_code: u32,
     ) -> Result<u32, CheckError> {
         let target_count = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_count as usize;
         if target_count == 0 {
@@ -5362,11 +5906,20 @@ impl<'a> Checker<'a> {
         }
         self.prop_scratch.truncate(seen_start);
         let mut missing = 0u32;
+        let mut incompatible_inherited = false;
         let prop_start = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_start as usize;
         let mut j = 0usize;
         while j < target_count {
-            if self.matched_buf[matched_start + j] == 0 && !self.props[prop_start + j].is_optional() {
-                missing += 1;
+            if self.matched_buf[matched_start + j] == 0 {
+                let expected = self.props[prop_start + j];
+                let name = &self.bytes[expected.name_start as usize..expected.name_end as usize];
+                if let Some((inherited, optional)) = self.lookup_boxed_member(BOX_OBJECT, name, expected.hash) {
+                    if (optional && !expected.is_optional()) || !self.is_assignable(expected.ty, inherited) {
+                        incompatible_inherited = true;
+                    }
+                } else if !expected.is_optional() {
+                    missing += 1;
+                }
             }
             j += 1;
         }
@@ -5375,6 +5928,8 @@ impl<'a> Checker<'a> {
             self.error_at(diag_pos, DIAG_MISSING_PROPERTY);
         } else if missing >= 2 {
             self.error_at(diag_pos, DIAG_MISSING_PROPERTIES);
+        } else if incompatible_inherited {
+            self.error_at(diag_pos, fallback_code);
         }
         Ok(target_obj)
     }
@@ -5506,7 +6061,7 @@ impl<'a> Checker<'a> {
         let inner_id = unwrap_parens(self.ast, expr_id);
         let ik = self.ast.node(inner_id).kind;
         if ik == NODE_OBJECT_LITERAL_EXPRESSION && self.is_struct_object(target) {
-            return self.check_object_literal_against(inner_id, target, diag_pos);
+            return self.check_object_literal_against(inner_id, target, diag_pos, fallback_code);
         }
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(target) {
             return self.check_array_literal_against(inner_id, target);
@@ -5534,7 +6089,7 @@ impl<'a> Checker<'a> {
                 }
                 if count == 1 {
                     if ik == NODE_OBJECT_LITERAL_EXPRESSION {
-                        return self.check_object_literal_against(inner_id, selected, diag_pos);
+                        return self.check_object_literal_against(inner_id, selected, diag_pos, fallback_code);
                     }
                     return self.check_array_literal_against(inner_id, selected);
                 }
@@ -5698,12 +6253,18 @@ impl<'a> Checker<'a> {
             self.error_at(base_pos, DIAG_TYPE_UNKNOWN);
             return Ok(TY_ANY);
         }
-        let inner_idx = unwrap_parens(self.ast, idx_id);
+        let inner_idx = if idx_ty == TY_STRING { self.literal_origin(idx_id) } else { unwrap_parens(self.ast, idx_id) };
         let string_key = self.ast.node(inner_idx).kind == Kind::StringLiteral as u16;
         let nullish = self.report_nullish_operand(base_id, base_ty);
         if string_key {
             let quoted = self.node_bytes(inner_idx);
             let key = &quoted[1..quoted.len() - 1];
+            if let Some(ty) = self.read_property(base_ty, key, hash_bytes(key)) {
+                return Ok(ty);
+            }
+        } else if idx_ty >= TY_STRUCT_BASE && self.literal_base(idx_ty) == TY_STRING {
+            let slot = self.struct_types[(idx_ty - TY_STRUCT_BASE) as usize];
+            let key = &self.bytes[slot.prop_start as usize..slot.prop_count as usize];
             if let Some(ty) = self.read_property(base_ty, key, hash_bytes(key)) {
                 return Ok(ty);
             }
@@ -5937,7 +6498,7 @@ impl<'a> Checker<'a> {
                 if left != TY_ANY && right != TY_ANY && left != TY_ERROR && right != TY_ERROR
                     && left != TY_UNKNOWN && right != TY_UNKNOWN && left != TY_NEVER && right != TY_NEVER
                     && left != TY_NULL && right != TY_NULL && left != TY_UNDEFINED && right != TY_UNDEFINED
-                    && (!self.types_overlap(left, right) || self.disjoint_literal_eq(left_id, right_id))
+                    && (!self.comparison_types_overlap(left, right) || self.disjoint_literal_eq(left_id, right_id))
                 {
                     self.error_at(left_pos, DIAG_COMPARISON_UNINTENTIONAL);
                 }
@@ -6013,7 +6574,7 @@ impl<'a> Checker<'a> {
                     && right != TY_ERROR
                     && left != TY_NEVER
                     && right != TY_NEVER
-                    && !self.types_overlap(left, right)
+                    && !self.comparison_types_overlap(left, right)
                 {
                     self.error_at(left_pos, DIAG_OPERATOR_TYPES);
                 }
@@ -6621,6 +7182,28 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn collect_boxed_augmentations(&mut self) -> Result<(), CheckError> {
+        let mut i = 0usize;
+        while i < BOX_NAMES.len() {
+            if let Some(symbol) = self.bound.lookup(self.bytes, 0, BOX_NAMES[i]) {
+                if (self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE) != 0 {
+                    self.box_symbols[i] = symbol;
+                    self.has_box_augmentations = true;
+                }
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < BOX_NAMES.len() {
+            let symbol = self.box_symbols[i];
+            if symbol != NONE {
+                self.resolve_type_symbol(symbol)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     fn run(mut self) -> Result<CheckedProgram, CheckError> {
         self.ingest_bind_diagnostics()?;
         if self.ast.root == NONE {
@@ -6633,6 +7216,7 @@ impl<'a> Checker<'a> {
                 diagnostics: self.diagnostics,
             });
         }
+        self.collect_boxed_augmentations()?;
         let first_stmt = self.ast.node(self.ast.root).first_child;
         self.collect_functions_in_list(first_stmt, NONE)?;
 
