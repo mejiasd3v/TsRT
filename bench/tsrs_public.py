@@ -64,7 +64,7 @@ def replay(command, cwd, prefix, env):
     return result.returncode, stdout.read_bytes() + stderr.read_bytes()
 
 
-def file_keys(output, cwd):
+def file_keys(output, cwd, *, ordered=False):
     keys = []
     for line in output.decode().splitlines():
         if line.startswith("bundled:///libs/"):
@@ -77,7 +77,7 @@ def file_keys(output, cwd):
             keys.append("lib/" + path.name)
         else:
             raise SystemExit(f"Unexpected project file: {line}")
-    return sorted(keys)
+    return keys if ordered else sorted(keys)
 
 
 def measure(shim, command, cwd, prefix, env, sibling):

@@ -188,6 +188,20 @@ TSRT_LIB_DIR="$PWD/.tools/tsrs/crates/tsrs_vfs/libs" build/rts-o3 \
 python3 tests/test_project.py --compiler build/rts-o3
 ```
 
+### Repeatable eligibility check
+
+The eligibility runner uses the original project commands and verifies the upstream tree hashes. It checks ordered file lists against pinned TSRS, the source order and library content against independent TypeScript, and the complete diagnostic output and exit status. It records TypeScript's effective options and the exact TsRT invocation. For each resolved input it captures the native AST or first error and compares the full AST with pinned TSRS. The file report counts a parse only if the CLI succeeds and reaches the file's actual end. It reports AST differences separately. A failure before binding identifies zero libraries consumed by the checker, even when discovery verified all 13 files.
+
+```sh
+out="$PWD/build/overnight-20261220/bench"
+python3 bench/tsrs_public_eligibility.py --suite "$out/.work/suite" \
+  --tsrt /path/to/optimized/rts-o3 --tsc "$(cat "$out/tsc-native.path")" \
+  --tsrs "$out/tsrs-9551cbe0-release" --tsrs-parser "$out/preserved/e8a1917-ccc165a/tsrs-parse" \
+  --libraries .tools/tsrs/crates/tsrs_vfs/libs --out "$out/eligibility-new"
+```
+
+Use a fresh output directory for each build. Read `run.json`, `source-parse.tsv` and `lib-parse.tsv` for counts, exact positions and source excerpts. The command performs no timing. Its exit status reports whether it completed the inspection. The per-project record reports graph and output parity.
+
 ## Candidate order after the catalog survey
 
 The survey read the exact root configs and reachable relative config parents for all 22 catalog rows. It applied TSRS overlays as input data, verified 20 distinct pinned Git trees, and checked sampled source blobs against their Git object IDs. The 71 probes include 69 TypeScript files and two JavaScript files read as data. Two TypeScript samples parsed on the namespace-capable `c8b3418` TsRT snapshot. No dependency installations, lifecycle hooks or workload scripts ran. Sample probes establish syntax barriers in real inputs. An individual sample can fall outside the configured program, and a passing sample does not establish project eligibility. Raw inventories and probe hashes are under `build/overnight-20261220/bench/survey/`.
