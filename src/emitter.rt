@@ -16,13 +16,14 @@
 
 use crate::checker::{self, split_var_decl};
 use crate::parser::{
-    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK,
-    NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
+    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_BREAK_STATEMENT,
+    NODE_CASE_CLAUSE,
+    NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_MULTILINE,
     NODE_FLAG_TRAILING_COMMA, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION,
     NODE_MODULE_DECLARATION, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
-    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_TYPE_ALIAS_DECLARATION,
+    NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION,
     NODE_TYPE_PARAMETER, NODE_TYPEOF_EXPRESSION,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
@@ -422,19 +423,25 @@ fn find_byte_outside_comments(
 #[inline(always)]
 fn is_erased_declaration(ast: &Ast, node: &parser::Node) -> bool {
     if node.kind == NODE_MODULE_DECLARATION {
-        return node.flags & NODE_FLAG_AMBIENT_CONTEXT != 0
-            || ast.has_declaration_modifier(node, Kind::DeclareKeyword)
-            || namespace_is_type_only(ast, node);
+        return is_ambient_declaration(ast, node) || namespace_is_type_only(ast, node);
     }
     node.kind == NODE_INTERFACE_DECLARATION || node.kind == NODE_TYPE_ALIAS_DECLARATION
-        || (node.kind == NODE_FUNCTION_DECLARATION || node.kind == NODE_VARIABLE_STATEMENT)
-            && (node.flags & NODE_FLAG_AMBIENT_CONTEXT != 0
-                || ast.has_declaration_modifier(node, Kind::DeclareKeyword))
+        || (node.kind == NODE_FUNCTION_DECLARATION || node.kind == NODE_VARIABLE_STATEMENT
+            || node.kind == NODE_ENUM_DECLARATION) && is_ambient_declaration(ast, node)
+}
+
+fn is_ambient_declaration(ast: &Ast, node: &parser::Node) -> bool {
+    node.flags & NODE_FLAG_AMBIENT_CONTEXT != 0
+        || ast.has_declaration_modifier(node, Kind::DeclareKeyword)
+}
+
+fn namespace_body<'a>(ast: &'a Ast, node: &parser::Node) -> &'a parser::Node {
+    let name = ast.declaration_child(node);
+    ast.node(ast.node(name).next_sibling)
 }
 
 fn namespace_is_type_only(ast: &Ast, node: &parser::Node) -> bool {
-    let name = ast.declaration_child(node);
-    let body = ast.node(ast.node(name).next_sibling);
+    let body = namespace_body(ast, node);
     if body.kind == NODE_MODULE_DECLARATION {
         return namespace_is_type_only(ast, body);
     }
@@ -451,6 +458,24 @@ fn namespace_is_type_only(ast: &Ast, node: &parser::Node) -> bool {
         statement = child.next_sibling;
     }
     true
+}
+
+fn ambient_namespace_has_const_enum(ast: &Ast, node: &parser::Node) -> bool {
+    let body = namespace_body(ast, node);
+    if body.kind == NODE_MODULE_DECLARATION {
+        return ambient_namespace_has_const_enum(ast, body);
+    }
+    let mut statement = body.first_child;
+    while statement != NONE {
+        let child = ast.node(statement);
+        if child.kind == NODE_ENUM_DECLARATION && ast.has_declaration_modifier(child, Kind::ConstKeyword)
+            || child.kind == NODE_MODULE_DECLARATION && ambient_namespace_has_const_enum(ast, child)
+        {
+            return true;
+        }
+        statement = child.next_sibling;
+    }
+    false
 }
 
 /// Return true if `bytes[start..end]` contains at least two line breaks (a blank line)
@@ -1804,6 +1829,113 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn emit_switch_statement(&mut self, node: parser::Node) -> Result<(), EmitError> {
+        let expression = *self.ast.node(node.first_child);
+        let block = *self.ast.node(expression.next_sibling);
+        let expression_start = self.ast.first_token_start(node.first_child);
+        let keyword_end = node.data + 6;
+        let lparen = find_byte_outside_comments(
+            self.bytes, keyword_end as usize, expression_start as usize, b'(',
+        ).ok_or(EmitError { pos: node.data, reason: "expected ( after switch" })? as u32;
+        let rparen = find_byte_outside_comments(
+            self.bytes, expression.end as usize, block.data as usize, b')',
+        ).ok_or(EmitError { pos: expression.end, reason: "expected ) after switch expression" })? as u32;
+
+        self.w.write_str("switch");
+        self.emit_trailing_comments(keyword_end, lparen);
+        self.w.write_space();
+        self.emit_next_leading_comments(keyword_end, lparen);
+        self.w.write_ascii('(');
+        self.emit_trailing_comments(lparen + 1, expression_start);
+        self.emit_next_leading_comments(lparen + 1, expression_start);
+        self.emit_expr(node.first_child)?;
+        self.emit_trailing_comments(expression.end, rparen);
+        self.emit_next_leading_comments(expression.end, rparen);
+        self.w.write_ascii(')');
+        self.emit_trailing_comments(rparen + 1, block.data);
+        self.w.write_space();
+        self.emit_next_leading_comments(rparen + 1, block.data);
+        self.emit_case_block(block)
+    }
+
+    fn emit_case_block(&mut self, block: parser::Node) -> Result<(), EmitError> {
+        let close = block.end - 1;
+        let mut clause = block.first_child;
+        let mut prior_end = block.data + 1;
+        let first_start = if clause == NONE { close } else { self.ast.node(clause).data };
+        self.w.write_ascii('{');
+        self.emit_trailing_comments(prior_end, first_start);
+        self.w.write_line();
+        self.w.increase_indent();
+        while clause != NONE {
+            let node = *self.ast.node(clause);
+            clause = node.next_sibling;
+            let next_start = if clause == NONE { close } else { self.ast.node(clause).data };
+            self.emit_leading_comments(prior_end, node.data, false);
+            self.emit_switch_clause(node, next_start)?;
+            prior_end = node.end;
+        }
+        self.emit_leading_comments(prior_end, close, false);
+        self.w.decrease_indent();
+        self.w.write_line();
+        self.w.write_ascii('}');
+        Ok(())
+    }
+
+    fn emit_switch_clause(&mut self, clause: parser::Node, next_start: u32) -> Result<(), EmitError> {
+        let (mut statement, head_end) = if clause.kind == NODE_CASE_CLAUSE {
+            let expression = clause.first_child;
+            let expression_node = *self.ast.node(expression);
+            let expression_start = self.ast.first_token_start(expression);
+            self.w.write_str("case");
+            self.emit_trailing_comments(clause.data + 4, expression_start);
+            self.w.write_space();
+            self.emit_next_leading_comments(clause.data + 4, expression_start);
+            self.emit_expr(expression)?;
+            (expression_node.next_sibling, expression_node.end)
+        } else {
+            self.w.write_str("default");
+            (clause.first_child, clause.data + 7)
+        };
+        let statement_start = if statement == NONE { clause.end } else { self.ast.first_token_start(statement) };
+        let colon = find_byte_outside_comments(self.bytes, head_end as usize, statement_start as usize, b':')
+            .ok_or(EmitError { pos: head_end, reason: "expected : after switch clause" })? as u32;
+        self.emit_trailing_comments(head_end, colon);
+        self.emit_next_leading_comments(head_end, colon);
+        self.w.write_ascii(':');
+
+        if statement == NONE {
+            self.emit_trailing_comments(colon + 1, next_start);
+            self.w.write_line();
+            return Ok(());
+        }
+        let first = *self.ast.node(statement);
+        if first.next_sibling == NONE
+            && !checker::has_line_break(self.bytes, clause.data as usize, statement_start as usize)
+        {
+            self.w.write_space();
+            self.emit_statement(statement, colon + 1, next_start, true)?;
+            self.emit_trailing_comments(first.end, next_start);
+            self.w.write_line();
+            return Ok(());
+        }
+
+        self.emit_trailing_comments(colon + 1, statement_start);
+        self.w.write_line();
+        self.w.increase_indent();
+        let mut prior_end = colon + 1;
+        while statement != NONE {
+            let node = *self.ast.node(statement);
+            let sibling = node.next_sibling;
+            let next_token = if sibling == NONE { next_start } else { self.ast.first_token_start(sibling) };
+            self.emit_statement(statement, prior_end, next_token, false)?;
+            statement = sibling;
+            prior_end = node.end;
+        }
+        self.w.decrease_indent();
+        Ok(())
+    }
+
     fn emit_statement(
         &mut self,
         stmt_id: u32,
@@ -1816,6 +1948,12 @@ impl<'a> Emitter<'a> {
         if self.ast.has_declaration_modifier(&sn, Kind::ExportKeyword) {
             return Err(EmitError { pos: sn.data, reason: "external module emission" });
         }
+        if kind == NODE_ENUM_DECLARATION && self.ast.has_declaration_modifier(&sn, Kind::ConstKeyword)
+            || kind == NODE_MODULE_DECLARATION && is_ambient_declaration(self.ast, &sn)
+                && ambient_namespace_has_const_enum(self.ast, &sn)
+        {
+            return Err(EmitError { pos: sn.data, reason: "const enum emission" });
+        }
         if is_erased_declaration(self.ast, &sn) {
             self.skip_comments_to(sn.end);
             if !single_line_container {
@@ -1826,6 +1964,9 @@ impl<'a> Emitter<'a> {
         if kind == NODE_MODULE_DECLARATION {
             return Err(EmitError { pos: sn.data, reason: "value namespace emission" });
         }
+        if kind == NODE_ENUM_DECLARATION {
+            return Err(EmitError { pos: sn.data, reason: "value enum emission" });
+        }
         let stmt_start = self.ast.first_token_start(stmt_id);
         self.emit_leading_comments(prev_end, stmt_start, single_line_container);
 
@@ -1835,6 +1976,8 @@ impl<'a> Emitter<'a> {
             self.emit_variable_statement(stmt_id)?;
         } else if kind == NODE_IF_STATEMENT {
             self.emit_if_statement(sn)?;
+        } else if kind == NODE_SWITCH_STATEMENT {
+            self.emit_switch_statement(sn)?;
         } else if kind == NODE_EXPRESSION_STATEMENT {
             self.emit_expr(sn.first_child)?;
             if sn.end > 0 && self.bytes[(sn.end - 1) as usize] == b';' {
@@ -1856,6 +1999,12 @@ impl<'a> Emitter<'a> {
                 }
             } else if sn.end > 0 && self.bytes[(sn.end - 1) as usize] == b';' {
                 self.emit_inline_comments(sn.data + 6, sn.end - 1, true, false);
+            }
+            self.w.write_ascii(';');
+        } else if kind == NODE_BREAK_STATEMENT {
+            self.w.write_str("break");
+            if sn.end > 0 && self.bytes[(sn.end - 1) as usize] == b';' {
+                self.emit_inline_comments(sn.data + 5, sn.end - 1, true, false);
             }
             self.w.write_ascii(';');
         } else if kind == NODE_EMPTY_STATEMENT {
