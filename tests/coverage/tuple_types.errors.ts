@@ -22,3 +22,9 @@ function needTuple(pair: [number, string]): number {
 
 needTuple([1]);
 needTuple([false, "label"]);
+
+function checkTupleUnion(pair: [number] | [number, string], mixed: [number] | { text: string }) {
+    const beyondBoth = pair[4];
+    const missingNumericMember = mixed[0];
+    const noncanonicalIndex = pair["1e0"];
+}

@@ -24,3 +24,6 @@ const tupleCount: number = flippedTuple[1];
 const tupleArray: (number | string)[] = flippedTuple;
 const tupleChoice: [number, string] | [boolean] = [1, "one"];
 const tupleResult = readTuple(tupleChoice, 1, 0);
+
+const tupleLengthName = "length";
+const namedTupleLength: 2 = flippedTuple[tupleLengthName];
