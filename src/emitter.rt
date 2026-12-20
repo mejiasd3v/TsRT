@@ -458,29 +458,6 @@ fn is_prologue_directive(ast: &Ast, stmt_id: u32) -> bool {
     ast.node(expr_id).kind == Kind::StringLiteral as u16
 }
 
-fn block_has_line_break_or_line_comment(bytes: &[u8], start: usize, end: usize) -> bool {
-    let limit = if end < bytes.len() { end } else { bytes.len() };
-    let mut i = start;
-    while i < limit {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            return true;
-        }
-        if b == 0xE2
-            && i + 2 < limit
-            && bytes[i + 1] == 0x80
-            && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9)
-        {
-            return true;
-        }
-        if b == b'/' && i + 1 < limit && bytes[i + 1] == b'/' {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 struct Emitter<'a> {
     source: &'a str,
     bytes: &'a [u8],
@@ -555,6 +532,26 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.w.write_space();
                 }
+            }
+        }
+    }
+
+    /// Skip comments on the same line immediately following an opening brace in a function body,
+    /// matching TSRS `Printer::emit_function_body` (which does not emit trailing comments on `{`).
+    fn skip_same_line_comments(&mut self, raw_start: u32, limit: u32) {
+        let end = limit as usize;
+        let mut pos = self.gap_start(raw_start);
+        if pos >= end || !has_byte(self.bytes, pos, end, b'/') {
+            return;
+        }
+        while let Some(c) = scan_next_comment(self.bytes, pos, end) {
+            if c.had_nl_before {
+                break;
+            }
+            pos = c.end as usize;
+            self.last_comment_pos = c.end;
+            if c.is_line {
+                break;
             }
         }
     }
@@ -650,7 +647,7 @@ impl<'a> Emitter<'a> {
             let mut pos = start;
             let mut emitted = false;
             while let Some(c) = scan_next_comment(self.bytes, pos, end) {
-                if !self.w.line_start && (space_if_no_nl || emitted) && !self.w.last_byte_ws {
+                if !self.w.line_start && !self.w.last_byte_ws {
                     self.w.write_space();
                 }
                 self.w.write_comment(self.source, self.bytes, c);
@@ -662,7 +659,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             if emitted {
-                if !self.w.line_start && !self.w.last_byte_ws {
+                if space_if_no_nl && !self.w.line_start && !self.w.last_byte_ws {
                     self.w.write_space();
                 }
             } else if space_if_no_nl {
@@ -673,7 +670,6 @@ impl<'a> Emitter<'a> {
         // Multiline gap (with optional comments before/after line break).
         let mut pos = start;
         let mut indented = false;
-        let mut had_comment_on_prev_line = false;
         while let Some(c) = scan_next_comment(self.bytes, pos, end) {
             if c.had_nl_before {
                 if !indented {
@@ -681,11 +677,10 @@ impl<'a> Emitter<'a> {
                     indented = true;
                 }
                 self.w.write_line();
-            } else if (space_if_no_nl || had_comment_on_prev_line) && !self.w.line_start {
+            } else if !self.w.line_start && !self.w.last_byte_ws {
                 self.w.write_space();
             }
             self.w.write_comment(self.source, self.bytes, c);
-            had_comment_on_prev_line = true;
             pos = c.end as usize;
             self.last_comment_pos = c.end;
             if c.is_line {
@@ -965,16 +960,17 @@ impl<'a> Emitter<'a> {
             true
         } else {
             (body_node.flags & NODE_FLAG_MULTILINE) != 0
-                || block_has_line_break_or_line_comment(
-                    self.bytes,
-                    lbrace as usize,
-                    body_node.end as usize,
-                )
+                || checker::has_line_break(self.bytes, lbrace as usize, rbrace as usize)
         };
 
         self.w.write_ascii('{');
         if is_empty {
             if multiline {
+                if force_multiline_if_non_empty {
+                    self.emit_trailing_comments(lbrace + 1, rbrace);
+                } else {
+                    self.skip_same_line_comments(lbrace + 1, rbrace);
+                }
                 self.w.increase_indent();
                 self.w.write_line();
                 self.emit_leading_comments(lbrace + 1, rbrace, false);
@@ -1021,9 +1017,16 @@ impl<'a> Emitter<'a> {
         }
 
         // Multi-line body.
+        let first_stmt = body_node.first_child;
+        let first_tok = self.ast.first_token_start(first_stmt);
+        if force_multiline_if_non_empty {
+            self.emit_trailing_comments(lbrace + 1, first_tok);
+        } else {
+            self.skip_same_line_comments(lbrace + 1, first_tok);
+        }
         self.w.increase_indent();
         self.w.write_line();
-        let mut cur = body_node.first_child;
+        let mut cur = first_stmt;
         let mut prev_end = lbrace + 1;
         while cur != NONE {
             let cn = *self.ast.node(cur);

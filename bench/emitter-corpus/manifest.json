@@ -59,6 +59,10 @@
       "tier": "extended",
       "topic": "nested blocks, shadowing, var hoisting, parameter reuse across functions"
     },
+    "printer_edge_cases.ts": {
+      "tier": "compiler",
+      "topic": "comment-like strings in single-line functions, opening-brace trailing comments, and Error.isError dot comment spacing"
+    },
     "strict_directive_after_comment.ts": {
       "tier": "compiler",
       "topic": "existing use strict directive preceded by leading line comment"
