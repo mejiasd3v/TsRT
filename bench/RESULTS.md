@@ -2,14 +2,82 @@
 
 Comparison of the plain skip-trivia TypeScript scanner (`kind`, `start`, `end`
 byte spans; no rescans) across upstream `tsrs`, host `rustc -O`, and native
-Rattle builds. The current confirmed run (`b399fc0`) is directly below; the
-`b8b3bc3` span run, the `043e783` dispatch run, and Sections 1–3 are preserved
-as **historical runs** (Sections 1–3 predate `bench/corpus/dispatch_boundaries.ts`,
-added in `043e783`).
+Rattle builds. The current confirmed run (`824a006`) is directly below; the
+`b399fc0` packed-keyword run, the `b8b3bc3` span run, the `043e783` dispatch
+run, and Sections 1–3 are preserved as **historical runs** (Sections 1–3 predate
+`bench/corpus/dispatch_boundaries.ts`, added in `043e783`).
 
 ---
 
-## Current Confirmation — Packed Keyword Lookup Tables (`b399fc0`, 64 MiB × 6 workloads)
+## Current Confirmation — Bounded SWAR Comment Scanning (`824a006`, 64 MiB × 6 workloads)
+
+- **Repo commit**: `824a006601a517e28d50bc7e057ea2e87826e842` (atop `3d682e3` / `b399fc0`; Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `--unproved -O3 --whole-program --no-fallback --threads 2`, `o3_declined_note=none`, `elapsed_s=1.507`)
+- **Scanner diff**: `src/scanner.rt` `+321 -33` (`net +288` LOC; zero `unsafe`, bounded `pos <= len - 8` / `pos <= len - 16` word reads, scalar tail for `< 8` bytes).
+- **Benchmark JSON**: `build/bench-comments-final.json` (local untracked artifact, `ok=True`, exit status `0`, 64 MiB/run, 2 warmups, 9 trials, **pinned CPU `7`**, `rss_source=c_wait4_shim`, unmodified `bench/bench.py`)
+- **Wall time**: `56.309 s` total benchmark command wall time (`exit_status=0`); sum of timed trials = **`40.232 s`** (6 workloads × 4 engines × 9 trials); `loadavg` `1.77 1.76 2.36` before → `1.61 1.72 2.31` after.
+- **Environment**: `Linux-7.3.6-17-omarchy-x86_64-with-glibc2.44`, `Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz` (z440).
+- **Engines & SHA-256** (prior `b399fc0` builds preserved as `build/rts-o3-pre-comments`, `build/rts-o3-pre-comments.meta`, `build/rts-host-pre-comments`):
+  - **`tsrs`**: `build/tsrs-scan` (`48a83065416f1ab9ec51bdf9fecf3f34e6026e45cb0f7f0d8098cfd5a66722d4`)
+  - **`pre-o3`**: `build/rts-o3-pre-comments` (`5e75c9e361515d811b7e6c801ff9589a9ae76cc26b17209b16daf460fa4aac02`)
+  - **`host`**: `build/rts-host` (`5c0ebf574e4a`)
+  - **`rts-o3`**: `build/rts-o3` (`d69bd2bfc2e744d0648f89a61319357dad58c96d1d0978aaff1dcd5430cfd149`)
+
+### Commands
+
+```sh
+./scripts/test-host.sh
+THREADS=2 ./scripts/build-o3.sh
+python3 tests/differential.py --compiler build/rts-o3
+python3 tests/test_comments.py --engine build/rts-o3 --error-ref build/rts-o3-pre-comments
+python3 tests/test_comments.py --engine build/rts-host --error-ref build/rts-host-pre-comments
+python3 tests/test_keywords.py --engine build/rts-o3 --error-ref build/rts-o3-pre-comments
+python3 tests/test_keywords.py --engine build/rts-host --error-ref build/rts-host-pre-comments
+python3 bench/bench.py \
+  --engine tsrs="$PWD/build/tsrs-scan" \
+  --engine pre-o3="$PWD/build/rts-o3-pre-comments" \
+  --engine host="$PWD/build/rts-host" \
+  --engine rts-o3="$PWD/build/rts-o3" \
+  --reference tsrs \
+  --arena-check \
+  --workloads small,medium,large,comment_heavy,identifier_keyword,crlf \
+  --target-mib 64 \
+  --warmups 2 \
+  --trials 9 \
+  --cpu 7 \
+  --json build/bench-comments-final.json
+```
+
+### 64 MiB 4-engine results (2 warmups + 9 trials, rotated order, CPU `7`)
+
+| Workload | `tsrs` MiB/s (wall ms) | `pre-o3` MiB/s (wall ms) | `host` MiB/s (wall ms) | **`rts-o3` MiB/s (IQR, wall ms)** | vs `pre-o3` | vs `host` | vs `tsrs` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `small` | 209.4 (305.65) | 353.6 (181.02) | 312.4 (204.87) | **358.7 (2.5, 178.45)** | **1.01x** | **1.15x** | **1.71x** |
+| `medium` | 212.1 (301.76) | 358.4 (178.61) | 314.2 (203.70) | **364.0 (1.3, 175.83)** | **1.02x** | **1.16x** | **1.72x** |
+| `large` | 211.3 (302.95) | 351.6 (182.05) | 311.3 (205.59) | **357.0 (4.0, 179.27)** | **1.02x** | **1.15x** | **1.69x** |
+| `comment_heavy` | 721.7 (88.68) | 713.2 (89.74) | 1830.2 (34.97) | **2158.1 (19.4, 29.66)** | **3.03x** | **1.18x** | **2.99x** |
+| `identifier_keyword` | 257.9 (248.19) | 429.0 (149.22) | 362.8 (176.47) | **428.4 (2.7, 149.42)** | **1.00x** | **1.18x** | **1.66x** |
+| `crlf` | 201.5 (317.67) | 355.6 (179.99) | 314.6 (203.44) | **349.8 (57.4, 183.00)** | **0.98x** | **1.11x** | **1.74x** |
+
+Peak RSS (`rts-o3` vs `host` vs `tsrs`): `small` `0.49 / 2.18 / 2.64` MiB, `medium` `0.88 / 3.25 / 3.73` MiB, `large` `7.88 / 10.25 / 10.76` MiB, `comment_heavy` `1.97 / 3.94 / 4.62` MiB, `identifier_keyword` `1.97 / 3.97 / 4.61` MiB, `crlf` `1.97 / 4.12 / 4.65` MiB.
+
+### Correctness, microprofiles & limitations
+
+- `./scripts/test-host.sh` and `python3 tests/differential.py --compiler build/rts-o3`: `Checked 3 unsupported inputs`, `13 fixtures, 0 failures`.
+- 4-way scanner differential (`bench/bench.py`): **PASS (20/20)**.
+- `tests/test_comments.py` (with `--error-ref` against `*-pre-comments`): **PASS (34 checks)** on both `build/rts-o3` and `build/rts-host` (28 checks on `pre-o3` before update). Covers 8/16-byte alignment, LF/CR/CRLF, U+2028/U+2029 and near misses, VT/FF/TAB/NUL, dense/alternating `*` runs, slash operators, EOF, consecutive/unterminated comment diagnostics, and ASCII `return` + comment checks.
+- `tests/test_keywords.py` (with `--error-ref` against `*-pre-comments`): **PASS (1,846 cases)** on both `build/rts-o3` and `build/rts-host`.
+- Arena check (`bench/corpus/arena_alloc.ts`, `r=1 → 100 → 1000`): `tsrs` `2,672 → 2,684 → 2,692 KiB (+20 KiB)`, `pre-o3` `492 → 508 → 508 KiB (+16 KiB)`, `host` `2,208 → 2,280 → 2,064 KiB (-144 KiB)`, `rts-o3` `544 → 512 → 516 KiB (-28 KiB)`.
+- Stress / microprofiles (CPU `7`, median of 5 runs, `rts-o3` vs `pre-o3` vs `tsrs`): `dense_stars_pre_nl` `1556.1 / 689.4 / 215.4` MiB/s, `dense_stars_post_nl` `1559.1 / 687.1 / 722.7`, `alt_stars_pre_nl` `1890.2 / 773.6 / 342.2`, `alt_stars_post_nl` `1546.6 / 781.2 / 1450.6`, `ml_stars_in` `1190.9 / 707.8 / 252.6`, `ml_stars_nl` `1833.8 / 730.0 / 257.7`, `ml_jsdoc_stars` `2561.5 / 725.7 / 557.3`, `ml_tiny_nl` `531.4 / 410.0 / 203.0`, `sl_tiny_1ch` `482.7 / 319.8 / 218.1`, `sl_tiny_empty` `369.5 / 257.9 / 199.8`, `realistic_mixed` `816.7 / 544.9 / 431.5`.
+- **Limitations**:
+  - `ml_tiny_in` (`a/*b*/a/*b*/...`): `rts-o3` `248.0` MiB/s vs `pre-o3` `324.4` MiB/s (`0.76x`; still `1.56x` TSRS `158.6`) — even with the 2-byte direct close check, `scan_slash_trivia` spills/restores callee-saved registers and loads SWAR constants on every `/*b*/` call.
+  - `crlf` in `bench-comments-final.json` experienced transient scheduling jitter across **all 4 engines** (`IQR`: `tsrs` `23.4`, `pre-o3` `20.6`, `host` `28.6`, `rts-o3` `57.4` MiB/s).
+  - `swar_line_hit` stops on `0x0B`/`0x0C` (VT/FF) as harmless false positives; comments dense with `0xE2` characters still check for U+2028/U+2029.
+  - `src/main.rt`'s `advance_line_col` only counts ASCII LF/CR for `token.line`, so `tests/test_comments.py` avoids asserting U+2028/U+2029 line-number behavior in compiler mode (scanner `FLAG_PRECEDING_LINE_BREAK` is unaffected).
+  - Native Rattle build is `--unproved`; `large` skips Python `REPEATS=0` dump re-parse (still checked via `REPEATS=1` and cumulative checksums).
+
+---
+
+## Historical Confirmation — Packed Keyword Lookup Tables (`b399fc0`, 64 MiB × 6 workloads)
 
 - **Repo commit**: `b399fc0272b6fba4978825508c93701e8d10ce52` (atop `b8b3bc38ebfc4fc3633eed37ba6be5d07d317fb5`; Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, `stage5-installed`, `--unproved -O3 --whole-program --no-fallback --threads 2`, `o3_declined_note=none`, `elapsed_s=1.440`)
 - **TSRS commit**: `9551cbe0ec390411cd563b46068ea008ab336dfb` (keyword tables generated and verified by `scripts/gen_kw_tables.py`)
