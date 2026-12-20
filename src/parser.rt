@@ -22,23 +22,29 @@ use crate::scanner::{
 pub const NONE: u32 = u32::MAX;
 
 // TSRS `tsrs_ast::Kind` discriminants for parse-tree nodes (commit 9551cbe0ec390411cd563b46068ea008ab336dfb).
+pub const NODE_TYPE_PARAMETER: u16 = 169;
 pub const NODE_PARAMETER: u16 = 170;
 pub const NODE_PROPERTY_SIGNATURE: u16 = 172;
 pub const NODE_TYPE_REFERENCE: u16 = 184;
 pub const NODE_TYPE_LITERAL: u16 = 188;
 pub const NODE_ARRAY_TYPE: u16 = 189;
+pub const NODE_UNION_TYPE: u16 = 193;
+pub const NODE_PARENTHESIZED_TYPE: u16 = 197;
+pub const NODE_LITERAL_TYPE: u16 = 202;
 pub const NODE_ARRAY_LITERAL_EXPRESSION: u16 = 210;
 pub const NODE_OBJECT_LITERAL_EXPRESSION: u16 = 211;
 pub const NODE_PROPERTY_ACCESS_EXPRESSION: u16 = 212;
 pub const NODE_ELEMENT_ACCESS_EXPRESSION: u16 = 213;
 pub const NODE_CALL_EXPRESSION: u16 = 214;
 pub const NODE_PARENTHESIZED_EXPRESSION: u16 = 218;
+pub const NODE_TYPEOF_EXPRESSION: u16 = 222;
 pub const NODE_PREFIX_UNARY_EXPRESSION: u16 = 225;
 pub const NODE_BINARY_EXPRESSION: u16 = 227;
 pub const NODE_BLOCK: u16 = 242;
 pub const NODE_EMPTY_STATEMENT: u16 = 243;
 pub const NODE_VARIABLE_STATEMENT: u16 = 244;
 pub const NODE_EXPRESSION_STATEMENT: u16 = 245;
+pub const NODE_IF_STATEMENT: u16 = 246;
 pub const NODE_RETURN_STATEMENT: u16 = 254;
 pub const NODE_VARIABLE_DECLARATION: u16 = 261;
 pub const NODE_VARIABLE_DECLARATION_LIST: u16 = 262;
@@ -86,6 +92,8 @@ pub struct Node {
     // For PrefixUnaryExpression: operator `token_start` (operator Kind is in `flags`).
     // For statements/Block/ParenthesizedExpression/TypeLiteral/ArrayLiteral/ObjectLiteral:
     // leading keyword or opening punct `token_start`.
+    // For TypeOfExpression/ParenthesizedType/UnionType: leading `token_start`.
+    // For CallExpression: number of explicit type arguments following the callee.
     // For PropertySignature/ArrayType/PropertyAssignment/ShorthandPropertyAssignment/
     // ElementAccessExpression: `0` (use `first_token_start`).
     pub data: u32,
@@ -128,6 +136,8 @@ impl Ast {
                 || n.kind == NODE_PARAMETER
                 || n.kind == NODE_PROPERTY_SIGNATURE
                 || n.kind == NODE_TYPE_REFERENCE
+                || n.kind == NODE_TYPE_PARAMETER
+                || n.kind == NODE_LITERAL_TYPE
                 || n.kind == NODE_ARRAY_TYPE
                 || n.kind == NODE_PROPERTY_ASSIGNMENT
                 || n.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT
@@ -319,6 +329,8 @@ pub struct Parser<'a> {
     token: Kind,
     nodes: Vec<Node>,
     error: Option<ParseError>,
+    probing_call_types: bool,
+    unsupported_call_type: Option<ParseError>,
 }
 
 impl<'a> Parser<'a> {
@@ -329,6 +341,8 @@ impl<'a> Parser<'a> {
             token: Kind::Unknown,
             nodes: Vec::with_capacity(if cap < 64 { 64 } else { cap }),
             error: None,
+            probing_call_types: false,
+            unsupported_call_type: None,
         };
         p.next_token();
         p
@@ -559,6 +573,64 @@ impl<'a> Parser<'a> {
 
     fn parse_type(&mut self) -> u32 {
         let pos = self.node_pos();
+        let start = self.token_start();
+        let leading_bar = self.parse_optional(Kind::BarToken);
+        let first = self.parse_intersection_or_higher();
+        if self.error.is_some() {
+            return NONE;
+        }
+        if !leading_bar && self.token != Kind::BarToken {
+            return first;
+        }
+
+        let mut last = first;
+        while self.parse_optional(Kind::BarToken) {
+            let arm = self.parse_intersection_or_higher();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.nodes[last as usize].next_sibling = arm;
+            last = arm;
+        }
+        self.alloc_node(NODE_UNION_TYPE, 0, pos, self.node_pos(), first, start)
+    }
+
+    // Some unsupported types are also expressions. During call lookahead,
+    // read their type shape to decide whether to report an unsupported call
+    // or to let the binary expression parser consume the '<'.
+    fn allow_type_probe(&mut self, reason: &'static str) -> bool {
+        let pos = self.token_start();
+        if !self.probing_call_types {
+            self.set_error(pos, reason);
+            return false;
+        }
+        if self.unsupported_call_type.is_none() {
+            self.unsupported_call_type = Some(ParseError { pos, reason });
+        }
+        true
+    }
+
+    fn parse_intersection_or_higher(&mut self) -> u32 {
+        let leading_ampersand = self.token == Kind::AmpersandToken;
+        if leading_ampersand {
+            if !self.allow_type_probe("intersection type") {
+                return NONE;
+            }
+            self.next_token();
+        }
+        let first = self.parse_array_type_or_higher();
+        while self.token == Kind::AmpersandToken {
+            if !self.allow_type_probe("intersection type") {
+                return NONE;
+            }
+            self.next_token();
+            self.parse_array_type_or_higher();
+        }
+        first
+    }
+
+    fn parse_array_type_or_higher(&mut self) -> u32 {
+        let pos = self.node_pos();
         let mut type_node = self.parse_non_array_type();
         if self.error.is_some() {
             return NONE;
@@ -566,9 +638,14 @@ impl<'a> Parser<'a> {
         while !self.has_preceding_line_break() && self.token == Kind::OpenBracketToken {
             self.next_token();
             if self.token != Kind::CloseBracketToken {
-                return self.set_error(self.token_start(), "expected ] in array type");
+                if !self.allow_type_probe("indexed access type") {
+                    return NONE;
+                }
+                self.parse_type();
             }
-            self.next_token();
+            if !self.parse_expected(Kind::CloseBracketToken, "expected ] in array type") {
+                return NONE;
+            }
             let end = self.node_pos();
             type_node = self.alloc_node(NODE_ARRAY_TYPE, 0, pos, end, type_node, 0);
             if self.error.is_some() {
@@ -584,31 +661,178 @@ impl<'a> Parser<'a> {
             let tok_start = self.token_start();
             let kind = self.token as u16;
             self.next_token();
+            if self.probing_call_types && self.token == Kind::DotToken {
+                self.probe_qualified_type_name();
+            }
             let end = self.node_pos();
             return self.alloc_node(kind, 0, pos, end, NONE, tok_start);
         }
-        if self.token == Kind::OpenBraceToken {
-            return self.parse_type_literal();
+        let pos = self.node_pos();
+        match self.token {
+            Kind::OpenBraceToken => self.parse_type_literal(),
+            Kind::OpenBracketToken => self.probe_tuple_type(),
+            Kind::OpenParenToken => {
+                let start = self.token_start();
+                self.next_token();
+                let inner = self.parse_type();
+                if self.error.is_some()
+                    || !self.parse_expected(Kind::CloseParenToken, "expected ) in type")
+                {
+                    return NONE;
+                }
+                self.alloc_node(NODE_PARENTHESIZED_TYPE, 0, pos, self.node_pos(), inner, start)
+            }
+            Kind::StringLiteral | Kind::NumericLiteral | Kind::TrueKeyword | Kind::FalseKeyword
+            | Kind::NullKeyword => {
+                let literal = self.parse_primary_expression();
+                if self.error.is_some() {
+                    return NONE;
+                }
+                self.alloc_node(NODE_LITERAL_TYPE, 0, pos, self.node_pos(), literal, 0)
+            }
+            Kind::MinusToken => {
+                if !self.allow_type_probe("negative literal type") {
+                    return NONE;
+                }
+                self.next_token();
+                if self.token != Kind::NumericLiteral && self.token != Kind::BigIntLiteral {
+                    return self.set_error(self.token_start(), "expected numeric literal");
+                }
+                self.parse_token_node()
+            }
+            Kind::TypeOfKeyword => {
+                if !self.allow_type_probe("type query") {
+                    return NONE;
+                }
+                self.next_token();
+                let name = self.parse_identifier_name();
+                self.probe_qualified_type_name();
+                name
+            }
+            Kind::KeyOfKeyword | Kind::UniqueKeyword | Kind::ReadonlyKeyword | Kind::InferKeyword => {
+                let start = self.token_start();
+                if !self.allow_type_probe("type operator") {
+                    return NONE;
+                }
+                self.next_token();
+                if self.token == Kind::DotToken {
+                    self.probe_qualified_type_name();
+                    return self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, self.node_pos(), NONE, 0);
+                }
+                if self.token == Kind::GreaterThanToken {
+                    return self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, self.node_pos(), NONE, start);
+                }
+                self.parse_array_type_or_higher()
+            }
+            kind => {
+                if !is_binding_identifier_kind(kind) {
+                    return self.set_error(self.token_start(), "type annotation");
+                }
+                let name = self.parse_binding_identifier();
+                if self.error.is_some() {
+                    return NONE;
+                }
+                self.probe_qualified_type_name();
+                if self.error.is_some() {
+                    return NONE;
+                }
+                if self.token == Kind::LessThanToken && !self.has_preceding_line_break() {
+                    self.parse_type_arguments(name, false);
+                    if self.error.is_some() {
+                        return NONE;
+                    }
+                }
+                self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, self.node_pos(), name, 0)
+            }
         }
-        if self.token == Kind::OpenBracketToken {
-            return self.set_error(self.token_start(), "tuple type");
+    }
+
+    fn probe_qualified_type_name(&mut self) {
+        if self.token == Kind::DotToken && self.allow_type_probe("qualified type name") {
+            while self.parse_optional(Kind::DotToken) {
+                self.parse_identifier_name();
+            }
         }
-        if is_binding_identifier_kind(self.token) {
+    }
+
+    fn probe_tuple_type(&mut self) -> u32 {
+        if !self.allow_type_probe("tuple type") {
+            return NONE;
+        }
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.next_token();
+        while self.token != Kind::CloseBracketToken {
+            self.parse_type();
+            if self.error.is_some() || !self.parse_optional(Kind::CommaToken) {
+                break;
+            }
+        }
+        self.parse_expected(Kind::CloseBracketToken, "expected ] in tuple");
+        // The probe never publishes its nodes. Keep only a placeholder span.
+        self.alloc_node(NODE_TYPE_LITERAL, 0, pos, self.node_pos(), NONE, start)
+    }
+
+    fn parse_type_arguments(&mut self, mut last: u32, in_expression: bool) -> u32 {
+        self.next_token(); // <
+        let mut count = 0;
+        loop {
+            let argument = self.parse_type();
+            if self.error.is_some() {
+                return 0;
+            }
+            self.nodes[last as usize].next_sibling = argument;
+            last = argument;
+            count += 1;
+            let comma_start = self.token_start();
+            if !self.parse_optional(Kind::CommaToken) {
+                break;
+            }
+            if self.token == Kind::GreaterThanToken {
+                if !self.probing_call_types {
+                    return self.set_error(comma_start, "trailing comma in type arguments");
+                }
+                if self.unsupported_call_type.is_none() {
+                    self.unsupported_call_type = Some(ParseError {
+                        pos: comma_start,
+                        reason: "trailing comma in type arguments",
+                    });
+                }
+                break;
+            }
+        }
+        // A trailing >=, >> or >>> belongs to a binary expression. Nested
+        // type references still consume exactly one closing angle each.
+        if in_expression && self.token == Kind::GreaterThanToken
+            && self.scanner.re_scan_greater_than_token() != Kind::GreaterThanToken
+        {
+            return self.set_error(self.token_start(), "expected > in call type arguments");
+        }
+        self.parse_expected(Kind::GreaterThanToken, "expected > in type arguments");
+        count
+    }
+
+    fn parse_type_parameters(&mut self, first: &mut u32, last: &mut u32) {
+        if !self.parse_optional(Kind::LessThanToken) {
+            return;
+        }
+        loop {
             let pos = self.node_pos();
             let name = self.parse_binding_identifier();
             if self.error.is_some() {
-                return NONE;
+                return;
             }
-            if self.token == Kind::LessThanToken {
-                return self.set_error(self.token_start(), "type arguments");
+            if self.token == Kind::ExtendsKeyword || self.token == Kind::EqualsToken {
+                self.set_error(self.token_start(), "type parameter constraints and defaults");
+                return;
             }
-            if self.token == Kind::DotToken {
-                return self.set_error(self.token_start(), "qualified type name");
+            let parameter = self.alloc_node(NODE_TYPE_PARAMETER, 0, pos, self.node_pos(), name, 0);
+            self.link_child(first, last, parameter);
+            if !self.parse_optional(Kind::CommaToken) || self.token == Kind::GreaterThanToken {
+                break;
             }
-            let end = self.node_pos();
-            return self.alloc_node(NODE_TYPE_REFERENCE, 0, pos, end, name, 0);
         }
-        self.set_error(self.token_start(), "type annotation")
+        self.parse_expected(Kind::GreaterThanToken, "expected > in type parameters");
     }
 
     fn parse_type_literal(&mut self) -> u32 {
@@ -663,20 +887,21 @@ impl<'a> Parser<'a> {
         self.link_child(&mut first, &mut last, name);
 
         if self.token == Kind::QuestionToken {
-            return self.set_error(self.token_start(), "optional property signature");
+            let question = self.parse_token_node();
+            self.link_child(&mut first, &mut last, question);
         }
         if self.token == Kind::OpenParenToken || self.token == Kind::LessThanToken {
             return self.set_error(self.token_start(), "method signature");
         }
-        if !self.parse_expected(Kind::ColonToken, "expected :") {
+        if self.parse_optional(Kind::ColonToken) {
+            let type_node = self.parse_type();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.link_child(&mut first, &mut last, type_node);
+        } else if !self.allow_type_probe("expected :") {
             return NONE;
         }
-
-        let type_node = self.parse_type();
-        if self.error.is_some() {
-            return NONE;
-        }
-        self.link_child(&mut first, &mut last, type_node);
 
         if !self.parse_optional(Kind::CommaToken) {
             self.parse_semicolon();
@@ -716,6 +941,7 @@ impl<'a> Parser<'a> {
                 }
             }
             Kind::ReturnKeyword => self.parse_return_statement(),
+            Kind::IfKeyword => self.parse_if_statement(),
             Kind::OpenBraceToken => self.parse_block(),
             _ => self.parse_expression_statement(),
         }
@@ -736,8 +962,9 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, name);
 
-        if self.token == Kind::LessThanToken {
-            return self.set_error(self.token_start(), "generic interface");
+        self.parse_type_parameters(&mut first, &mut last);
+        if self.error.is_some() {
+            return NONE;
         }
         if self.token == Kind::ExtendsKeyword {
             let clause = self.parse_interface_extends_clause();
@@ -804,8 +1031,9 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, name);
 
-        if self.token == Kind::LessThanToken {
-            return self.set_error(self.token_start(), "generic type alias");
+        self.parse_type_parameters(&mut first, &mut last);
+        if self.error.is_some() {
+            return NONE;
         }
         if !self.parse_expected(Kind::EqualsToken, "expected =") {
             return NONE;
@@ -907,6 +1135,10 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, name);
 
+        self.parse_type_parameters(&mut first, &mut last);
+        if self.error.is_some() {
+            return NONE;
+        }
         if !self.parse_expected(Kind::OpenParenToken, "expected (") {
             return NONE;
         }
@@ -1014,6 +1246,54 @@ impl<'a> Parser<'a> {
         self.alloc_node(NODE_RETURN_STATEMENT, 0, pos, end, expr, ret_start)
     }
 
+    fn parse_if_statement(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.next_token();
+        if !self.parse_expected(Kind::OpenParenToken, "expected ( after if") {
+            return NONE;
+        }
+        let condition = self.parse_binary_expression_or_higher(PREC_CONDITIONAL);
+        if self.error.is_some()
+            || !self.parse_expected(Kind::CloseParenToken, "expected ) after if condition")
+        {
+            return NONE;
+        }
+        let then_statement = self.parse_if_branch();
+        if self.error.is_some() {
+            return NONE;
+        }
+        if self.nodes[then_statement as usize].kind == NODE_EMPTY_STATEMENT {
+            return self.set_error(self.nodes[then_statement as usize].data, "empty if body");
+        }
+        self.nodes[condition as usize].next_sibling = then_statement;
+        if self.parse_optional(Kind::ElseKeyword) {
+            let else_statement = self.parse_if_branch();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.nodes[then_statement as usize].next_sibling = else_statement;
+        }
+        self.alloc_node(NODE_IF_STATEMENT, 0, pos, self.node_pos(), condition, start)
+    }
+
+    fn parse_if_branch(&mut self) -> u32 {
+        let branch = self.parse_statement();
+        if self.error.is_some() {
+            return NONE;
+        }
+        let node = self.nodes[branch as usize];
+        if node.kind == NODE_FUNCTION_DECLARATION
+            || node.kind == NODE_INTERFACE_DECLARATION
+            || node.kind == NODE_TYPE_ALIAS_DECLARATION
+            || node.kind == NODE_VARIABLE_STATEMENT
+                && self.nodes[node.first_child as usize].flags != NODE_FLAG_VAR
+        {
+            return self.set_error(node.data, "if branch declaration requires a block");
+        }
+        branch
+    }
+
     fn parse_expression_statement(&mut self) -> u32 {
         let pos = self.node_pos();
         let expr = self.parse_binary_expression_or_higher(PREC_CONDITIONAL);
@@ -1063,7 +1343,8 @@ impl<'a> Parser<'a> {
 
     fn parse_unary_expression_or_higher(&mut self) -> u32 {
         match self.token {
-            Kind::PlusToken | Kind::MinusToken | Kind::TildeToken | Kind::ExclamationToken => {
+            Kind::PlusToken | Kind::MinusToken | Kind::TildeToken | Kind::ExclamationToken
+            | Kind::TypeOfKeyword => {
                 let pos = self.node_pos();
                 let op_start = self.token_start();
                 let op_kind = self.token as u16;
@@ -1079,14 +1360,11 @@ impl<'a> Parser<'a> {
                     );
                 }
                 let end = self.node_pos();
-                self.alloc_node(
-                    NODE_PREFIX_UNARY_EXPRESSION,
-                    op_kind,
-                    pos,
-                    end,
-                    operand,
-                    op_start,
-                )
+                if op_kind == Kind::TypeOfKeyword as u16 {
+                    self.alloc_node(NODE_TYPEOF_EXPRESSION, 0, pos, end, operand, op_start)
+                } else {
+                    self.alloc_node(NODE_PREFIX_UNARY_EXPRESSION, op_kind, pos, end, operand, op_start)
+                }
             }
             Kind::PlusPlusToken | Kind::MinusMinusToken => {
                 self.set_error(self.token_start(), "increment or decrement")
@@ -1137,9 +1415,14 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            let mut last = expr;
+            let type_argument_count = if self.token == Kind::LessThanToken {
+                self.try_parse_call_type_arguments(expr, &mut last)
+            } else {
+                0
+            };
             if self.parse_optional(Kind::OpenParenToken) {
                 let first = expr;
-                let mut last = expr;
                 if !self.parse_optional(Kind::CloseParenToken) {
                     loop {
                         let arg = self.parse_binary_expression_or_higher(PREC_CONDITIONAL);
@@ -1160,7 +1443,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let end = self.node_pos();
-                expr = self.alloc_node(NODE_CALL_EXPRESSION, 0, pos, end, first, 0);
+                expr = self.alloc_node(NODE_CALL_EXPRESSION, 0, pos, end, first, type_argument_count);
                 if self.error.is_some() {
                     return NONE;
                 }
@@ -1169,6 +1452,49 @@ impl<'a> Parser<'a> {
             break;
         }
         expr
+    }
+
+    fn try_parse_call_type_arguments(&mut self, callee: u32, last: &mut u32) -> u32 {
+        // Restore the scanner and arena when '<' is a relational operator.
+        let scanner = self.scanner.save_state();
+        let node_count = self.nodes.len();
+        self.probing_call_types = true;
+        let count = self.parse_type_arguments(callee, true);
+        self.probing_call_types = false;
+        let unsupported = self.unsupported_call_type;
+        self.unsupported_call_type = None;
+        if self.error.is_none() && self.token == Kind::OpenParenToken {
+            if let Some(err) = unsupported {
+                self.set_error(err.pos, err.reason);
+                return 0;
+            }
+            for _ in 0..count {
+                *last = self.nodes[*last as usize].next_sibling;
+            }
+            return count;
+        }
+        if self.error.is_none() && self.can_follow_instantiation_expression() {
+            self.set_error(self.token_start(), "stand-alone type arguments");
+            return 0;
+        }
+        self.scanner.restore_state(scanner);
+        self.token = Kind::LessThanToken;
+        self.error = None;
+        self.nodes.truncate(node_count);
+        self.nodes[callee as usize].next_sibling = NONE;
+        0
+    }
+
+    fn can_follow_instantiation_expression(&self) -> bool {
+        // Mirror TSRS's lookahead for a type argument list followed by a
+        // newline or a token that does not start the right side of '>'.
+        match self.token {
+            Kind::LessThanToken | Kind::GreaterThanToken | Kind::PlusToken | Kind::MinusToken => false,
+            Kind::OpenBraceToken | Kind::OpenBracketToken | Kind::TrueKeyword | Kind::FalseKeyword
+            | Kind::NullKeyword | Kind::NumericLiteral | Kind::BigIntLiteral | Kind::StringLiteral
+            | Kind::TypeOfKeyword | Kind::TildeToken | Kind::ExclamationToken => self.has_preceding_line_break(),
+            kind => self.has_preceding_line_break() || !is_binding_identifier_kind(kind),
+        }
     }
 
     fn parse_array_literal_expression(&mut self) -> u32 {
