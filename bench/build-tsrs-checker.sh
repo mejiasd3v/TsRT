@@ -3,9 +3,36 @@
 # Generates an isolated standalone crate under gitignored build/checker-ref/ so .tools/tsrs
 # is never written to, while linking the exact pinned tsrs_core/tsrs_ast/tsrs_parser/tsrs_binder/
 # tsrs_checker crates plus mimalloc-safe with the same release profile as upstream .tools/tsrs/Cargo.toml.
+#
+# Fresh checkout workflow (after .tools/tsrs is present at TSRS_PIN):
+#   1. If Cargo's offline cache lacks checker dependencies (e.g. smallbitvec, xxhash-rust):
+#        ./bench/build-tsrs-checker.sh --fetch
+#      Explicitly prefetches only the isolated checker-ref manifest's locked dependencies
+#      (seeded from .tools/tsrs/Cargo.lock), then performs the offline release build.
+#   2. Otherwise (default, strictly offline):
+#        ./bench/build-tsrs-checker.sh
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
+
+DO_FETCH=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --fetch)
+            DO_FETCH=1
+            shift
+            ;;
+        -h|--help)
+            echo "usage: $0 [--fetch]"
+            echo "  --fetch  explicitly prefetch locked dependencies before building offline"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option: $1 (usage: $0 [--fetch])" >&2
+            exit 1
+            ;;
+    esac
+done
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TSRS_DIR="$REPO_ROOT/.tools/tsrs"
@@ -62,6 +89,19 @@ panic = "unwind"
 EOF
 
 cp "$REPO_ROOT/bench/tsrs_check.rs" "$REF_DIR/src/main.rs"
+
+# Seed Cargo.lock from pinned upstream .tools/tsrs/Cargo.lock on a fresh checkout so
+# transitive dependencies stay pinned to upstream versions rather than floating.
+if [[ ! -f "$REF_DIR/Cargo.lock" ]]; then
+    cp "$TSRS_DIR/Cargo.lock" "$REF_DIR/Cargo.lock"
+fi
+
+if [[ "$DO_FETCH" -eq 1 ]]; then
+    cargo fetch --manifest-path "$REF_DIR/Cargo.toml"
+elif ! cargo fetch --offline --manifest-path "$REF_DIR/Cargo.toml"; then
+    echo "hint: run '$0 --fetch' once to prefetch pinned checker dependencies into Cargo's cache" >&2
+    exit 1
+fi
 
 cargo build \
     --release \
