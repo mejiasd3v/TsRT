@@ -23,12 +23,15 @@ pub const NONE: u32 = u32::MAX;
 
 // TSRS `tsrs_ast::Kind` discriminants for parse-tree nodes (commit 9551cbe0ec390411cd563b46068ea008ab336dfb).
 pub const NODE_QUALIFIED_NAME: u16 = 167;
+pub const NODE_COMPUTED_PROPERTY_NAME: u16 = 168;
 pub const NODE_TYPE_PARAMETER: u16 = 169;
 pub const NODE_PARAMETER: u16 = 170;
 pub const NODE_PROPERTY_SIGNATURE: u16 = 172;
 pub const NODE_METHOD_SIGNATURE: u16 = 174;
+pub const NODE_CALL_SIGNATURE: u16 = 180;
 pub const NODE_CONSTRUCT_SIGNATURE: u16 = 181;
 pub const NODE_INDEX_SIGNATURE: u16 = 182;
+pub const NODE_TYPE_PREDICATE: u16 = 183;
 pub const NODE_TYPE_REFERENCE: u16 = 184;
 pub const NODE_FUNCTION_TYPE: u16 = 185;
 pub const NODE_CONSTRUCTOR_TYPE: u16 = 186;
@@ -39,6 +42,7 @@ pub const NODE_UNION_TYPE: u16 = 193;
 pub const NODE_INTERSECTION_TYPE: u16 = 194;
 pub const NODE_PARENTHESIZED_TYPE: u16 = 197;
 pub const NODE_THIS_TYPE: u16 = 198;
+pub const NODE_TYPE_OPERATOR: u16 = 199;
 pub const NODE_LITERAL_TYPE: u16 = 202;
 pub const NODE_ARRAY_LITERAL_EXPRESSION: u16 = 210;
 pub const NODE_OBJECT_LITERAL_EXPRESSION: u16 = 211;
@@ -90,6 +94,7 @@ pub const NODE_FLAG_TRAILING_COMMA: u16 = 2;
 pub const NODE_FLAG_AMBIENT_CONTEXT: u16 = 1;
 // Parameter flags. A default value is the last child.
 pub const NODE_FLAG_PARAMETER_DEFAULT: u16 = 1;
+pub const NODE_FLAG_PARAMETER_THIS: u16 = 2;
 // TypeParameter flags distinguish its constraint and default child.
 pub const NODE_FLAG_TYPE_PARAMETER_CONSTRAINT: u16 = 1;
 pub const NODE_FLAG_TYPE_PARAMETER_DEFAULT: u16 = 2;
@@ -120,10 +125,12 @@ pub struct Node {
     pub next_sibling: u32,
     // For tokens/literals/identifiers/keyword-types: non-trivia `token_start`.
     // For PrefixUnaryExpression: operator `token_start` (operator Kind is in `flags`).
+    // For TypeOperator: operator `token_start` (operator Kind is in `flags`).
     // For statements/Block/ModuleBlock/CaseBlock/CaseClause/DefaultClause and literal containers:
     // leading keyword, modifier or opening punct `token_start`.
     // For a dotted namespace tail: the identifier's `token_start`.
     // For IndexSignature: `[` or the leading `readonly` `token_start`.
+    // For ComputedPropertyName, CallSignature and TypePredicate: leading `token_start`.
     // For TypeOfExpression/FunctionType/ConstructorType/ConstructSignature/ParenthesizedType/
     // TupleType/UnionType/IntersectionType: leading `token_start`.
     // For TypeAssertionExpression/ConditionalExpression: leading `token_start`.
@@ -741,6 +748,41 @@ impl<'a> Parser<'a> {
         self.parse_type()
     }
 
+    fn parse_return_type_annotation(&mut self) -> u32 {
+        if self.parse_optional(Kind::ColonToken) {
+            self.parse_type_or_predicate()
+        } else {
+            NONE
+        }
+    }
+
+    fn parse_type_or_predicate(&mut self) -> u32 {
+        if (self.token != Kind::ThisKeyword && !is_binding_identifier_kind(self.token))
+            || self.peek_token_on_same_line() != Kind::IsKeyword
+        {
+            return self.parse_type();
+        }
+        let pos = self.node_pos();
+        let start = self.token_start();
+        let parameter = if self.token == Kind::ThisKeyword {
+            self.next_token();
+            self.alloc_node(NODE_THIS_TYPE, 0, pos, self.node_pos(), NONE, start)
+        } else {
+            self.parse_binding_identifier()
+        };
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.require_type_semantics(start, "type predicate");
+        self.next_token(); // is
+        let tested_type = self.parse_type();
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.nodes[parameter as usize].next_sibling = tested_type;
+        self.alloc_node(NODE_TYPE_PREDICATE, 0, pos, self.node_pos(), parameter, start)
+    }
+
     fn parse_type(&mut self) -> u32 {
         if self.token == Kind::NewKeyword
             || self.token == Kind::AbstractKeyword && self.peek_token().0 == Kind::NewKeyword
@@ -789,7 +831,7 @@ impl<'a> Parser<'a> {
         let pos = self.node_pos();
         let start = self.token_start();
         let leading_ampersand = self.parse_optional(Kind::AmpersandToken);
-        let first = self.parse_array_type_or_higher();
+        let first = self.parse_type_operator_or_higher();
         if self.error.is_some() {
             return NONE;
         }
@@ -799,7 +841,7 @@ impl<'a> Parser<'a> {
 
         let mut last = first;
         while self.parse_optional(Kind::AmpersandToken) {
-            let constituent = self.parse_array_type_or_higher();
+            let constituent = self.parse_type_operator_or_higher();
             if self.error.is_some() {
                 return NONE;
             }
@@ -807,6 +849,24 @@ impl<'a> Parser<'a> {
             last = constituent;
         }
         self.alloc_node(NODE_INTERSECTION_TYPE, 0, pos, self.node_pos(), first, start)
+    }
+
+    fn parse_type_operator_or_higher(&mut self) -> u32 {
+        let operator = self.token;
+        if !matches!(operator, Kind::KeyOfKeyword | Kind::UniqueKeyword | Kind::ReadonlyKeyword)
+            || self.peek_token().0 == Kind::DotToken
+        {
+            return self.parse_array_type_or_higher();
+        }
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.require_type_semantics(start, "type operator");
+        self.next_token();
+        let child = self.parse_type_operator_or_higher();
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.alloc_node(NODE_TYPE_OPERATOR, operator as u16, pos, self.node_pos(), child, start)
     }
 
     fn parse_array_type_or_higher(&mut self) -> u32 {
@@ -901,7 +961,7 @@ impl<'a> Parser<'a> {
                 self.probe_qualified_type_name();
                 name
             }
-            Kind::KeyOfKeyword | Kind::UniqueKeyword | Kind::ReadonlyKeyword | Kind::InferKeyword => {
+            Kind::InferKeyword => {
                 if self.peek_token().0 == Kind::DotToken {
                     let name = self.parse_binding_identifier();
                     if self.error.is_some() {
@@ -910,7 +970,7 @@ impl<'a> Parser<'a> {
                     return self.parse_type_reference_rest(pos, name, false);
                 }
                 let start = self.token_start();
-                if !self.allow_type_probe("type operator") {
+                if !self.allow_type_probe("infer type") {
                     return NONE;
                 }
                 self.next_token();
@@ -962,7 +1022,7 @@ impl<'a> Parser<'a> {
             true
         } else if first == Kind::CloseParenToken {
             self.scanner.scan() == Kind::EqualsGreaterThanToken
-        } else if is_binding_identifier_kind(first) {
+        } else if first == Kind::ThisKeyword || is_binding_identifier_kind(first) {
             match self.scanner.scan() {
                 Kind::ColonToken | Kind::QuestionToken | Kind::CommaToken => true,
                 Kind::CloseParenToken => self.scanner.scan() == Kind::EqualsGreaterThanToken,
@@ -1003,7 +1063,7 @@ impl<'a> Parser<'a> {
         if self.error.is_some() || !self.parse_expected(Kind::EqualsGreaterThanToken, arrow_error) {
             return NONE;
         }
-        let result = self.parse_type();
+        let result = self.parse_type_or_predicate();
         if self.error.is_some() {
             return NONE;
         }
@@ -1139,6 +1199,9 @@ impl<'a> Parser<'a> {
     fn parse_type_literal(&mut self) -> u32 {
         let pos = self.node_pos();
         let lbrace_start = self.token_start();
+        if self.is_mapped_type_head() {
+            return self.set_error(lbrace_start, "mapped type");
+        }
         if !self.parse_expected(Kind::OpenBraceToken, "expected {") {
             return NONE;
         }
@@ -1160,6 +1223,20 @@ impl<'a> Parser<'a> {
         self.alloc_node(NODE_TYPE_LITERAL, multiline, pos, end, first, lbrace_start)
     }
 
+    fn is_mapped_type_head(&mut self) -> bool {
+        let saved = self.scanner.save_state();
+        let first = self.scanner.scan();
+        let mapped = if matches!(first, Kind::PlusToken | Kind::MinusToken) {
+            self.scanner.scan() == Kind::ReadonlyKeyword
+        } else {
+            let next = if first == Kind::ReadonlyKeyword { self.scanner.scan() } else { first };
+            next == Kind::OpenBracketToken && is_binding_identifier_kind(self.scanner.scan())
+                && self.scanner.scan() == Kind::InKeyword
+        };
+        self.scanner.restore_state(saved);
+        mapped
+    }
+
     fn parse_type_members(&mut self, first: &mut u32, last: &mut u32) {
         while self.token != Kind::CloseBraceToken
             && self.token != Kind::EndOfFile
@@ -1176,10 +1253,13 @@ impl<'a> Parser<'a> {
     fn parse_type_member(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
+        if matches!(self.token, Kind::OpenParenToken | Kind::LessThanToken) {
+            return self.parse_signature_member(pos, start, NODE_CALL_SIGNATURE);
+        }
         if self.token == Kind::NewKeyword
             && matches!(self.peek_token().0, Kind::OpenParenToken | Kind::LessThanToken)
         {
-            return self.parse_construct_signature(pos, start);
+            return self.parse_signature_member(pos, start, NODE_CONSTRUCT_SIGNATURE);
         }
         let mut first = NONE;
         let mut last = NONE;
@@ -1193,11 +1273,15 @@ impl<'a> Parser<'a> {
                 self.link_child(&mut first, &mut last, modifier);
             }
         }
-        if self.token == Kind::OpenBracketToken {
+        if self.token == Kind::OpenBracketToken && self.is_index_signature_head() {
             return self.parse_index_signature(pos, start, first, last);
         }
         let readonly = first != NONE;
-        let name = self.parse_property_name("expected property signature");
+        let name = if self.token == Kind::OpenBracketToken {
+            self.parse_computed_type_member_name()
+        } else {
+            self.parse_property_name("expected property signature")
+        };
         if self.error.is_some() {
             return NONE;
         }
@@ -1223,7 +1307,7 @@ impl<'a> Parser<'a> {
             }
         }
         if self.parse_optional(Kind::ColonToken) {
-            let type_node = self.parse_type();
+            let type_node = if is_method { self.parse_type_or_predicate() } else { self.parse_type() };
             if self.error.is_some() {
                 return NONE;
             }
@@ -1242,9 +1326,14 @@ impl<'a> Parser<'a> {
         self.alloc_node(kind, 0, pos, end, first, 0)
     }
 
-    fn parse_construct_signature(&mut self, pos: u32, start: u32) -> u32 {
-        self.require_type_semantics(start, "construct signature");
-        self.next_token(); // new
+    fn parse_signature_member(&mut self, pos: u32, start: u32, kind: u16) -> u32 {
+        let reason = if kind == NODE_CONSTRUCT_SIGNATURE {
+            self.next_token(); // new
+            "construct signature"
+        } else {
+            "call signature"
+        };
+        self.require_type_semantics(start, reason);
         let mut first = NONE;
         let mut last = NONE;
         self.parse_type_parameters(&mut first, &mut last);
@@ -1256,14 +1345,50 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         if self.token == Kind::EqualsGreaterThanToken {
-            return self.set_error(self.token_start(), "expected : in construct signature");
+            let reason = if kind == NODE_CONSTRUCT_SIGNATURE {
+                "expected : in construct signature"
+            } else {
+                "expected : in call signature"
+            };
+            return self.set_error(self.token_start(), reason);
         }
-        let result = self.parse_type_annotation();
+        let result = self.parse_return_type_annotation();
         if self.error.is_some() || !self.parse_type_member_separator() {
             return NONE;
         }
         self.link_child(&mut first, &mut last, result);
-        self.alloc_node(NODE_CONSTRUCT_SIGNATURE, 0, pos, self.node_pos(), first, start)
+        self.alloc_node(kind, 0, pos, self.node_pos(), first, start)
+    }
+
+    fn is_index_signature_head(&mut self) -> bool {
+        let saved = self.scanner.save_state();
+        let first = self.scanner.scan();
+        let index = if first == Kind::DotDotDotToken || first == Kind::CloseBracketToken {
+            true
+        } else if is_binding_identifier_kind(first) {
+            match self.scanner.scan() {
+                Kind::ColonToken | Kind::CommaToken => true,
+                Kind::QuestionToken => matches!(self.scanner.scan(),
+                    Kind::ColonToken | Kind::CommaToken | Kind::CloseBracketToken),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        self.scanner.restore_state(saved);
+        index
+    }
+
+    fn parse_computed_type_member_name(&mut self) -> u32 {
+        let pos = self.node_pos();
+        let start = self.token_start();
+        self.next_token(); // [
+        let expression = self.parse_assignment_expression();
+        if self.error.is_some() || !self.parse_expected(Kind::CloseBracketToken, "expected ] in computed property name") {
+            return NONE;
+        }
+        self.require_type_semantics(start, "computed type member name");
+        self.alloc_node(NODE_COMPUTED_PROPERTY_NAME, 0, pos, self.node_pos(), expression, start)
     }
 
     fn parse_index_signature(&mut self, pos: u32, start: u32, mut first: u32, mut last: u32) -> u32 {
@@ -1711,7 +1836,7 @@ impl<'a> Parser<'a> {
             return NONE;
         }
 
-        let ret_type = self.parse_type_annotation();
+        let ret_type = self.parse_return_type_annotation();
         if self.error.is_some() {
             return NONE;
         }
@@ -1770,6 +1895,17 @@ impl<'a> Parser<'a> {
 
     fn parse_parameter(&mut self, context: ParameterContext) -> u32 {
         let pos = self.node_pos();
+        if self.token == Kind::ThisKeyword && context != ParameterContext::IndexSignature {
+            let start = self.token_start();
+            let name = self.parse_identifier_name();
+            let annotation = self.parse_type_annotation();
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.require_type_semantics(start, "explicit this parameter");
+            self.nodes[name as usize].next_sibling = annotation;
+            return self.alloc_node(NODE_PARAMETER, NODE_FLAG_PARAMETER_THIS, pos, self.node_pos(), name, 0);
+        }
         let mut first = NONE;
         let mut last = NONE;
         let rest = self.token == Kind::DotDotDotToken;
