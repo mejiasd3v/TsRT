@@ -21,6 +21,7 @@ use crate::parser::{
     NODE_INTERFACE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
 };
+use crate::scanner::Kind;
 
 // TSRS `SymbolFlags` bits (`crates/tsrs_ast/src/symbolflags.rs`).
 pub const SYMBOL_NONE: u32 = 0;
@@ -128,7 +129,19 @@ pub struct BoundProgram {
     pub extra_decls: Vec<DeclLink>,
     // Maps AST declaration node ID -> `Symbol` ID (`NONE` for non-declarations).
     pub decl_symbols: Vec<u32>,
+    // Symbols whose first value declaration is an ambient variable.
+    pub ambient_vars: Vec<u32>,
     pub diagnostics: Vec<BindDiagnostic>,
+}
+
+#[inline]
+pub fn declaration_head(ast: &Ast, id: u32) -> u32 {
+    let first = ast.node(id).first_child;
+    if first != NONE && ast.node(first).kind == Kind::DeclareKeyword as u16 {
+        ast.node(first).next_sibling
+    } else {
+        first
+    }
 }
 
 #[inline]
@@ -313,7 +326,7 @@ impl BoundProgram {
     #[inline]
     fn row_for_decl(&self, ast: &Ast, decl_id: u32) -> [u64; 9] {
         let decl_node = ast.node(decl_id);
-        let name_node = ast.node(decl_node.first_child);
+        let name_node = ast.node(declaration_head(ast, decl_id));
         let sym_id = self.decl_symbols[decl_id as usize];
         let sym = &self.symbols[sym_id as usize];
         let scope = &self.scopes[sym.scope_id as usize];
@@ -363,8 +376,7 @@ impl BoundProgram {
                         return Err("owner scope table mismatch for FunctionDeclaration");
                     }
                     push_row(out, self.row_for_decl(ast, cur));
-                    // Children: name, Parameter*, optional return type, Block.
-                    let mut child = ast.node(n.first_child).next_sibling;
+                    let mut child = ast.node(declaration_head(ast, cur)).next_sibling;
                     let mut body_first = NONE;
                     while child != NONE {
                         let cn = ast.node(child);
@@ -387,7 +399,7 @@ impl BoundProgram {
                         continue;
                     }
                 } else if n.kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = n.first_child;
+                    let list_id = declaration_head(ast, cur);
                     if list_id != NONE {
                         let mut decl = ast.node(list_id).first_child;
                         while decl != NONE {
@@ -458,7 +470,7 @@ impl BoundProgram {
                     if !self.verify_owner_lookup(bytes, sym_id) {
                         return Err("owner scope table mismatch for FunctionDeclaration");
                     }
-                    let name_node = &nodes[n.first_child as usize];
+                    let name_node = &nodes[declaration_head(ast, cur) as usize];
                     let sym = &symbols[sym_id as usize];
                     let scope = &scopes[sym.scope_id as usize];
                     t = t.wrapping_add(1);
@@ -508,7 +520,7 @@ impl BoundProgram {
                         continue;
                     }
                 } else if kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = n.first_child;
+                    let list_id = declaration_head(ast, cur);
                     if list_id != NONE {
                         let mut decl = nodes[list_id as usize].first_child;
                         while decl != NONE {
@@ -569,6 +581,7 @@ struct Binder<'a> {
     slot_pool: Vec<u32>,
     extra_decls: Vec<DeclLink>,
     decl_symbols: Vec<u32>,
+    ambient_vars: Vec<u32>,
     diagnostics: Vec<BindDiagnostic>,
     // Stack-disciplined scratch buffer for pass-2 statements in `bind_each_statement_functions_first`.
     deferred_stmts: Vec<u32>,
@@ -596,6 +609,7 @@ impl<'a> Binder<'a> {
             slot_pool: Vec::with_capacity(root_hint),
             extra_decls: Vec::new(),
             decl_symbols: vec![NONE; node_count],
+            ambient_vars: Vec::new(),
             diagnostics: Vec::new(),
             deferred_stmts: Vec::with_capacity(64),
             container: NONE,
@@ -708,7 +722,7 @@ impl<'a> Binder<'a> {
             sym.type_decl = decl_id;
         }
         if sym.decl_count == 0 {
-            let name_node = self.ast.node(self.ast.node(decl_id).first_child);
+            let name_node = self.ast.node(declaration_head(self.ast, decl_id));
             sym.first_decl = decl_id;
             sym.name_pos = name_node.pos;
             sym.decl_count = 1;
@@ -762,7 +776,7 @@ impl<'a> Binder<'a> {
         // bind order first, then on the new conflicting declaration.
         let first_decl = self.symbols[existing_sym_id as usize].first_decl;
         if first_decl != NONE {
-            let fn_name = self.ast.node(self.ast.node(first_decl).first_child);
+            let fn_name = self.ast.node(declaration_head(self.ast, first_decl));
             self.diagnostics.push(BindDiagnostic {
                 code,
                 start: fn_name.data,
@@ -771,7 +785,7 @@ impl<'a> Binder<'a> {
             let mut link = self.symbols[existing_sym_id as usize].extra_head;
             while link != NONE {
                 let d_id = self.extra_decls[link as usize].node_id;
-                let dn = self.ast.node(self.ast.node(d_id).first_child);
+                let dn = self.ast.node(declaration_head(self.ast, d_id));
                 self.diagnostics.push(BindDiagnostic {
                     code,
                     start: dn.data,
@@ -790,7 +804,7 @@ impl<'a> Binder<'a> {
     }
 
     fn declare_symbol(&mut self, scope_id: u32, decl_id: u32, includes: u32, excludes: u32) {
-        let name_node = self.ast.node(self.ast.node(decl_id).first_child);
+        let name_node = self.ast.node(declaration_head(self.ast, decl_id));
         let name_start = name_node.data;
         let name_end = name_node.end;
         let name_pos = name_node.pos;
@@ -847,7 +861,7 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_function_declaration(&mut self, fn_id: u32) {
-        let name_node = self.ast.node(self.ast.node(fn_id).first_child);
+        let name_node = self.ast.node(declaration_head(self.ast, fn_id));
         if name_node.end - name_node.data == 4 || name_node.end - name_node.data == 9 {
             self.check_strict_mode_eval_or_arguments(name_node.data, name_node.end);
         }
@@ -865,7 +879,7 @@ impl<'a> Binder<'a> {
         self.container = fn_scope;
         self.block_scope_container = fn_scope;
 
-        let mut child = self.ast.node(self.ast.node(fn_id).first_child).next_sibling;
+        let mut child = name_node.next_sibling;
         let mut body_id = NONE;
         while child != NONE {
             let cn = self.ast.node(child);
@@ -899,7 +913,8 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_variable_statement(&mut self, stmt_id: u32) {
-        let list_id = self.ast.node(stmt_id).first_child;
+        let list_id = declaration_head(self.ast, stmt_id);
+        let ambient = list_id != self.ast.node(stmt_id).first_child;
         if list_id == NONE {
             return;
         }
@@ -931,6 +946,12 @@ impl<'a> Binder<'a> {
                     self.check_strict_mode_eval_or_arguments(dname.data, dname.end);
                 }
                 self.declare_symbol(target_scope, decl, includes, excludes);
+                if ambient {
+                    let symbol = self.decl_symbols[decl as usize];
+                    if self.symbols[symbol as usize].value_decl == decl {
+                        self.ambient_vars.push(symbol);
+                    }
+                }
             }
             decl = dn.next_sibling;
         }
@@ -1012,7 +1033,7 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_type_parameters(&mut self, decl: u32) {
-        let name = self.ast.node(decl).first_child;
+        let name = declaration_head(self.ast, decl);
         let mut param = self.ast.node(name).next_sibling;
         if param == NONE || self.ast.node(param).kind != NODE_TYPE_PARAMETER {
             return;
@@ -1037,6 +1058,7 @@ impl<'a> Binder<'a> {
             slot_pool: self.slot_pool,
             extra_decls: self.extra_decls,
             decl_symbols: self.decl_symbols,
+            ambient_vars: self.ambient_vars,
             diagnostics: self.diagnostics,
         }
     }

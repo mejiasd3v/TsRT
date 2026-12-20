@@ -16,7 +16,7 @@
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
 use crate::binder::{
-    hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER, DIAG_INVALID_USE_IN_STRICT_MODE,
+    declaration_head, hash_bytes, BoundProgram, DIAG_DUPLICATE_IDENTIFIER, DIAG_INVALID_USE_IN_STRICT_MODE,
     SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_FUNCTION, SYMBOL_INTERFACE, SYMBOL_TYPE_ALIAS,
     SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE,
 };
@@ -24,7 +24,7 @@ use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_BINARY_EXPRESSION, NODE_BLOCK,
     NODE_CALL_EXPRESSION, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION,
-    NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INTERFACE_DECLARATION, NODE_LITERAL_TYPE,
+    NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INTERFACE_DECLARATION, NODE_LITERAL_TYPE,
     NODE_METHOD_SIGNATURE,
     NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
@@ -107,6 +107,10 @@ const BOX_NUMBER: usize = 2;
 const BOX_BOOLEAN: usize = 3;
 const BOX_NAMES: [&[u8]; 4] = [b"Object", b"String", b"Number", b"Boolean"];
 const OPTIONAL_PROP: u32 = 1 << 31;
+const READONLY_PROP: u32 = 1 << 30;
+const NORMALIZED_PROP_NAME: u32 = 1 << 29;
+const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME;
+const MAX_SAFE_INTEGER: u64 = 9007199254740991;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
 const MAX_GENERIC_CACHE: usize = 1 << 16;
@@ -119,6 +123,7 @@ const EXT_IS_CONST: u8 = 1 << 3;
 const EXT_VAR_SEEN_IN_SCOPE: u8 = 1 << 4;
 const EXT_IFACE_BASE_RESOLVING: u8 = 1 << 5;
 const EXT_IFACE_FINALIZED: u8 = 1 << 6;
+const EXT_AMBIENT_VAR: u8 = 1 << 7;
 
 // TSRS diagnostic codes.
 pub const DIAG_DUP_OBJECT_PROPERTY: u32 = 1117;
@@ -142,8 +147,11 @@ pub const DIAG_COMPARISON_UNINTENTIONAL: u32 = 2367;
 pub const DIAG_MISSING_END_RETURN: u32 = 2366;
 pub const DIAG_EXPECT_RETURN: u32 = 2355;
 pub const DIAG_DUPLICATE_FUNCTION: u32 = 2393;
+pub const DIAG_DUPLICATE_INDEX: u32 = 2374;
 pub const DIAG_OVERLOAD_OPTIONALITY: u32 = 2386;
 pub const DIAG_SUBSEQUENT_VAR_TYPE: u32 = 2403;
+pub const DIAG_PROPERTY_INDEX_TYPE: u32 = 2411;
+pub const DIAG_NUMBER_INDEX_TYPE: u32 = 2413;
 pub const DIAG_INCORRECTLY_EXTENDS: u32 = 2430;
 pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
 pub const DIAG_BLOCK_SCOPED_USED_BEFORE_DECL: u32 = 2448;
@@ -155,11 +163,15 @@ pub const DIAG_CANNOT_USE_AS_INDEX: u32 = 2538;
 pub const DIAG_OBJECT_POSSIBLY_NULL: u32 = 2531;
 pub const DIAG_OBJECT_POSSIBLY_UNDEFINED: u32 = 2532;
 pub const DIAG_OBJECT_POSSIBLY_NULL_OR_UNDEFINED: u32 = 2533;
+pub const DIAG_READONLY_PROPERTY: u32 = 2540;
+pub const DIAG_READONLY_INDEX: u32 = 2542;
 pub const DIAG_CANNOT_FIND_NAME_WITH_SUGGESTION: u32 = 2552;
 pub const DIAG_NO_COMMON_PROPERTIES: u32 = 2559;
 pub const DIAG_WRONG_ARG_COUNT: u32 = 2554;
 pub const DIAG_WRONG_TYPE_ARG_COUNT: u32 = 2558;
 pub const DIAG_NO_OVERLOAD_ARG_COUNT: u32 = 2575;
+pub const DIAG_ASSIGN_CONST: u32 = 2588;
+pub const DIAG_ASSIGN_FUNCTION: u32 = 2630;
 pub const DIAG_PROP_MODIFIERS: u32 = 2687;
 pub const DIAG_VOID_TRUTHINESS: u32 = 1345;
 pub const DIAG_OBJECT_UNKNOWN: u32 = 2571;
@@ -171,7 +183,9 @@ pub const DIAG_CALL_POSSIBLY_NULLISH: u32 = 2723;
 pub const DIAG_MISSING_PROPERTIES: u32 = 2739;
 pub const DIAG_MISSING_PROPERTY: u32 = 2741;
 pub const DIAG_VALUE_AS_TYPE: u32 = 2749;
+pub const DIAG_IMPLICIT_ANY_VAR: u32 = 7005;
 pub const DIAG_IMPLICIT_ANY_PARAM: u32 = 7006;
+pub const DIAG_IMPLICIT_ANY_RETURN: u32 = 7010;
 pub const DIAG_IMPLICIT_ANY_INDEX: u32 = 7015;
 pub const DIAG_IMPLICIT_ANY_RETURN_CIRCULAR: u32 = 7023;
 pub const DIAG_ELEMENT_IMPLICITLY_ANY_INDEX: u32 = 7053;
@@ -240,7 +254,7 @@ pub struct ObjectProp {
     pub name_start: u32,
     pub name_end: u32,
     pub ty: u32,
-    // The high bit records optionality while preserving the 24-byte property record.
+    // The high bits record property metadata without enlarging the record.
     // Every stored property has a declaration node.
     decl_node: u32,
 }
@@ -253,9 +267,25 @@ impl ObjectProp {
 
     #[inline]
     fn node_id(self) -> u32 {
-        self.decl_node & !OPTIONAL_PROP
+        self.decl_node & !PROP_FLAGS
+    }
+
+    #[inline]
+    fn is_readonly(self) -> bool {
+        self.decl_node & READONLY_PROP != 0
     }
 }
+
+#[derive(Clone, Copy)]
+struct IndexSignature {
+    ty: u32,
+    node: u32,
+}
+
+const NO_INDEX: IndexSignature = IndexSignature { ty: TY_UNRESOLVED, node: NONE };
+const STRING_INDEX: usize = 0;
+const NUMBER_INDEX: usize = 1;
+const NO_INDEXES: [IndexSignature; 2] = [NO_INDEX; 2];
 
 #[derive(Clone, Copy)]
 pub struct StructType {
@@ -833,7 +863,7 @@ impl CheckedProgram {
                     if !is_observable_tag(tag) {
                         return Err("unsupported function return type projection");
                     }
-                    let name_node = &nodes[n.first_child as usize];
+                    let name_node = &nodes[declaration_head(ast, cur) as usize];
                     push_check_row(
                         out,
                         kind as u64,
@@ -882,7 +912,7 @@ impl CheckedProgram {
                         continue;
                     }
                 } else if kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = n.first_child;
+                    let list_id = declaration_head(ast, cur);
                     if list_id != NONE {
                         let mut decl = nodes[list_id as usize].first_child;
                         while decl != NONE {
@@ -984,7 +1014,7 @@ impl CheckedProgram {
                     if !is_observable_tag(tag) {
                         return Err("unsupported function return type projection");
                     }
-                    let name_node = &nodes[n.first_child as usize];
+                    let name_node = &nodes[declaration_head(ast, cur) as usize];
                     t = t.wrapping_add(1);
                     push_field(&mut c, kind as u64);
                     push_field(&mut c, name_node.pos as u64);
@@ -1029,7 +1059,7 @@ impl CheckedProgram {
                         continue;
                     }
                 } else if kind == NODE_VARIABLE_STATEMENT {
-                    let list_id = n.first_child;
+                    let list_id = declaration_head(ast, cur);
                     if list_id != NONE {
                         let mut decl = nodes[list_id as usize].first_child;
                         while decl != NONE {
@@ -1097,6 +1127,7 @@ struct FlowFact {
     key: FlowKey,
     ty: u32,
     previous: u32,
+    assignment: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1241,6 +1272,98 @@ fn tuple_index_number(bytes: &[u8], numeric_token: bool) -> TupleIndex {
     if numeric_token { TupleIndex::Missing } else { TupleIndex::NonNumeric }
 }
 
+fn numeric_property_value(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 3 || bytes[0] != b'0' || !matches!(bytes[1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+        let mut cleaned = Vec::new();
+        let raw = if bytes.contains(&b'_') {
+            for &ch in bytes {
+                if ch != b'_' {
+                    cleaned.push(ch);
+                }
+            }
+            cleaned.as_slice()
+        } else {
+            bytes
+        };
+        let value = std::str::from_utf8(raw).ok()?.parse::<f64>().ok()?;
+        let integer = value as u64;
+        return if integer <= MAX_SAFE_INTEGER && integer as f64 == value { Some(integer) } else { None };
+    }
+    let radix = match bytes[1] {
+        b'x' | b'X' => 16,
+        b'b' | b'B' => 2,
+        _ => 8,
+    };
+    let mut value = 0u64;
+    for &ch in &bytes[2..] {
+        let digit = match ch {
+            b'0'..=b'9' => ch - b'0',
+            b'a'..=b'f' => ch - b'a' + 10,
+            b'A'..=b'F' => ch - b'A' + 10,
+            b'_' => continue,
+            _ => return None,
+        };
+        if digit as u64 >= radix || value > MAX_SAFE_INTEGER / radix {
+            return None;
+        }
+        value = value * radix + digit as u64;
+    }
+    if value <= MAX_SAFE_INTEGER { Some(value) } else { None }
+}
+
+fn decimal_property_name(mut value: u64, buf: &mut [u8; 16]) -> &[u8] {
+    let mut i = buf.len() - 1;
+    buf[i] = b'0' + (value % 10) as u8;
+    value /= 10;
+    while value != 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[i..]
+}
+
+fn numeric_property_position(name: &[u8]) -> Option<usize> {
+    if name.is_empty() || name.len() > 10 || (name.len() != 1 && name[0] == b'0') {
+        return None;
+    }
+    let mut position = 0u64;
+    for &ch in name {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        position = position * 10 + (ch - b'0') as u64;
+    }
+    if position < u32::MAX as u64 { Some(position as usize) } else { None }
+}
+
+fn is_numeric_property_name(name: &[u8]) -> bool {
+    if numeric_property_position(name).is_some() || matches!(name, b"NaN" | b"Infinity" | b"-Infinity") {
+        return true;
+    }
+    if let Ok(text) = std::str::from_utf8(name) {
+        if let Ok(value) = text.parse::<f64>() {
+            if value == 0.0 {
+                return text == "0";
+            }
+            if value.abs() >= 1e21 {
+                let exp = format!("{value:e}");
+                if let Some((mantissa, exponent)) = exp.split_once('e') {
+                    if let Some((actual_mantissa, actual_exponent)) = text.split_once("e+") {
+                        return actual_mantissa == mantissa && actual_exponent == exponent;
+                    }
+                }
+                return false;
+            }
+            if value.abs() < 1e-6 {
+                return text == format!("{value:e}");
+            }
+            return text == value.to_string();
+        }
+    }
+    false
+}
+
 struct Checker<'a> {
     bytes: &'a [u8],
     ast: &'a Ast,
@@ -1253,6 +1376,7 @@ struct Checker<'a> {
     sym_flags_ext: Vec<u8>,
     struct_types: Vec<StructType>,
     props: Vec<ObjectProp>,
+    object_indexes: Vec<[IndexSignature; 2]>,
     prop_slots: Vec<u32>,
     prop_scratch: Vec<ObjectProp>,
     prop_decl_scratch: Vec<u32>,
@@ -1298,6 +1422,7 @@ struct Checker<'a> {
     flow_facts: Vec<FlowFact>,
     flow_joins: Vec<FlowFact>,
     flow_floor: usize,
+    has_property_flow: bool,
     reachable: bool,
     in_fn_body: bool,
     direct_self_call: u32,
@@ -1324,6 +1449,10 @@ impl<'a> Checker<'a> {
             si += 1;
         }
         let fn_cap = scope_count;
+        let mut sym_flags_ext = vec![0u8; sym_count];
+        for &symbol in &bound.ambient_vars {
+            sym_flags_ext[symbol as usize] |= EXT_AMBIENT_VAR;
+        }
         Checker {
             bytes: source.as_bytes(),
             ast,
@@ -1333,9 +1462,10 @@ impl<'a> Checker<'a> {
             sym_types: vec![TY_UNRESOLVED; sym_count],
             type_sym_types: vec![TY_UNRESOLVED; sym_count],
             sym_fn_id: vec![NONE; sym_count],
-            sym_flags_ext: vec![0u8; sym_count],
+            sym_flags_ext,
             struct_types: Vec::new(),
             props: Vec::new(),
+            object_indexes: Vec::new(),
             prop_slots: Vec::new(),
             prop_scratch: Vec::new(),
             prop_decl_scratch: Vec::new(),
@@ -1381,6 +1511,7 @@ impl<'a> Checker<'a> {
             flow_facts: Vec::new(),
             flow_joins: Vec::new(),
             flow_floor: 0,
+            has_property_flow: false,
             reachable: true,
             in_fn_body: false,
             direct_self_call: NONE,
@@ -1394,15 +1525,19 @@ impl<'a> Checker<'a> {
     }
 
     fn flow_fact_index(&self, key: FlowKey, floor: usize) -> u32 {
+        self.flow_fact_index_before(key, floor, self.flow_facts.len())
+    }
+
+    fn flow_fact_index_before(&self, key: FlowKey, floor: usize, ceiling: usize) -> u32 {
         if self.flow_heads.is_empty() {
             return NONE;
         }
         let mut i = self.flow_heads[key.symbol as usize];
         while i != NONE && (i as usize) >= floor {
             let fact = self.flow_facts[i as usize];
-            if fact.key.property == key.property
+            if (i as usize) < ceiling && (fact.key.property == key.property
                 || (fact.key.property != NONE && key.property != NONE
-                    && self.node_bytes(fact.key.property) == self.node_bytes(key.property))
+                    && self.flow_property_name(fact.key.property) == self.flow_property_name(key.property)))
             {
                 return i;
             }
@@ -1418,7 +1553,11 @@ impl<'a> Checker<'a> {
     }
 
     fn record_flow(&mut self, key: FlowKey, ty: u32) {
-        if ty == TY_UNRESOLVED || self.flow_type(key, TY_UNRESOLVED) == ty {
+        self.record_flow_fact(key, ty, false);
+    }
+
+    fn record_flow_fact(&mut self, key: FlowKey, ty: u32, assignment: bool) {
+        if ty == TY_UNRESOLVED || (!assignment && self.flow_type(key, TY_UNRESOLVED) == ty) {
             return;
         }
         if self.flow_heads.is_empty() {
@@ -1426,7 +1565,8 @@ impl<'a> Checker<'a> {
         }
         let previous = self.flow_heads[key.symbol as usize];
         self.flow_heads[key.symbol as usize] = self.flow_facts.len() as u32;
-        self.flow_facts.push(FlowFact { key, ty, previous });
+        self.flow_facts.push(FlowFact { key, ty, previous, assignment });
+        self.has_property_flow |= key.property != NONE;
     }
 
     fn rewind_flow(&mut self, len: usize) {
@@ -1442,6 +1582,13 @@ impl<'a> Checker<'a> {
         let n = self.ast.node(id);
         let (base, property) = if n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             (unwrap_parens(self.ast, n.first_child), self.ast.node(n.first_child).next_sibling)
+        } else if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+            let index = self.literal_origin(self.ast.node(n.first_child).next_sibling);
+            let key = self.ast.node(index);
+            if key.kind != Kind::StringLiteral as u16 || key.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
+                return None;
+            }
+            (unwrap_parens(self.ast, n.first_child), index)
         } else {
             (id, NONE)
         };
@@ -1453,6 +1600,15 @@ impl<'a> Checker<'a> {
             return None;
         }
         Some(FlowKey { symbol, property })
+    }
+
+    fn flow_property_name(&self, id: u32) -> &'a [u8] {
+        let bytes = self.node_bytes(id);
+        if self.ast.node(id).kind == Kind::StringLiteral as u16 {
+            &bytes[1..bytes.len() - 1]
+        } else {
+            bytes
+        }
     }
 
     fn apply_guard(&mut self, guard: Option<Guard>, when_true: bool) {
@@ -1540,15 +1696,21 @@ impl<'a> Checker<'a> {
     }
 
     fn guard_value_type(&mut self, key: FlowKey, pos: u32) -> Option<u32> {
+        self.guard_value_type_before(key, pos, self.flow_facts.len())
+    }
+
+    fn guard_value_type_before(&mut self, key: FlowKey, pos: u32, ceiling: usize) -> Option<u32> {
         let declared = self.sym_types[key.symbol as usize];
         let root = FlowKey { symbol: key.symbol, property: NONE };
-        let fact = self.flow_fact_index(root, self.flow_floor);
+        let fact = self.flow_fact_index_before(root, self.flow_floor, ceiling);
         let ty = if fact != NONE {
             self.flow_facts[fact as usize].ty
         } else {
             let sym = &self.bound.symbols[key.symbol as usize];
-            let uninit = (self.sym_flags_ext[key.symbol as usize] & EXT_UNINIT) != 0;
-            if (uninit || pos < sym.name_start) && self.is_same_function_scope(self.current_scope, sym.scope_id) {
+            let flags = self.sym_flags_ext[key.symbol as usize];
+            if flags & EXT_AMBIENT_VAR == 0 && (flags & EXT_UNINIT != 0 || pos < sym.name_start)
+                && self.is_same_function_scope(self.current_scope, sym.scope_id)
+            {
                 self.union_of(declared, TY_UNDEFINED)
             } else {
                 declared
@@ -1557,9 +1719,10 @@ impl<'a> Checker<'a> {
         if key.property == NONE {
             return Some(ty);
         }
-        let name = self.node_bytes(key.property);
-        let prop = self.read_property(ty, name, hash_bytes(name))?;
-        Some(self.flow_type(key, prop))
+        let name = self.flow_property_name(key.property);
+        let prop = self.read_named_access(ty, name, hash_bytes(name), None)?;
+        let fact = self.flow_fact_index_before(key, self.flow_floor, ceiling);
+        Some(if fact == NONE { prop } else { self.flow_facts[fact as usize].ty })
     }
 
     fn comparison_guard(&mut self, expr: u32, value: u32, loose: bool) -> Option<Guard> {
@@ -2123,7 +2286,54 @@ impl<'a> Checker<'a> {
         if left != right && self.is_type_parameter(left) && self.is_type_parameter(right) {
             return self.same_type_parameter(left, right);
         }
-        self.types_overlap(left, right)
+        if self.types_overlap(left, right) {
+            return true;
+        }
+        if let Some((start, end)) = self.union_range(left) {
+            return (start..end).any(|i| self.comparison_types_overlap(self.type_list[i], right));
+        }
+        if let Some((start, end)) = self.union_range(right) {
+            return (start..end).any(|i| self.comparison_types_overlap(left, self.type_list[i]));
+        }
+        self.is_struct_object(left) && self.is_struct_object(right)
+            && (self.object_types_comparable(left, right) || self.object_types_comparable(right, left))
+    }
+
+    fn object_types_comparable(&mut self, target: u32, source: u32) -> bool {
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
+        if self.coinductive_pairs.contains(&(target, source)) {
+            return true;
+        }
+        if self.indexes(target).iter().any(|index| index.node != NONE) {
+            return false;
+        }
+        let object = self.struct_types[(target - TY_STRUCT_BASE) as usize];
+        self.coinductive_pairs.push((target, source));
+        self.struct_depth += 1;
+        let mut compared = false;
+        let mut i = 0u32;
+        while i < object.prop_count {
+            let property = self.props[(object.prop_start + i) as usize];
+            let mut storage = [0; 16];
+            let name = self.property_name(property, &mut storage);
+            let other = self.lookup_prop_on_type(source, name, property.hash);
+            if let Some((ty, _)) = other {
+                if !self.comparison_types_overlap(property.ty, ty) {
+                    compared = false;
+                    break;
+                }
+                compared = true;
+            } else if !property.is_optional() {
+                compared = false;
+                break;
+            }
+            i += 1;
+        }
+        self.struct_depth -= 1;
+        self.coinductive_pairs.pop();
+        compared
     }
 
     #[inline]
@@ -2360,6 +2570,50 @@ impl<'a> Checker<'a> {
     }
 
     #[inline]
+    fn property_name<'b>(&self, prop: ObjectProp, storage: &'b mut [u8; 16]) -> &'b [u8]
+    where
+        'a: 'b,
+    {
+        let raw = &self.bytes[prop.name_start as usize..prop.name_end as usize];
+        if prop.decl_node & NORMALIZED_PROP_NAME != 0 {
+            decimal_property_name(numeric_property_value(raw).unwrap(), storage)
+        } else {
+            raw
+        }
+    }
+
+    fn named_property(&self, member: u32, name_id: u32) -> Result<ObjectProp, CheckError> {
+        let node = self.ast.node(name_id);
+        let raw = self.node_bytes(name_id);
+        let mut flags = if name_id != self.ast.node(member).first_child { READONLY_PROP } else { 0 };
+        let mut storage = [0; 16];
+        let name = if node.kind == Kind::NumericLiteral as u16 {
+            let value = numeric_property_value(raw).filter(|_| {
+                (node.flags as u32 & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO)) == 0
+            }).ok_or(CheckError { pos: node.data, reason: "numeric property name outside supported integer range" })?;
+            let normalized = decimal_property_name(value, &mut storage);
+            if normalized != raw {
+                flags |= NORMALIZED_PROP_NAME;
+            }
+            normalized
+        } else {
+            raw
+        };
+        Ok(ObjectProp {
+            hash: hash_bytes(name),
+            name_start: node.data,
+            name_end: node.end,
+            ty: TY_UNRESOLVED,
+            decl_node: member | flags,
+        })
+    }
+
+    #[inline]
+    fn property_matches(&self, prop: ObjectProp, name: &[u8], hash: u64) -> bool {
+        prop.hash == hash && self.property_name(prop, &mut [0; 16]) == name
+    }
+
+    #[inline]
     fn find_prop_in_scratch(
         &self,
         start: usize,
@@ -2367,16 +2621,10 @@ impl<'a> Checker<'a> {
         name: &[u8],
         hash: u64,
     ) -> Option<usize> {
-        let name_len = name.len();
         let mut i = start;
         while i < end {
-            let p = self.prop_scratch[i];
-            if p.hash == hash {
-                let s = p.name_start as usize;
-                let e = p.name_end as usize;
-                if e - s == name_len && &self.bytes[s..e] == name {
-                    return Some(i);
-                }
+            if self.property_matches(self.prop_scratch[i], name, hash) {
+                return Some(i);
             }
             i += 1;
         }
@@ -2419,6 +2667,24 @@ impl<'a> Checker<'a> {
         st.table_mask = table_mask;
     }
 
+    fn indexes(&self, ty: u32) -> [IndexSignature; 2] {
+        if self.is_struct_object(ty) {
+            return self.object_indexes.get((ty - TY_STRUCT_BASE) as usize).copied().unwrap_or(NO_INDEXES);
+        }
+        NO_INDEXES
+    }
+
+    fn store_indexes(&mut self, ty: u32, indexes: [IndexSignature; 2]) {
+        if indexes[STRING_INDEX].node == NONE && indexes[NUMBER_INDEX].node == NONE {
+            return;
+        }
+        let i = (ty - TY_STRUCT_BASE) as usize;
+        if i >= self.object_indexes.len() {
+            self.object_indexes.resize(i + 1, NO_INDEXES);
+        }
+        self.object_indexes[i] = indexes;
+    }
+
     /// Look up property by `(name, hash)` on a `STRUCT_OBJECT` type, returning
     /// `(local_prop_index, property)`. O(1) above `LINEAR_PROP_THRESHOLD`.
     #[inline]
@@ -2437,17 +2703,12 @@ impl<'a> Checker<'a> {
         if count == 0 {
             return None;
         }
-        let name_len = name.len();
         if st.table_mask == 0 {
             let mut j = 0usize;
             while j < count {
                 let p = self.props[start + j];
-                if p.hash == hash {
-                    let s = p.name_start as usize;
-                    let e = p.name_end as usize;
-                    if e - s == name_len && &self.bytes[s..e] == name {
-                        return Some((j as u32, p));
-                    }
+                if self.property_matches(p, name, hash) {
+                    return Some((j as u32, p));
                 }
                 j += 1;
             }
@@ -2462,12 +2723,8 @@ impl<'a> Checker<'a> {
                 return None;
             }
             let p = self.props[start + local_idx as usize];
-            if p.hash == hash {
-                let s = p.name_start as usize;
-                let e = p.name_end as usize;
-                if e - s == name_len && &self.bytes[s..e] == name {
-                    return Some((local_idx, p));
-                }
+            if self.property_matches(p, name, hash) {
+                return Some((local_idx, p));
             }
             slot = (slot + 1) & mask;
         }
@@ -2488,6 +2745,13 @@ impl<'a> Checker<'a> {
             }
             if st.kind == STRUCT_TUPLE && name == b"length" {
                 return Some((st.table_mask, false));
+            }
+            if st.kind == STRUCT_TUPLE {
+                if let Some(position) = numeric_property_position(name) {
+                    if position < st.prop_count as usize {
+                        return Some((self.type_list[st.prop_start as usize + position], false));
+                    }
+                }
             }
             if st.kind == STRUCT_ARRAY || st.kind == STRUCT_TUPLE
                 || st.kind == STRUCT_CALLABLE || st.kind == STRUCT_OVERLOAD
@@ -2585,7 +2849,8 @@ impl<'a> Checker<'a> {
         let mut j = 0usize;
         while j < count {
             let p = self.props[start + j];
-            let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+            let mut storage = [0; 16];
+            let name = self.property_name(p, &mut storage);
             if !p.is_optional() && self.lookup_prop_on_type(source_ty, name, p.hash).is_none() {
                 missing += 1;
             }
@@ -2596,7 +2861,7 @@ impl<'a> Checker<'a> {
 
     fn is_weak_disjoint_object(&mut self, target: u32, source: u32) -> bool {
         let t = self.struct_types[(target - TY_STRUCT_BASE) as usize];
-        if t.prop_count == 0 {
+        if t.prop_count == 0 || self.indexes(target).iter().any(|index| index.node != NONE) {
             return false;
         }
         if self.is_struct_object(source)
@@ -2609,7 +2874,8 @@ impl<'a> Checker<'a> {
         let mut i = start;
         while i < end {
             let p = self.props[i];
-            let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+            let mut storage = [0; 16];
+            let name = self.property_name(p, &mut storage);
             if !p.is_optional() || self.lookup_prop_on_type(source, name, p.hash).is_some() {
                 return false;
             }
@@ -2737,10 +3003,13 @@ impl<'a> Checker<'a> {
         let mut j = 0usize;
         while j < count {
             let p = self.props[start + j];
-            let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+            let mut storage = [0; 16];
+            let name = self.property_name(p, &mut storage);
             match self.lookup_object_prop_with_hash(b, name, p.hash) {
                 Some((_, bp)) => {
-                    if p.is_optional() != bp.is_optional() || !self.types_structurally_equal(p.ty, bp.ty) {
+                    if p.is_optional() != bp.is_optional() || p.is_readonly() != bp.is_readonly()
+                        || !self.types_structurally_equal(p.ty, bp.ty)
+                    {
                         eq = false;
                         break;
                     }
@@ -2751,6 +3020,17 @@ impl<'a> Checker<'a> {
                 }
             }
             j += 1;
+        }
+        if eq && !self.object_indexes.is_empty() {
+            for (a_index, b_index) in self.indexes(a).iter().zip(self.indexes(b).iter()) {
+                if (a_index.node == NONE) != (b_index.node == NONE)
+                    || (a_index.node != NONE && (self.is_readonly_index(*a_index) != self.is_readonly_index(*b_index)
+                        || !self.types_structurally_equal(a_index.ty, b_index.ty)))
+                {
+                    eq = false;
+                    break;
+                }
+            }
         }
         self.struct_depth -= 1;
         self.coinductive_pairs.pop();
@@ -2905,7 +3185,9 @@ impl<'a> Checker<'a> {
         }
         if self.is_struct_object(target) {
             let t_st = self.struct_types[(target - TY_STRUCT_BASE) as usize];
-            if t_st.prop_count == 0 {
+            let indexes = self.indexes(target);
+            let has_indexes = indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE;
+            if t_st.prop_count == 0 && !has_indexes {
                 // `{}` accepts any non-nullish value.
                 return source != TY_NULL && source != TY_UNDEFINED && source != TY_VOID;
             }
@@ -2927,7 +3209,8 @@ impl<'a> Checker<'a> {
                 let tp = self.props[start + j];
                 let optional = tp.is_optional();
                 has_required |= !optional;
-                let name = &self.bytes[tp.name_start as usize..tp.name_end as usize];
+                let mut storage = [0; 16];
+                let name = self.property_name(tp, &mut storage);
                 match self.lookup_prop_on_type(source, name, tp.hash) {
                     Some((sp_ty, sp_optional)) => {
                         has_match = true;
@@ -2944,12 +3227,70 @@ impl<'a> Checker<'a> {
                 }
                 j += 1;
             }
+            if ok && has_indexes {
+                ok = self.satisfies_index_signatures(indexes, source);
+            }
             self.struct_depth -= 1;
             self.coinductive_pairs.pop();
-            return ok && (has_required || has_match || (self.is_struct_object(source)
+            return ok && (has_indexes || has_required || has_match || (self.is_struct_object(source)
                 && self.struct_types[(source - TY_STRUCT_BASE) as usize].prop_count == 0));
         }
         false
+    }
+
+    fn satisfies_index_signatures(&mut self, want: [IndexSignature; 2], source: u32) -> bool {
+        let got = self.indexes(source);
+        for (kind, &target_index) in want.iter().enumerate() {
+            if target_index.node == NONE {
+                continue;
+            }
+            let explicit = if got[kind].node != NONE { got[kind] } else { got[STRING_INDEX] };
+            if explicit.node != NONE {
+                if !self.is_assignable(target_index.ty, explicit.ty) {
+                    return false;
+                }
+                continue;
+            }
+            if kind == NUMBER_INDEX {
+                if let Some(elem) = self.read_array_element(source) {
+                    if !self.is_assignable(target_index.ty, elem) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            if target_index.ty == TY_ANY && kind == STRING_INDEX
+                && (self.is_struct_object(source) || self.is_struct_array(source)
+                    || self.tuple_range(source).is_some() || source == TY_EMPTY_ARRAY)
+            {
+                continue;
+            }
+            if !self.is_struct_object(source) {
+                return false;
+            }
+            let obj = self.struct_types[(source - TY_STRUCT_BASE) as usize];
+            if obj.type_sym_id != NONE && self.bound.symbols[obj.type_sym_id as usize].flags & SYMBOL_INTERFACE != 0 {
+                return false;
+            }
+            let mut j = 0u32;
+            while j < obj.prop_count {
+                let property = self.props[(obj.prop_start + j) as usize];
+                let mut storage = [0; 16];
+                let name = self.property_name(property, &mut storage);
+                if kind == STRING_INDEX || is_numeric_property_name(name) {
+                    let mut ty = property.ty;
+                    if property.is_optional() && !is_numeric_property_name(name) {
+                        let (_, present) = self.partition_guard(ty, TY_UNDEFINED, false, false);
+                        ty = present;
+                    }
+                    if !self.is_assignable(target_index.ty, ty) {
+                        return false;
+                    }
+                }
+                j += 1;
+            }
+        }
+        true
     }
 
     fn is_assignable_to_boxed(&mut self, family: usize, source: u32) -> bool {
@@ -3111,28 +3452,55 @@ impl<'a> Checker<'a> {
     }
 
     #[inline]
-    fn has_multiple_value_decls(&self, sym_id: u32) -> bool {
+    fn has_unsupported_var_merge(&self, sym_id: u32) -> bool {
         let sym = &self.bound.symbols[sym_id as usize];
-        let mut count = 0u32;
-        if sym.first_decl != NONE {
-            let k = self.ast.node(sym.first_decl).kind;
-            if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION && k != NODE_TYPE_PARAMETER {
-                count += 1;
-            }
+        if sym.decl_count < 2 {
+            return false;
         }
+        let mut annotated = true;
+        let mut count = 0u32;
+        let mut id = sym.first_decl;
         let mut link = sym.extra_head;
-        while link != NONE {
-            let d_id = self.bound.extra_decls[link as usize].node_id;
-            let k = self.ast.node(d_id).kind;
+        while id != NONE {
+            let k = self.ast.node(id).kind;
             if k != NODE_INTERFACE_DECLARATION && k != NODE_TYPE_ALIAS_DECLARATION && k != NODE_TYPE_PARAMETER {
                 count += 1;
-                if count > 1 {
+                annotated &= k == NODE_VARIABLE_DECLARATION && split_var_decl(self.ast, id).1 != NONE;
+                if count > 1 && !annotated {
                     return true;
                 }
             }
-            link = self.bound.extra_decls[link as usize].next;
+            if link == NONE {
+                break;
+            }
+            let extra = self.bound.extra_decls[link as usize];
+            id = extra.node_id;
+            link = extra.next;
         }
         false
+    }
+
+    fn check_declaration_directives(&self, statement: u32) -> Result<(), CheckError> {
+        let token = self.ast.first_token_start(statement);
+        let start = self.ast.node(statement).pos;
+        if token - start < 13 {
+            return Ok(());
+        }
+        let trivia = std::str::from_utf8(&self.bytes[start as usize..token as usize]).unwrap_or("");
+        for line in trivia.lines() {
+            let line = line.trim_start();
+            let directive = if let Some(text) = line.strip_prefix("//") {
+                text.trim_start_matches('/').trim_start()
+            } else if let Some(text) = line.strip_prefix("/*").or_else(|| line.strip_prefix('*')) {
+                text.trim_start()
+            } else {
+                continue;
+            };
+            if directive.starts_with("@ts-ignore") || directive.starts_with("@ts-expect-error") {
+                return Err(CheckError { pos: token, reason: "diagnostic suppression directive" });
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -3390,9 +3758,18 @@ impl<'a> Checker<'a> {
                 self.prop_scratch.push(p);
                 i += 1;
             }
+            let mut indexes = self.indexes(ty);
+            for index in &mut indexes {
+                if index.node != NONE {
+                    let actual = self.substitute_type(index.ty, start, pos, depth + 1)?;
+                    changed |= actual != index.ty;
+                    index.ty = actual;
+                }
+            }
             if changed {
-                let result = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+                let result = self.alloc_struct_slot(STRUCT_OBJECT, slot.type_sym_id);
                 self.finalize_object_props(result, scratch);
+                self.store_indexes(result, indexes);
                 return Ok(result);
             }
             self.prop_scratch.truncate(scratch);
@@ -3402,7 +3779,7 @@ impl<'a> Checker<'a> {
 
     fn resolve_type_reference(&mut self, symbol: u32, mut arg: u32, pos: u32) -> Result<u32, CheckError> {
         let decl = self.bound.symbols[symbol as usize].type_decl;
-        let first = self.ast.node(self.ast.node(decl).first_child).next_sibling;
+        let first = self.ast.node(declaration_head(self.ast, decl)).next_sibling;
         if arg == NONE && (first == NONE || self.ast.node(first).kind != NODE_TYPE_PARAMETER) {
             if self.has_box_augmentations {
                 if let Some(family) = self.box_symbols.iter().position(|&s| s == symbol) {
@@ -3420,7 +3797,7 @@ impl<'a> Checker<'a> {
         }
         if count == 0 || count != supplied {
             self.error_at(pos, if count == 0 { DIAG_TYPE_NOT_GENERIC } else { DIAG_GENERIC_TYPE_ARITY });
-            return Ok(TY_ERROR);
+            return self.check_invalid_type_arguments(first_arg, pos);
         }
         if self.struct_depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "generic reference depth exceeded" });
@@ -3455,6 +3832,22 @@ impl<'a> Checker<'a> {
         };
         self.bindings.truncate(start);
         Ok(result)
+    }
+
+    fn check_invalid_type_arguments(&mut self, mut arg: u32, pos: u32) -> Result<u32, CheckError> {
+        if arg == NONE {
+            return Ok(TY_ERROR);
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "generic reference depth exceeded" });
+        }
+        self.struct_depth += 1;
+        while arg != NONE {
+            self.resolve_type_node(arg)?;
+            arg = self.ast.node(arg).next_sibling;
+        }
+        self.struct_depth -= 1;
+        Ok(TY_ERROR)
     }
 
     fn resolve_type_node(&mut self, id: u32) -> Result<u32, CheckError> {
@@ -3533,7 +3926,7 @@ impl<'a> Checker<'a> {
                 if self.node_bytes(name) == name_bytes {
                     if name_node.next_sibling != NONE {
                         self.error_at(name_node.data, DIAG_TYPE_NOT_GENERIC);
-                        return Ok(TY_ERROR);
+                        return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
                     }
                     return Ok(ty);
                 }
@@ -3550,20 +3943,20 @@ impl<'a> Checker<'a> {
                     .is_some()
                 {
                     self.error_at(name_node.data, DIAG_VALUE_AS_TYPE);
-                    return Ok(TY_ERROR);
+                    return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
                 }
             }
             if let Some(family) = boxed_family_of_name(name_bytes) {
                 if name_node.next_sibling != NONE {
                     self.error_at(name_node.data, DIAG_TYPE_NOT_GENERIC);
-                    return Ok(TY_ERROR);
+                    return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
                 }
                 return Ok(self.boxed_type(family));
             }
             if name_bytes == b"PropertyKey" {
                 if name_node.next_sibling != NONE {
                     self.error_at(name_node.data, DIAG_TYPE_NOT_GENERIC);
-                    return Ok(TY_ERROR);
+                    return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
                 }
                 return Ok(self.property_key_type());
             }
@@ -3574,7 +3967,7 @@ impl<'a> Checker<'a> {
                 });
             }
             self.error_at(name_node.data, DIAG_CANNOT_FIND_NAME);
-            return Ok(TY_ERROR);
+            return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
         }
         if k == NODE_TUPLE_TYPE {
             if self.struct_depth >= MAX_STRUCT_DEPTH {
@@ -3628,6 +4021,92 @@ impl<'a> Checker<'a> {
             return (self.ast.node(next).next_sibling, OPTIONAL_PROP);
         }
         (next, 0)
+    }
+
+    fn member_name(&self, member: u32) -> u32 {
+        let first = self.ast.node(member).first_child;
+        if self.ast.node(first).kind == Kind::ReadonlyKeyword as u16 {
+            self.ast.node(first).next_sibling
+        } else {
+            first
+        }
+    }
+
+    fn is_readonly_index(&self, index: IndexSignature) -> bool {
+        self.member_name(index.node) != self.ast.node(index.node).first_child
+    }
+
+    fn resolve_index_signature(
+        &mut self,
+        member: u32,
+        indexes: &mut [IndexSignature; 2],
+        emit_diags: bool,
+    ) -> Result<(), CheckError> {
+        let param = self.member_name(member);
+        let name = self.ast.node(param).first_child;
+        let key = self.resolve_type_node(self.ast.node(name).next_sibling)?;
+        let value = self.resolve_type_node(self.ast.node(param).next_sibling)?;
+        let kind = match key {
+            TY_STRING => STRING_INDEX,
+            TY_NUMBER => NUMBER_INDEX,
+            TY_ERROR => return Ok(()),
+            _ => return Err(CheckError { pos: self.ast.node(name).data, reason: "index signature key type" }),
+        };
+        let previous = indexes[kind];
+        if previous.node == NONE {
+            indexes[kind] = IndexSignature { ty: value, node: member };
+        } else if emit_diags {
+            self.error_at(self.ast.first_token_start(previous.node), DIAG_DUPLICATE_INDEX);
+            self.error_at(self.ast.first_token_start(member), DIAG_DUPLICATE_INDEX);
+        }
+        Ok(())
+    }
+
+    fn validate_index_members(
+        &mut self,
+        ty: u32,
+        inherited: [IndexSignature; 2],
+        declaration_start: Option<usize>,
+    ) {
+        let indexes = self.indexes(ty);
+        let number = indexes[NUMBER_INDEX];
+        let string = indexes[STRING_INDEX];
+        if number.node == NONE && string.node == NONE {
+            return;
+        }
+        if number.node != NONE && string.node != NONE {
+            let conflict = if number.node != inherited[NUMBER_INDEX].node {
+                number.node
+            } else if string.node != inherited[STRING_INDEX].node {
+                string.node
+            } else {
+                NONE
+            };
+            if conflict != NONE && !self.is_assignable(string.ty, number.ty) {
+                self.error_at(self.ast.first_token_start(conflict), DIAG_NUMBER_INDEX_TYPE);
+            }
+        }
+        let obj = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        let mut i = 0u32;
+        while i < obj.prop_count {
+            let prop = self.props[(obj.prop_start + i) as usize];
+            let base_prop = declaration_start
+                .map(|first| self.prop_decl_scratch[first + i as usize] == NONE).unwrap_or(false);
+            let mut storage = [0; 16];
+            let name = self.property_name(prop, &mut storage);
+            for (kind, &index) in indexes.iter().enumerate() {
+                if index.node == NONE || (base_prop && index.node == inherited[kind].node)
+                    || (kind == NUMBER_INDEX && !is_numeric_property_name(name))
+                {
+                    continue;
+                }
+                if !self.is_assignable(index.ty, prop.ty) {
+                    let pos = if base_prop { self.ast.first_token_start(index.node) } else { prop.name_start };
+                    self.error_at(pos, DIAG_PROPERTY_INDEX_TYPE);
+                }
+            }
+            i += 1;
+        }
     }
 
     fn resolve_property_type(&mut self, id: u32, optional: u32) -> Result<u32, CheckError> {
@@ -3692,40 +4171,46 @@ impl<'a> Checker<'a> {
         }
         self.struct_depth += 1;
         let scratch = self.prop_scratch.len();
+        let mut indexes = NO_INDEXES;
         let mut member = self.ast.node(id).first_child;
         while member != NONE {
             let node = *self.ast.node(member);
+            if node.kind == NODE_INDEX_SIGNATURE {
+                self.resolve_index_signature(member, &mut indexes, true)?;
+                member = node.next_sibling;
+                continue;
+            }
             if node.kind != NODE_PROPERTY_SIGNATURE && node.kind != NODE_METHOD_SIGNATURE {
                 return Err(CheckError {
                     pos: self.ast.first_token_start(member),
                     reason: "type literal member",
                 });
             }
-            let name = self.ast.node(node.first_child);
-            let bytes = self.node_bytes(node.first_child);
-            let hash = hash_bytes(bytes);
-            let (annotation, optional) = self.property_annotation(node.first_child);
-            let ty = self.resolve_member_type(node.kind, annotation, optional)?;
-            if let Some(i) = self.find_prop_in_scratch(scratch, self.prop_scratch.len(), bytes, hash) {
-                let prev = self.ast.node(self.prop_scratch[i].node_id());
+            let name_id = self.member_name(member);
+            let name = self.ast.node(name_id);
+            let mut property = self.named_property(member, name_id)?;
+            let mut storage = [0; 16];
+            let bytes = self.property_name(property, &mut storage);
+            let (annotation, optional) = self.property_annotation(name_id);
+            property.ty = self.resolve_member_type(node.kind, annotation, optional)?;
+            property.decl_node |= optional;
+            if let Some(i) = self.find_prop_in_scratch(scratch, self.prop_scratch.len(), bytes, property.hash) {
+                let prev_id = self.prop_scratch[i].node_id();
+                let prev = self.ast.node(prev_id);
                 if prev.kind == NODE_METHOD_SIGNATURE && node.kind == NODE_METHOD_SIGNATURE {
                     return Err(CheckError { pos: name.data, reason: "method overloads" });
                 }
-                self.error_at(self.ast.node(prev.first_child).data, DIAG_DUPLICATE_IDENTIFIER);
+                self.error_at(self.ast.node(self.member_name(prev_id)).data, DIAG_DUPLICATE_IDENTIFIER);
                 self.error_at(name.data, DIAG_DUPLICATE_IDENTIFIER);
             } else {
-                self.prop_scratch.push(ObjectProp {
-                    hash,
-                    name_start: name.data,
-                    name_end: name.end,
-                    ty,
-                    decl_node: member | optional,
-                });
+                self.prop_scratch.push(property);
             }
             member = node.next_sibling;
         }
         self.struct_depth -= 1;
         self.finalize_object_props(obj_ty, scratch);
+        self.store_indexes(obj_ty, indexes);
+        self.validate_index_members(obj_ty, NO_INDEXES, None);
         Ok(())
     }
 
@@ -3747,7 +4232,7 @@ impl<'a> Checker<'a> {
             let cyc_sym = self.resolving_iface_bases[m].0;
             let tdecl = self.bound.symbols[cyc_sym as usize].type_decl;
             if tdecl != NONE {
-                let name_pos = self.ast.node(self.ast.node(tdecl).first_child).data;
+                let name_pos = self.ast.node(declaration_head(self.ast, tdecl)).data;
                 self.error_at(name_pos, DIAG_RECURSIVE_BASE_TYPE);
             }
             m += 1;
@@ -3766,7 +4251,8 @@ impl<'a> Checker<'a> {
         let mut j = 0usize;
         while j < count {
             let p = self.props[start + j];
-            let pname_bytes = &self.bytes[p.name_start as usize..p.name_end as usize];
+            let mut storage = [0; 16];
+            let pname_bytes = self.property_name(p, &mut storage);
             if self
                 .find_prop_in_scratch(scratch_start, self.prop_scratch.len(), pname_bytes, p.hash)
                 .is_none()
@@ -3809,7 +4295,6 @@ impl<'a> Checker<'a> {
             return self.find_prop_in_scratch(scratch_start, end, name, hash);
         }
         let mask = scratch_map.len() - 1;
-        let name_len = name.len();
         let mut slot = (hash as usize) & mask;
         loop {
             let local_idx = scratch_map[slot];
@@ -3817,12 +4302,8 @@ impl<'a> Checker<'a> {
                 return None;
             }
             let p = self.prop_scratch[scratch_start + local_idx as usize];
-            if p.hash == hash {
-                let s = p.name_start as usize;
-                let e = p.name_end as usize;
-                if e - s == name_len && &self.bytes[s..e] == name {
-                    return Some(scratch_start + local_idx as usize);
-                }
+            if self.property_matches(p, name, hash) {
+                return Some(scratch_start + local_idx as usize);
             }
             slot = (slot + 1) & mask;
         }
@@ -3916,7 +4397,7 @@ impl<'a> Checker<'a> {
         }
         let decl = self.bound.symbols[base_sym_id as usize].type_decl;
         if decl != NONE {
-            let first = self.ast.node(self.ast.node(decl).first_child).next_sibling;
+            let first = self.ast.node(declaration_head(self.ast, decl)).next_sibling;
             if first != NONE && self.ast.node(first).kind == NODE_TYPE_PARAMETER {
                 self.error_at(base_name_pos, DIAG_GENERIC_TYPE_ARITY);
                 return Ok(TY_ERROR);
@@ -4050,10 +4531,11 @@ impl<'a> Checker<'a> {
         scratch_start: usize,
         decl_scratch_start: usize,
         scratch_map: &mut Vec<u32>,
+        indexes: &mut [IndexSignature; 2],
         heritage_name_pos: u32,
         emit_diags: bool,
     ) -> Result<(), CheckError> {
-        let name_id = self.ast.node(decl_id).first_child;
+        let name_id = declaration_head(self.ast, decl_id);
         let owner = self.bound.decl_symbols[decl_id as usize];
         let family = if self.has_box_augmentations {
             self.box_symbols.iter().position(|&symbol| symbol == owner)
@@ -4070,6 +4552,15 @@ impl<'a> Checker<'a> {
                 member = mn.next_sibling;
                 continue;
             }
+            if mn.kind == NODE_INDEX_SIGNATURE {
+                if family.is_some() {
+                    return Err(CheckError { pos: mn.data, reason: "index signature on boxed interface" });
+                }
+                saw_prop = true;
+                self.resolve_index_signature(member, indexes, emit_diags)?;
+                member = mn.next_sibling;
+                continue;
+            }
             if mn.kind != NODE_PROPERTY_SIGNATURE && mn.kind != NODE_METHOD_SIGNATURE {
                 return Err(CheckError {
                     pos: self.ast.first_token_start(member),
@@ -4077,12 +4568,16 @@ impl<'a> Checker<'a> {
                 });
             }
             saw_prop = true;
-            let pname_id = mn.first_child;
+            let pname_id = self.member_name(member);
             let (ptype_id, optional) = self.property_annotation(pname_id);
             let pnn = *self.ast.node(pname_id);
-            let pname_bytes = &self.bytes[pnn.data as usize..pnn.end as usize];
-            let phash = hash_bytes(pname_bytes);
+            let mut property = self.named_property(member, pname_id)?;
+            let mut storage = [0; 16];
+            let pname_bytes = self.property_name(property, &mut storage);
+            let phash = property.hash;
             let pty = self.resolve_member_type(mn.kind, ptype_id, optional)?;
+            property.ty = pty;
+            property.decl_node |= optional;
             if let Some(family) = family {
                 if emit_diags && optional != 0 && mn.kind == NODE_METHOD_SIGNATURE
                     && Self::boxed_method_signature(family, pname_bytes).is_some()
@@ -4114,7 +4609,7 @@ impl<'a> Checker<'a> {
                         merged
                     };
                     self.prop_scratch[prev_idx].ty = ty;
-                    self.prop_scratch[prev_idx].decl_node = member | (optional & prev_prop.decl_node);
+                    self.prop_scratch[prev_idx].decl_node = property.decl_node & !(optional & !prev_prop.decl_node);
                     self.prop_decl_scratch[owner_slot] = decl_id;
                     member = mn.next_sibling;
                     continue;
@@ -4126,17 +4621,11 @@ impl<'a> Checker<'a> {
                         || !self.is_assignable(prev_prop.ty, pty)) {
                         self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
                     }
-                    self.prop_scratch[prev_idx] = ObjectProp {
-                        hash: phash,
-                        name_start: pnn.data,
-                        name_end: pnn.end,
-                        ty: pty,
-                        decl_node: member | optional,
-                    };
+                    self.prop_scratch[prev_idx] = property;
                     self.prop_decl_scratch[owner_slot] = decl_id;
                 } else if prev_iface == decl_id {
                     if emit_diags {
-                        let prev_name = self.ast.node(prev_prop.node_id()).first_child;
+                        let prev_name = self.member_name(prev_prop.node_id());
                         self.error_at(self.ast.node(prev_name).data, DIAG_DUPLICATE_IDENTIFIER);
                         self.error_at(pnn.data, DIAG_DUPLICATE_IDENTIFIER);
                         if !self.types_structurally_equal(prev_prop.ty, pty) {
@@ -4144,8 +4633,10 @@ impl<'a> Checker<'a> {
                         }
                     }
                 } else if emit_diags {
-                    if prev_prop.is_optional() != (optional != 0) {
-                        let prev_name = self.ast.node(prev_prop.node_id()).first_child;
+                    if prev_prop.is_optional() != property.is_optional()
+                        || prev_prop.is_readonly() != property.is_readonly()
+                    {
+                        let prev_name = self.member_name(prev_prop.node_id());
                         self.error_at(self.ast.node(prev_name).data, DIAG_PROP_MODIFIERS);
                         self.error_at(pnn.data, DIAG_PROP_MODIFIERS);
                     }
@@ -4155,13 +4646,7 @@ impl<'a> Checker<'a> {
                 }
             } else {
                 let local_idx = self.prop_scratch.len() - scratch_start;
-                self.prop_scratch.push(ObjectProp {
-                    hash: phash,
-                    name_start: pnn.data,
-                    name_end: pnn.end,
-                    ty: pty,
-                    decl_node: member | optional,
-                });
+                self.prop_scratch.push(property);
                 self.prop_decl_scratch.push(decl_id);
                 self.insert_scratch_map(scratch_start, scratch_map, local_idx, phash);
             }
@@ -4176,7 +4661,7 @@ impl<'a> Checker<'a> {
         scratch_start: usize,
         decl_scratch_start: usize,
         emit_diags: bool,
-    ) -> Result<(), CheckError> {
+    ) -> Result<([IndexSignature; 2], [IndexSignature; 2]), CheckError> {
         if self.struct_depth >= MAX_STRUCT_DEPTH {
             let tdecl = self.bound.symbols[sym_id as usize].type_decl;
             let pos = if tdecl != NONE {
@@ -4217,7 +4702,7 @@ impl<'a> Checker<'a> {
         let mut di = 0usize;
         while di < decls.len() {
             let d_id = decls[di];
-            let name_id = self.ast.node(d_id).first_child;
+            let name_id = declaration_head(self.ast, d_id);
             let (first_after_name, count) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
             if count != 0 && decls.len() != 1 {
                 return Err(CheckError {
@@ -4235,6 +4720,7 @@ impl<'a> Checker<'a> {
             di += 1;
         }
 
+        let mut inherited = NO_INDEXES;
         // Phase 1: resolve heritage bases (with cycle detection via `resolving_iface_bases`).
         if has_heritage {
             let frame_idx = self.resolving_iface_bases.len();
@@ -4274,7 +4760,7 @@ impl<'a> Checker<'a> {
                     };
                     if !self.resolving_iface_bases[frame_idx].1 && self.is_struct_object(base_ty) {
                         let base_owner_sym = self.struct_types[(base_ty - TY_STRUCT_BASE) as usize].type_sym_id;
-                        if base_owner_sym != NONE
+                        let base_indexes = if base_owner_sym != NONE
                             && (self.sym_flags_ext[base_owner_sym as usize] & EXT_IFACE_FINALIZED)
                                 == 0
                             && (self.bound.symbols[base_owner_sym as usize].flags & SYMBOL_INTERFACE)
@@ -4292,12 +4778,15 @@ impl<'a> Checker<'a> {
                                 false,
                             );
                             self.struct_depth -= 1;
-                            if let Err(e) = peek_res {
-                                self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
-                                self.resolving_iface_bases.pop();
-                                self.current_scope = save_scope;
-                                return Err(e);
-                            }
+                            let (indexes, _) = match peek_res {
+                                Ok(result) => result,
+                                Err(e) => {
+                                    self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
+                                    self.resolving_iface_bases.pop();
+                                    self.current_scope = save_scope;
+                                    return Err(e);
+                                }
+                            };
                             // Mark peeked base properties as inherited (`NONE`) so overrides in
                             // `sym_id` are checked via TS2430 instead of merged-declaration TS2717.
                             let mut pk = peek_decl_start;
@@ -4305,12 +4794,23 @@ impl<'a> Checker<'a> {
                                 self.prop_decl_scratch[pk] = NONE;
                                 pk += 1;
                             }
+                            indexes
                         } else {
                             self.copy_object_props_as_base(
                                 base_ty,
                                 scratch_start,
                                 decl_scratch_start,
                             );
+                            self.indexes(base_ty)
+                        };
+                        for (slot, &index) in inherited.iter_mut().zip(base_indexes.iter()) {
+                            if index.node == NONE {
+                                continue;
+                            }
+                            if slot.node != NONE && slot.node != index.node {
+                                return Err(CheckError { pos: bnn.data, reason: "merged indexed interface bases" });
+                            }
+                            *slot = index;
                         }
                     }
                 } else if self
@@ -4345,6 +4845,7 @@ impl<'a> Checker<'a> {
             Vec::new()
         };
         let mut dj = 0usize;
+        let mut indexes = NO_INDEXES;
         while dj < decls.len() {
             let d_id = decls[dj];
             let res = self.resolve_interface_decl_members(
@@ -4352,6 +4853,7 @@ impl<'a> Checker<'a> {
                 scratch_start,
                 decl_scratch_start,
                 &mut scratch_map,
+                &mut indexes,
                 heritage_name_pos,
                 emit_diags,
             );
@@ -4361,8 +4863,15 @@ impl<'a> Checker<'a> {
             }
             dj += 1;
         }
+        for (index, base) in indexes.iter_mut().zip(inherited.iter()) {
+            if index.node == NONE {
+                *index = *base;
+            } else if emit_diags && base.node != NONE && !self.is_assignable(base.ty, index.ty) {
+                self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+            }
+        }
         self.current_scope = save_scope;
-        Ok(())
+        Ok((indexes, inherited))
     }
 
     fn resolve_type_symbol(&mut self, sym_id: u32) -> Result<u32, CheckError> {
@@ -4395,7 +4904,7 @@ impl<'a> Checker<'a> {
                     let cyc_sym = self.resolving_types[m];
                     let tdecl = self.bound.symbols[cyc_sym as usize].type_decl;
                     if tdecl != NONE {
-                        let name_pos = self.ast.node(self.ast.node(tdecl).first_child).data;
+                        let name_pos = self.ast.node(declaration_head(self.ast, tdecl)).data;
                         self.error_at(name_pos, DIAG_CIRCULAR_TYPE_ALIAS);
                     }
                     m += 1;
@@ -4403,7 +4912,7 @@ impl<'a> Checker<'a> {
             } else {
                 let tdecl = self.bound.symbols[sym_id as usize].type_decl;
                 if tdecl != NONE {
-                    let name_pos = self.ast.node(self.ast.node(tdecl).first_child).data;
+                    let name_pos = self.ast.node(declaration_head(self.ast, tdecl)).data;
                     self.error_at(name_pos, DIAG_CIRCULAR_TYPE_ALIAS);
                 }
             }
@@ -4435,15 +4944,20 @@ impl<'a> Checker<'a> {
                 decl_scratch_start,
                 true,
             );
-            if let Err(e) = res {
-                self.prop_scratch.truncate(scratch_start);
-                self.prop_decl_scratch.truncate(decl_scratch_start);
-                self.current_scope = save_scope;
-                return Err(e);
-            }
-            self.prop_decl_scratch.truncate(decl_scratch_start);
+            let (indexes, inherited) = match res {
+                Ok(result) => result,
+                Err(e) => {
+                    self.prop_scratch.truncate(scratch_start);
+                    self.prop_decl_scratch.truncate(decl_scratch_start);
+                    self.current_scope = save_scope;
+                    return Err(e);
+                }
+            };
             self.finalize_object_props(obj_ty, scratch_start);
+            self.store_indexes(obj_ty, indexes);
             self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_FINALIZED;
+            self.validate_index_members(obj_ty, inherited, Some(decl_scratch_start));
+            self.prop_decl_scratch.truncate(decl_scratch_start);
             self.current_scope = save_scope;
             return Ok(obj_ty);
         }
@@ -4548,7 +5062,11 @@ impl<'a> Checker<'a> {
         while stmt != stop {
             let sn = *self.ast.node(stmt);
             if sn.kind == NODE_FUNCTION_DECLARATION {
-                let name_id = sn.first_child;
+                let name_id = declaration_head(self.ast, stmt);
+                let ambient = name_id != sn.first_child;
+                if ambient {
+                    self.check_declaration_directives(stmt)?;
+                }
                 let name_pos = self.ast.node(name_id).data;
                 let fn_sym = self.bound.decl_symbols[stmt as usize];
                 if fn_sym == NONE {
@@ -4558,6 +5076,9 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let is_dup_decl = self.has_multiple_decls_of_kind(fn_sym, NODE_FUNCTION_DECLARATION);
+                if ambient && is_dup_decl {
+                    return Err(CheckError { pos: name_pos, reason: "ambient function overloads" });
+                }
                 if is_dup_decl && self.opts.reject_duplicate_functions {
                     return Err(CheckError {
                         pos: name_pos,
@@ -4606,7 +5127,15 @@ impl<'a> Checker<'a> {
                     ret_ty = self.parse_annotation(cur)?;
                     cur = self.ast.node(cur).next_sibling;
                 }
-                if cur == NONE || self.ast.node(cur).kind != NODE_BLOCK {
+                if ambient {
+                    if cur != NONE {
+                        return Err(CheckError { pos: sn.data, reason: "ambient function body" });
+                    }
+                    if ret_type_node == NONE {
+                        self.error_at(name_pos, DIAG_IMPLICIT_ANY_RETURN);
+                        ret_ty = TY_ANY;
+                    }
+                } else if cur == NONE || self.ast.node(cur).kind != NODE_BLOCK {
                     self.current_scope = save_scope;
                     return Err(CheckError {
                         pos: sn.data,
@@ -4628,17 +5157,29 @@ impl<'a> Checker<'a> {
                     type_param_count,
                     ret_type_node,
                     ret_ty,
-                    body_checked: false,
+                    body_checked: ambient,
                     has_circular_diag: false,
                 });
                 // Collect nested functions inside the body (only valid in extended mode).
-                if !self.opts.reject_extended_syntax {
+                if cur != NONE && !self.opts.reject_extended_syntax {
                     let body_first = self.ast.node(cur).first_child;
                     if body_first != NONE {
                         self.collect_functions_in_list(body_first, NONE)?;
                     }
                 }
                 self.current_scope = save_scope;
+            } else if sn.kind == NODE_VARIABLE_STATEMENT {
+                let list = self.ast.node(declaration_head(self.ast, stmt));
+                if list.flags == NODE_FLAG_CONST {
+                    let mut decl = list.first_child;
+                    while decl != NONE {
+                        let sym = self.bound.decl_symbols[decl as usize];
+                        if sym != NONE {
+                            self.sym_flags_ext[sym as usize] |= EXT_IS_CONST;
+                        }
+                        decl = self.ast.node(decl).next_sibling;
+                    }
+                }
             } else if sn.kind == NODE_BLOCK && !self.opts.reject_extended_syntax {
                 let block_first = sn.first_child;
                 if block_first != NONE {
@@ -4675,20 +5216,23 @@ impl<'a> Checker<'a> {
         }
         let (name_id, type_id, init_id) = split_var_decl(self.ast, value_decl);
         let name_pos = self.ast.node(name_id).data;
+        let ambient = (self.sym_flags_ext[sym_id as usize] & EXT_AMBIENT_VAR) != 0;
         if type_id != NONE {
             let save_scope = self.current_scope;
             self.current_scope = self.bound.symbols[sym_id as usize].scope_id;
             let ann = self.parse_annotation(type_id)?;
             self.current_scope = save_scope;
             self.sym_types[sym_id as usize] = ann;
-            if init_id == NONE {
+            if init_id == NONE && !ambient {
                 self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT;
             }
             return Ok(ann);
         }
         if init_id == NONE {
             self.sym_types[sym_id as usize] = TY_ANY;
-            self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT | EXT_NO_TYPE_ANN;
+            if !ambient {
+                self.sym_flags_ext[sym_id as usize] |= EXT_UNINIT | EXT_NO_TYPE_ANN;
+            }
             return Ok(TY_ANY);
         }
         // Evaluate initializer in the variable's owning scope with cycle guard.
@@ -4732,6 +5276,9 @@ impl<'a> Checker<'a> {
     fn check_var_used_before_decl(&mut self, sym_id: u32, ty: u32, pos: u32, check_uninit: bool) -> bool {
         let sym = &self.bound.symbols[sym_id as usize];
         let ext = self.sym_flags_ext[sym_id as usize];
+        if (ext & EXT_AMBIENT_VAR) != 0 {
+            return false;
+        }
         let same_fn = self.is_same_function_scope(self.current_scope, sym.scope_id);
         let used_before_decl = same_fn && pos < sym.name_start;
         if used_before_decl && (sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE) != 0 {
@@ -4766,11 +5313,13 @@ impl<'a> Checker<'a> {
             // After TS2454, TypeScript uses the declared type for the rest of the expression.
             return Ok(declared);
         }
-        if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
-            return Ok(TY_UNDEFINED);
-        }
         let key = FlowKey { symbol: sym_id, property: NONE };
-        Ok(self.flow_type(key, declared))
+        let fallback = if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
+            TY_UNDEFINED
+        } else {
+            declared
+        };
+        Ok(self.flow_type(key, fallback))
     }
 
     fn resolve_identifier(&mut self, name_bytes: &[u8], pos: u32, for_call: bool) -> Result<(u32, u32), CheckError> {
@@ -5257,11 +5806,50 @@ impl<'a> Checker<'a> {
             let mut i = 0u32;
             while i < slot.prop_count {
                 let p = self.props[(slot.prop_start + i) as usize];
-                let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+                let mut storage = [0; 16];
+                let name = self.property_name(p, &mut storage);
                 if let Some(ty) = self.read_property(actual, name, p.hash) {
                     self.infer_type_argument(p.ty, ty, start, depth + 1, merge);
                 }
                 i += 1;
+            }
+            if self.object_indexes.is_empty() {
+                return;
+            }
+            for (kind, &index) in self.indexes(pattern).iter().enumerate() {
+                if index.node == NONE {
+                    continue;
+                }
+                let indexes = self.indexes(actual);
+                let matching = if indexes[kind].node != NONE { indexes[kind] } else { indexes[STRING_INDEX] };
+                let candidate = if matching.node != NONE {
+                    Some(matching.ty)
+                } else if self.is_struct_object(actual) {
+                    let scratch = self.union_scratch.len();
+                    let obj = self.struct_types[(actual - TY_STRUCT_BASE) as usize];
+                    let mut j = 0u32;
+                    while j < obj.prop_count {
+                        let property = self.props[(obj.prop_start + j) as usize];
+                        let mut storage = [0; 16];
+                        let name = self.property_name(property, &mut storage);
+                        if kind == STRING_INDEX || is_numeric_property_name(name) {
+                            self.push_union_arm(property.ty);
+                        }
+                        j += 1;
+                    }
+                    if self.union_scratch.len() == scratch {
+                        None
+                    } else {
+                        Some(self.finish_union(scratch))
+                    }
+                } else if kind == NUMBER_INDEX {
+                    self.read_array_element(actual)
+                } else {
+                    None
+                };
+                if let Some(ty) = candidate {
+                    self.infer_type_argument(index.ty, ty, start, depth + 1, merge);
+                }
             }
         }
     }
@@ -5680,8 +6268,14 @@ impl<'a> Checker<'a> {
             let scratch = self.union_scratch.len();
             let mut i = start;
             while i < end {
-                if let Some((prop, _)) = self.lookup_prop_on_type(self.type_list[i], name, hash) {
+                let arm = self.type_list[i];
+                if let Some((prop, _)) = self.lookup_prop_on_type(arm, name, hash) {
                     self.push_union_arm(prop);
+                } else if !self.object_indexes.is_empty() {
+                    let index = self.index_for_name(self.indexes(arm), name);
+                    if index.node != NONE {
+                        self.push_union_arm(index.ty);
+                    }
                 }
                 i += 1;
             }
@@ -5700,8 +6294,10 @@ impl<'a> Checker<'a> {
                 let name_id = mn.first_child;
                 let init_id = self.ast.node(name_id).next_sibling;
                 let nn = *self.ast.node(name_id);
-                let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
-                let phash = hash_bytes(name_bytes);
+                let mut property = self.named_property(member, name_id)?;
+                let mut storage = [0; 16];
+                let name_bytes = self.property_name(property, &mut storage);
+                let phash = property.hash;
                 let init_ty = match self.check_expr(init_id) {
                     Ok(t) => t,
                     Err(e) => {
@@ -5724,13 +6320,8 @@ impl<'a> Checker<'a> {
                     self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
                     self.prop_scratch[prev_idx].ty = init_ty;
                 } else {
-                    self.prop_scratch.push(ObjectProp {
-                        hash: phash,
-                        name_start: nn.data,
-                        name_end: nn.end,
-                        ty: init_ty,
-                        decl_node: member,
-                    });
+                    property.ty = init_ty;
+                    self.prop_scratch.push(property);
                 }
             } else if mn.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
                 let name_id = mn.first_child;
@@ -5798,7 +6389,9 @@ impl<'a> Checker<'a> {
         fallback_code: u32,
     ) -> Result<u32, CheckError> {
         let target_count = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_count as usize;
-        if target_count == 0 {
+        let indexes = self.indexes(target_obj);
+        let indexed = indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE;
+        if target_count == 0 && !indexed {
             // Empty object target `{}` accepts any object literal without excess property errors.
             self.check_object_literal(obj_id, TY_UNRESOLVED)?;
             return Ok(target_obj);
@@ -5806,6 +6399,8 @@ impl<'a> Checker<'a> {
         let matched_start = self.matched_buf.len();
         self.matched_buf.resize(matched_start + target_count, 0u8);
         let seen_start = self.prop_scratch.len();
+        let before = self.diagnostics.len();
+        let mut excess = NONE;
         let mut member = self.ast.node(obj_id).first_child;
         while member != NONE {
             let mn = *self.ast.node(member);
@@ -5813,21 +6408,17 @@ impl<'a> Checker<'a> {
                 let name_id = mn.first_child;
                 let init_id = self.ast.node(name_id).next_sibling;
                 let nn = *self.ast.node(name_id);
-                let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
-                let phash = hash_bytes(name_bytes);
+                let property = self.named_property(member, name_id)?;
+                let mut storage = [0; 16];
+                let name_bytes = self.property_name(property, &mut storage);
+                let phash = property.hash;
                 let is_dup = self
                     .find_prop_in_scratch(seen_start, self.prop_scratch.len(), name_bytes, phash)
                     .is_some();
                 if is_dup {
                     self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
                 } else {
-                    self.prop_scratch.push(ObjectProp {
-                        hash: phash,
-                        name_start: nn.data,
-                        name_end: nn.end,
-                        ty: TY_UNRESOLVED,
-                        decl_node: member,
-                    });
+                    self.prop_scratch.push(property);
                 }
                 match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
                     Some((local_idx, prop)) => {
@@ -5845,13 +6436,16 @@ impl<'a> Checker<'a> {
                         }
                     }
                     None => {
-                        if !is_dup {
+                        let index = self.index_for_name(indexes, name_bytes);
+                        if index.node != NONE {
+                            self.check_expr_assignable_to(init_id, index.ty, nn.data, DIAG_NOT_ASSIGNABLE)?;
+                        } else if !is_dup && !indexed {
                             self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                        } else if !is_dup && excess == NONE {
+                            excess = nn.data;
                         }
-                        if let Err(e) = self.check_expr(init_id) {
-                            self.prop_scratch.truncate(seen_start);
-                            self.matched_buf.truncate(matched_start);
-                            return Err(e);
+                        if index.node == NONE {
+                            self.check_expr(init_id)?;
                         }
                     }
                 }
@@ -5889,8 +6483,14 @@ impl<'a> Checker<'a> {
                         self.check_assignable(nn.data, prop.ty, val, DIAG_NOT_ASSIGNABLE);
                     }
                     None => {
-                        if !is_dup {
+                        let index = self.index_for_name(indexes, name_bytes);
+                        if index.node != NONE {
+                            let val = self.contextual_literal(name_id, val_ty, index.ty)?;
+                            self.check_assignable(nn.data, index.ty, val, DIAG_NOT_ASSIGNABLE);
+                        } else if !is_dup && !indexed {
                             self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
+                        } else if !is_dup && excess == NONE {
+                            excess = nn.data;
                         }
                     }
                 }
@@ -5905,6 +6505,9 @@ impl<'a> Checker<'a> {
             member = mn.next_sibling;
         }
         self.prop_scratch.truncate(seen_start);
+        if excess != NONE && self.diagnostics.len() == before {
+            self.error_at(excess, DIAG_EXCESS_PROPERTY);
+        }
         let mut missing = 0u32;
         let mut incompatible_inherited = false;
         let prop_start = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_start as usize;
@@ -5912,7 +6515,8 @@ impl<'a> Checker<'a> {
         while j < target_count {
             if self.matched_buf[matched_start + j] == 0 {
                 let expected = self.props[prop_start + j];
-                let name = &self.bytes[expected.name_start as usize..expected.name_end as usize];
+                let mut storage = [0; 16];
+                let name = self.property_name(expected, &mut storage);
                 if let Some((inherited, optional)) = self.lookup_boxed_member(BOX_OBJECT, name, expected.hash) {
                     if (optional && !expected.is_optional()) || !self.is_assignable(expected.ty, inherited) {
                         incompatible_inherited = true;
@@ -6009,6 +6613,14 @@ impl<'a> Checker<'a> {
                 return self.finish_union(scratch);
             }
         }
+        if self.is_struct_object(target) {
+            let mut storage = [0; 16];
+            let name = decimal_property_name(index as u64, &mut storage);
+            if let Some((_, property)) = self.lookup_object_prop_with_hash(target, name, hash_bytes(name)) {
+                return property.ty;
+            }
+            return self.index_for_name(self.indexes(target), name).ty;
+        }
         TY_UNRESOLVED
     }
 
@@ -6068,6 +6680,22 @@ impl<'a> Checker<'a> {
         }
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(target) {
             return self.check_tuple_literal(inner_id, target, diag_pos, fallback_code);
+        }
+        if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_object(target)
+            && self.lookup_object_prop_with_hash(target, b"0", hash_bytes(b"0")).is_some()
+        {
+            return self.check_tuple_literal(inner_id, target, diag_pos, fallback_code);
+        }
+        if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_object(target) {
+            let indexes = self.indexes(target);
+            if indexes[NUMBER_INDEX].node != NONE {
+                let before = self.diagnostics.len();
+                let got = self.check_array_literal(inner_id, indexes[NUMBER_INDEX].ty)?;
+                if self.diagnostics.len() == before {
+                    self.check_assignable(diag_pos, target, got, fallback_code);
+                }
+                return Ok(got);
+            }
         }
         if ik == NODE_OBJECT_LITERAL_EXPRESSION || ik == NODE_ARRAY_LITERAL_EXPRESSION {
             if let Some((start, end)) = self.union_range(target) {
@@ -6146,7 +6774,8 @@ impl<'a> Checker<'a> {
         let mut j = start_prop;
         while j < end_prop {
             let p = self.props[j];
-            let name = &self.bytes[p.name_start as usize..p.name_end as usize];
+            let mut storage = [0; 16];
+            let name = self.property_name(p, &mut storage);
             let mut found = false;
             let mut compatible = false;
             let mut i = start;
@@ -6155,13 +6784,22 @@ impl<'a> Checker<'a> {
                 i += 1;
                 if self.is_struct_object(arm) {
                     let descriptor = &self.struct_types[(arm - TY_STRUCT_BASE) as usize];
-                    if descriptor.prop_count == 0 {
+                    let indexes = self.indexes(arm);
+                    if descriptor.prop_count == 0 && indexes[STRING_INDEX].node == NONE
+                        && indexes[NUMBER_INDEX].node == NONE
+                    {
                         compatible = true;
                         break;
                     }
-                    if let Some((_, expected)) = self.lookup_object_prop_with_hash(arm, name, p.hash) {
+                    if let Some(expected) = self.lookup_object_prop_with_hash(arm, name, p.hash)
+                        .map(|(_, prop)| prop.ty)
+                        .or_else(|| {
+                            let index = self.index_for_name(indexes, name);
+                            if index.node != NONE { Some(index.ty) } else { None }
+                        })
+                    {
                         found = true;
-                        if self.is_assignable(expected.ty, p.ty) {
+                        if self.is_assignable(expected, p.ty) {
                             compatible = true;
                             break;
                         }
@@ -6182,7 +6820,7 @@ impl<'a> Checker<'a> {
         Ok(got)
     }
 
-    fn check_property_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
+    fn check_property_access_mode(&mut self, access_id: u32, writing: bool) -> Result<u32, CheckError> {
         let n = *self.ast.node(access_id);
         let obj_id = n.first_child;
         let prop_id = self.ast.node(obj_id).next_sibling;
@@ -6199,8 +6837,9 @@ impl<'a> Checker<'a> {
         }
         let nullish = self.report_nullish_operand(obj_id, obj_ty);
         let hash = hash_bytes(prop_bytes);
-        if let Some(ty) = self.read_property(obj_ty, prop_bytes, hash) {
-            if !self.flow_heads.is_empty() {
+        let write_pos = if writing { Some((prop_node.data, obj_pos)) } else { None };
+        if let Some(ty) = self.read_named_access(obj_ty, prop_bytes, hash, write_pos) {
+            if !writing && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
                     return Ok(self.flow_type(key, ty));
                 }
@@ -6211,6 +6850,123 @@ impl<'a> Checker<'a> {
             self.error_at(prop_node.data, DIAG_PROPERTY_MISSING_ON_TYPE);
         }
         Ok(TY_ERROR)
+    }
+
+    fn check_property_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
+        self.check_property_access_mode(access_id, false)
+    }
+
+    fn has_readonly_property(&self, ty: u32, name: &[u8], hash: u64) -> bool {
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().any(|&arm| self.has_readonly_property(arm, name, hash));
+        }
+        if name == b"length" && (self.literal_base(ty) == TY_STRING || self.boxed_family(ty) == Some(BOX_STRING)) {
+            return true;
+        }
+        ty >= TY_STRUCT_BASE && self.lookup_object_prop_with_hash(ty, name, hash)
+            .map(|(_, prop)| prop.is_readonly()).unwrap_or(false)
+    }
+
+    fn index_for_name(&self, indexes: [IndexSignature; 2], name: &[u8]) -> IndexSignature {
+        if indexes[NUMBER_INDEX].node != NONE && is_numeric_property_name(name) {
+            indexes[NUMBER_INDEX]
+        } else {
+            indexes[STRING_INDEX]
+        }
+    }
+
+    fn read_index_kind(&mut self, ty: u32, kind: usize) -> Option<(u32, bool)> {
+        if let Some((start, end)) = self.union_range(ty) {
+            let scratch = self.union_scratch.len();
+            let mut readonly = false;
+            let mut i = start;
+            while i < end {
+                let arm = self.type_list[i];
+                i += 1;
+                if arm == TY_NULL || arm == TY_UNDEFINED {
+                    continue;
+                }
+                if let Some((elem, ro)) = self.read_index_kind(arm, kind) {
+                    self.push_union_arm(elem);
+                    readonly |= ro;
+                } else {
+                    self.union_scratch.truncate(scratch);
+                    return None;
+                }
+            }
+            if self.union_scratch.len() == scratch {
+                return None;
+            }
+            return Some((self.finish_union(scratch), readonly));
+        }
+        let index = self.indexes(ty)[kind];
+        if index.node != NONE {
+            return Some((index.ty, self.is_readonly_index(index)));
+        }
+        None
+    }
+
+    fn read_index_access(&mut self, base: u32, kind: usize, write_pos: Option<u32>) -> Option<u32> {
+        let (ty, readonly) = if let Some(result) = self.read_index_kind(base, kind) {
+            result
+        } else if kind == NUMBER_INDEX {
+            self.read_index_kind(base, STRING_INDEX)?
+        } else {
+            return None;
+        };
+        if let Some(pos) = write_pos {
+            if readonly {
+                self.error_at(pos, DIAG_READONLY_INDEX);
+                return Some(TY_ERROR);
+            }
+        }
+        Some(ty)
+    }
+
+    fn read_named_access(
+        &mut self,
+        base: u32,
+        key: &[u8],
+        hash: u64,
+        write_pos: Option<(u32, u32)>,
+    ) -> Option<u32> {
+        if let Some(ty) = self.read_property(base, key, hash) {
+            if let Some((pos, _)) = write_pos {
+                if self.has_readonly_property(base, key, hash) {
+                    self.error_at(pos, DIAG_READONLY_PROPERTY);
+                    return Some(TY_ERROR);
+                }
+            }
+            return Some(ty);
+        }
+        if self.object_indexes.is_empty() {
+            return None;
+        }
+        let kind = if is_numeric_property_name(key) { NUMBER_INDEX } else { STRING_INDEX };
+        if let Some((start, end)) = self.union_range(base) {
+            let any_named = self.type_list[start..end].iter().any(|&arm| {
+                arm >= TY_STRUCT_BASE && self.lookup_object_prop_with_hash(arm, key, hash).is_some()
+            });
+            if any_named {
+                let scratch = self.union_scratch.len();
+                let mut i = start;
+                while i < end {
+                    let arm = self.type_list[i];
+                    i += 1;
+                    if arm == TY_NULL || arm == TY_UNDEFINED {
+                        continue;
+                    }
+                    if let Some(ty) = self.read_named_access(arm, key, hash, write_pos) {
+                        self.push_union_arm(ty);
+                    } else {
+                        self.union_scratch.truncate(scratch);
+                        return None;
+                    }
+                }
+                return Some(self.finish_union(scratch));
+            }
+        }
+        self.read_index_access(base, kind, write_pos.map(|(_, base_pos)| base_pos))
     }
 
     fn read_property(&mut self, ty: u32, name: &[u8], hash: u64) -> Option<u32> {
@@ -6238,7 +6994,81 @@ impl<'a> Checker<'a> {
         self.lookup_prop_on_type(ty, name, hash).map(|p| p.0)
     }
 
-    fn check_element_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
+    fn read_element_name(&mut self, base: u32, key: &[u8], write_pos: Option<(u32, u32)>) -> Option<u32> {
+        self.read_named_access(base, key, hash_bytes(key), write_pos)
+    }
+
+    fn read_known_element(
+        &mut self, base: u32, index: u32, origin: u32, write_pos: Option<(u32, u32)>,
+    ) -> Option<u32> {
+        if let Some((start, end)) = self.union_range(index) {
+            let scratch = self.union_scratch.len();
+            let mut i = start;
+            while i < end {
+                if let Some(ty) = self.read_known_element(base, self.type_list[i], NONE, write_pos) {
+                    self.push_union_arm(ty);
+                } else {
+                    self.union_scratch.truncate(scratch);
+                    return None;
+                }
+                i += 1;
+            }
+            return Some(self.finish_union(scratch));
+        }
+        if origin != NONE {
+            let node = *self.ast.node(origin);
+            let kind = node.kind;
+            if kind == Kind::StringLiteral as u16 {
+                let quoted = self.node_bytes(origin);
+                let key = &quoted[1..quoted.len() - 1];
+                return self.read_element_name(base, key, write_pos);
+            }
+            let number_node = if kind == NODE_PREFIX_UNARY_EXPRESSION
+                && (node.flags == Kind::MinusToken as u16 || node.flags == Kind::PlusToken as u16)
+            {
+                unwrap_parens(self.ast, node.first_child)
+            } else {
+                origin
+            };
+            if self.ast.node(number_node).kind == Kind::NumericLiteral as u16 {
+                if let Some(value) = numeric_property_value(self.node_bytes(number_node))
+                    .filter(|&value| kind != NODE_PREFIX_UNARY_EXPRESSION
+                        || node.flags == Kind::PlusToken as u16 || value == 0)
+                {
+                    let mut storage = [0; 16];
+                    let key = decimal_property_name(value, &mut storage);
+                    return self.read_element_name(base, key, write_pos);
+                }
+            }
+        }
+        let write_base = write_pos.map(|(_, pos)| pos);
+        if index == TY_NUMBER || index == TY_NEVER {
+            return self.read_index_access(base, NUMBER_INDEX, write_base);
+        }
+        if index == TY_STRING || index == TY_ANY {
+            return self.read_index_access(base, STRING_INDEX, write_base);
+        }
+        if index < TY_STRUCT_BASE {
+            return None;
+        }
+        let literal = self.struct_types[(index - TY_STRUCT_BASE) as usize];
+        if literal.kind != STRUCT_LITERAL {
+            return None;
+        }
+        if literal.table_mask == TY_STRING {
+            let key = &self.bytes[literal.prop_start as usize..literal.prop_count as usize];
+            return self.read_element_name(base, key, write_pos);
+        }
+        if literal.table_mask == TY_NUMBER {
+            let value = ((literal.prop_count as u64) << 32) | literal.prop_start as u64;
+            let mut storage = [0; 16];
+            let key = decimal_property_name(value, &mut storage);
+            return self.read_element_name(base, key, write_pos);
+        }
+        None
+    }
+
+    fn check_element_access_mode(&mut self, access_id: u32, writing: bool) -> Result<u32, CheckError> {
         let n = *self.ast.node(access_id);
         let base_id = n.first_child;
         let idx_id = self.ast.node(base_id).next_sibling;
@@ -6253,21 +7083,27 @@ impl<'a> Checker<'a> {
             self.error_at(base_pos, DIAG_TYPE_UNKNOWN);
             return Ok(TY_ANY);
         }
-        let inner_idx = if idx_ty == TY_STRING { self.literal_origin(idx_id) } else { unwrap_parens(self.ast, idx_id) };
-        let string_key = self.ast.node(inner_idx).kind == Kind::StringLiteral as u16;
+        let inner_idx = self.literal_origin(idx_id);
+        let index_node = self.ast.node(inner_idx);
+        let string_key = index_node.kind == Kind::StringLiteral as u16;
+        if string_key && index_node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0
+            && (writing || !self.object_indexes.is_empty())
+        {
+            return Err(CheckError { pos: idx_pos, reason: "escaped property key" });
+        }
         let nullish = self.report_nullish_operand(base_id, base_ty);
-        if string_key {
-            let quoted = self.node_bytes(inner_idx);
-            let key = &quoted[1..quoted.len() - 1];
-            if let Some(ty) = self.read_property(base_ty, key, hash_bytes(key)) {
-                return Ok(ty);
+        if writing && self.union_range(idx_ty).is_some() {
+            return Err(CheckError { pos: idx_pos, reason: "assignment through a union index" });
+        }
+        if let Some(ty) = self.read_known_element(
+            base_ty, idx_ty, inner_idx, if writing { Some((idx_pos, base_pos)) } else { None },
+        ) {
+            if !writing && !self.flow_heads.is_empty() {
+                if let Some(key) = self.flow_key(access_id) {
+                    return Ok(self.flow_type(key, ty));
+                }
             }
-        } else if idx_ty >= TY_STRUCT_BASE && self.literal_base(idx_ty) == TY_STRING {
-            let slot = self.struct_types[(idx_ty - TY_STRUCT_BASE) as usize];
-            let key = &self.bytes[slot.prop_start as usize..slot.prop_count as usize];
-            if let Some(ty) = self.read_property(base_ty, key, hash_bytes(key)) {
-                return Ok(ty);
-            }
+            return Ok(ty);
         }
         if self.has_tuple_arm(base_ty) {
             return Ok(self.check_tuple_index(base_ty, idx_ty, idx_id, base_pos));
@@ -6287,11 +7123,34 @@ impl<'a> Checker<'a> {
             self.error_at(idx_pos, DIAG_CANNOT_USE_AS_INDEX);
             return Ok(TY_ERROR);
         }
+        if !self.object_indexes.is_empty() {
+            let number_index = self.read_index_kind(base_ty, NUMBER_INDEX).is_some();
+            let string_index = self.read_index_kind(base_ty, STRING_INDEX).is_some();
+            if number_index || string_index {
+                let family = self.literal_base(idx_ty);
+                if family == TY_ANY && number_index {
+                    return Ok(self.read_index_access(base_ty, NUMBER_INDEX, if writing { Some(base_pos) } else { None })
+                        .unwrap_or(TY_ERROR));
+                }
+                if (family == TY_STRING || family == TY_SYMBOL) && number_index && !string_index {
+                    self.error_at(idx_pos, DIAG_IMPLICIT_ANY_INDEX);
+                    return Ok(TY_ANY);
+                }
+                if family != TY_STRING && family != TY_NUMBER && family != TY_ERROR {
+                    self.error_at(idx_pos, DIAG_CANNOT_USE_AS_INDEX);
+                    return Ok(TY_ERROR);
+                }
+            }
+        }
         if nullish && self.union_range(base_ty).is_none() {
             return Ok(TY_ERROR);
         }
         self.error_at(base_pos, DIAG_ELEMENT_IMPLICITLY_ANY_INDEX);
         Ok(TY_ANY)
+    }
+
+    fn check_element_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
+        self.check_element_access_mode(access_id, false)
     }
 
     fn check_tuple_index(&mut self, base: u32, index_ty: u32, index_node: u32, base_pos: u32) -> u32 {
@@ -6463,6 +7322,67 @@ impl<'a> Checker<'a> {
         None
     }
 
+    fn check_assignment(&mut self, left_id: u32, right_id: u32) -> Result<u32, CheckError> {
+        let lhs = unwrap_parens(self.ast, left_id);
+        let node = *self.ast.node(lhs);
+        let pos = self.ast.first_token_start(left_id);
+        let mut flow = None;
+        let want = if node.kind == Kind::Identifier as u16 {
+            let name = self.node_bytes(lhs);
+            if let Some(symbol) = self.bound.resolve(self.bytes, self.current_scope, name) {
+                let sym = &self.bound.symbols[symbol as usize];
+                let flags = self.sym_flags_ext[symbol as usize];
+                if sym.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 && flags & EXT_AMBIENT_VAR == 0
+                    && node.data < sym.name_start && self.is_same_function_scope(self.current_scope, sym.scope_id)
+                {
+                    self.error_at(node.data, DIAG_BLOCK_SCOPED_USED_BEFORE_DECL);
+                }
+                if sym.flags & SYMBOL_FUNCTION != 0 {
+                    self.error_at(node.data, DIAG_ASSIGN_FUNCTION);
+                    TY_ERROR
+                } else if flags & EXT_IS_CONST != 0 {
+                    self.error_at(node.data, DIAG_ASSIGN_CONST);
+                    TY_ERROR
+                } else {
+                    flow = Some(FlowKey { symbol, property: NONE });
+                    self.resolve_variable_symbol(symbol)?
+                }
+            } else {
+                self.resolve_identifier(name, node.data, false)?.0
+            }
+        } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            let ty = self.check_property_access_mode(lhs, true)?;
+            flow = self.flow_key(lhs);
+            ty
+        } else if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+            let ty = self.check_element_access_mode(lhs, true)?;
+            flow = self.flow_key(lhs);
+            ty
+        } else {
+            return Err(CheckError { pos, reason: "assignment target" });
+        };
+        let before = self.diagnostics.len();
+        let got = self.check_expr_assignable_to(right_id, want, pos, DIAG_NOT_ASSIGNABLE)?;
+        if let Some(key) = flow {
+            if want != TY_ERROR {
+                let assigned = if before == self.diagnostics.len() {
+                    self.assigned_flow_type(want, got)
+                } else {
+                    want
+                };
+                let assigned = if key.property == NONE && want == TY_ANY
+                    && self.sym_flags_ext[key.symbol as usize] & EXT_NO_TYPE_ANN != 0
+                {
+                    got
+                } else {
+                    assigned
+                };
+                self.record_assignment_flow(key, assigned);
+            }
+        }
+        Ok(got)
+    }
+
     fn check_expr(&mut self, id: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
@@ -6472,6 +7392,9 @@ impl<'a> Checker<'a> {
             let right_id = self.ast.node(op_id).next_sibling;
             let op_kind = self.ast.node(op_id).kind;
             let op_pos = self.ast.node(op_id).data;
+            if op_kind == Kind::EqualsToken as u16 && !self.opts.reject_extended_syntax {
+                return self.check_assignment(left_id, right_id);
+            }
             let cat = op_category(op_kind);
             if cat == 0 || (self.opts.reject_extended_syntax && !is_op_supported_in_compiler(op_kind)) {
                 return Err(CheckError {
@@ -6491,7 +7414,9 @@ impl<'a> Checker<'a> {
                 self.apply_guard(guard, false);
             }
             let right = self.check_expr(right_id)?;
-            self.rewind_flow(flow_checkpoint);
+            if cat == 6 {
+                self.join_short_circuit_writes(left_id, op_kind, flow_checkpoint);
+            }
             if cat == 1 {
                 let left = self.contextual_literal(left_id, left, right)?;
                 let right = self.contextual_literal(right_id, right, left)?;
@@ -6702,7 +7627,11 @@ impl<'a> Checker<'a> {
     }
 
     fn check_variable_statement(&mut self, stmt_id: u32) -> Result<(), CheckError> {
-        let list_id = self.ast.node(stmt_id).first_child;
+        let list_id = declaration_head(self.ast, stmt_id);
+        let ambient = list_id != self.ast.node(stmt_id).first_child;
+        if ambient {
+            self.check_declaration_directives(stmt_id)?;
+        }
         let list_node = *self.ast.node(list_id);
         let is_const = list_node.flags == NODE_FLAG_CONST;
         let is_let = list_node.flags == NODE_FLAG_LET;
@@ -6754,13 +7683,13 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            if self.opts.reject_merged_vars && self.has_multiple_value_decls(sym_id) {
-                return Err(CheckError {
-                    pos: name_pos,
-                    reason: "duplicate declaration",
-                });
+            if self.opts.reject_merged_vars && self.bound.symbols[sym_id as usize].decl_count > 1 {
+                if self.has_unsupported_var_merge(sym_id) {
+                    return Err(CheckError { pos: name_pos, reason: "duplicate declaration" });
+                }
+                self.check_declaration_directives(stmt_id)?;
             }
-            if self.opts.reject_extended_syntax && init_id == NONE {
+            if self.opts.reject_extended_syntax && init_id == NONE && !ambient {
                 let err_pos = if type_id != NONE {
                     self.ast.node(type_id).end
                 } else {
@@ -6773,6 +7702,21 @@ impl<'a> Checker<'a> {
             }
 
             let is_first_decl = self.bound.symbols[sym_id as usize].value_decl == decl_id;
+            if ambient && is_first_decl {
+                if init_id != NONE {
+                    return Err(CheckError { pos: name_pos, reason: "ambient variable initializer" });
+                }
+                if type_id == NONE {
+                    self.error_at(name_pos, DIAG_IMPLICIT_ANY_VAR);
+                }
+                self.resolve_variable_symbol(sym_id)?;
+                self.sym_flags_ext[sym_id as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
+                if is_const {
+                    self.sym_flags_ext[sym_id as usize] |= EXT_IS_CONST;
+                }
+                decl_id = decl_node.next_sibling;
+                continue;
+            }
             if is_first_decl && (self.sym_flags_ext[sym_id as usize] & EXT_FIRST_DECL_CHECKED) != 0 {
                 // Initializer was already checked during forward resolution.
                 self.sym_flags_ext[sym_id as usize] |= EXT_VAR_SEEN_IN_SCOPE;
@@ -6839,13 +7783,18 @@ impl<'a> Checker<'a> {
                 };
                 let decl_ty = if let Some(want) = ann_ty {
                     if init_id != NONE {
-                        self.check_expr_assignable_to(
+                        let before = self.diagnostics.len();
+                        let actual = self.check_expr_assignable_to(
                             init_id,
                             want,
                             name_pos,
                             DIAG_NOT_ASSIGNABLE,
                         )?;
                         self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
+                        if self.diagnostics.len() == before && self.types_structurally_equal(want, existing) {
+                            let ty = self.assigned_flow_type(existing, actual);
+                            self.record_assignment_flow(FlowKey { symbol: sym_id, property: NONE }, ty);
+                        }
                     }
                     want
                 } else if init_id != NONE {
@@ -6865,6 +7814,79 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn assigned_flow_type(&mut self, want: u32, got: u32) -> u32 {
+        if got == want || got == TY_ERROR || got == TY_ANY {
+            return want;
+        }
+        if let Some((start, end)) = self.union_range(want) {
+            let scratch = self.union_scratch.len();
+            let mut i = start;
+            while i < end {
+                let arm = self.type_list[i];
+                if self.types_overlap(arm, got) {
+                    self.push_union_arm(arm);
+                }
+                i += 1;
+            }
+            return self.finish_union(scratch);
+        }
+        want
+    }
+
+    fn record_assignment_flow(&mut self, key: FlowKey, ty: u32) {
+        if key.property == NONE && self.has_property_flow {
+            let mut i = self.flow_heads[key.symbol as usize];
+            while i != NONE && (i as usize) >= self.flow_floor {
+                let fact = self.flow_facts[i as usize];
+                if fact.key.property != NONE && self.flow_fact_index(fact.key, self.flow_floor) == i {
+                    let name = self.flow_property_name(fact.key.property);
+                    let declared = self.read_property(ty, name, hash_bytes(name)).unwrap_or(TY_ERROR);
+                    self.record_flow_fact(fact.key, declared, true);
+                }
+                i = fact.previous;
+            }
+        }
+        self.record_flow_fact(key, ty, true);
+    }
+
+    fn join_short_circuit_writes(&mut self, left: u32, op: u16, checkpoint: usize) {
+        let left_kind = self.ast.node(unwrap_parens(self.ast, left)).kind;
+        let and = op == Kind::AmpersandAmpersandToken as u16;
+        let or = op == Kind::BarBarToken as u16;
+        let true_left = left_kind == Kind::TrueKeyword as u16;
+        let false_left = left_kind == Kind::FalseKeyword as u16;
+        let null_left = left_kind == Kind::NullKeyword as u16;
+        let never_rhs = (and && (false_left || null_left)) || (or && true_left)
+            || (!and && !or && (true_left || false_left));
+        if never_rhs {
+            self.rewind_flow(checkpoint);
+            return;
+        }
+        let always_rhs = (and && true_left) || (or && (false_left || null_left)) || (!and && !or && null_left);
+        let joins = self.flow_joins.len();
+        let pos = self.ast.first_token_start(left);
+        let mut i = checkpoint;
+        while i < self.flow_facts.len() {
+            let mut fact = self.flow_facts[i];
+            if fact.assignment && self.flow_fact_index(fact.key, checkpoint) == i as u32 {
+                if !always_rhs {
+                    let incoming = self.guard_value_type_before(fact.key, pos, checkpoint).unwrap_or(TY_ERROR);
+                    fact.ty = self.union_of(fact.ty, incoming);
+                }
+                self.flow_joins.push(fact);
+            }
+            i += 1;
+        }
+        self.rewind_flow(checkpoint);
+        let mut j = joins;
+        while j < self.flow_joins.len() {
+            let fact = self.flow_joins[j];
+            self.record_flow_fact(fact.key, fact.ty, true);
+            j += 1;
+        }
+        self.flow_joins.truncate(joins);
+    }
+
     fn check_annotated_initializer(
         &mut self,
         symbol: u32,
@@ -6874,21 +7896,10 @@ impl<'a> Checker<'a> {
     ) -> Result<(), CheckError> {
         let before = self.diagnostics.len();
         let got = self.check_expr_assignable_to(init, want, pos, DIAG_NOT_ASSIGNABLE)?;
-        if self.diagnostics.len() == before && got != want && got != TY_ERROR && got != TY_ANY {
-            if let Some((start, end)) = self.union_range(want) {
-                let scratch = self.union_scratch.len();
-                let mut i = start;
-                while i < end {
-                    let arm = self.type_list[i];
-                    if self.types_overlap(arm, got) {
-                        self.push_union_arm(arm);
-                    }
-                    i += 1;
-                }
-                let ty = self.finish_union(scratch);
-                if ty != want {
-                    self.record_flow(FlowKey { symbol, property: NONE }, ty);
-                }
+        if self.diagnostics.len() == before {
+            let ty = self.assigned_flow_type(want, got);
+            if ty != want {
+                self.record_flow(FlowKey { symbol, property: NONE }, ty);
             }
         }
         Ok(())
@@ -6969,24 +7980,50 @@ impl<'a> Checker<'a> {
         let else_reaches = self.reachable;
         if then_reaches {
             if else_reaches {
-                // Only a key narrowed on both paths can improve on the incoming type.
+                let join_end = self.flow_joins.len();
+                let pos = self.ast.first_token_start(cond);
                 let mut i = joins_start;
-                while i < self.flow_joins.len() {
+                while i < join_end {
                     let fact = self.flow_joins[i];
                     let other = self.flow_fact_index(fact.key, start);
                     self.flow_joins[i].ty = if other == NONE {
-                        TY_UNRESOLVED
+                        if fact.assignment {
+                            let incoming = self.guard_value_type_before(fact.key, pos, start).unwrap_or(TY_ERROR);
+                            self.union_of(fact.ty, incoming)
+                        } else {
+                            TY_UNRESOLVED
+                        }
                     } else {
-                        self.union_of(fact.ty, self.flow_facts[other as usize].ty)
+                        let other_fact = self.flow_facts[other as usize];
+                        self.flow_joins[i].assignment |= other_fact.assignment;
+                        self.union_of(fact.ty, other_fact.ty)
                     };
                     i += 1;
+                }
+                let mut j = start;
+                while j < self.flow_facts.len() {
+                    let mut fact = self.flow_facts[j];
+                    if fact.assignment && self.flow_fact_index(fact.key, start) == j as u32
+                        && !self.flow_joins[joins_start..join_end].iter().any(|then_fact| {
+                            then_fact.key.symbol == fact.key.symbol
+                                && (then_fact.key.property == fact.key.property
+                                    || (then_fact.key.property != NONE && fact.key.property != NONE
+                                        && self.flow_property_name(then_fact.key.property)
+                                            == self.flow_property_name(fact.key.property)))
+                        })
+                    {
+                        let incoming = self.guard_value_type_before(fact.key, pos, start).unwrap_or(TY_ERROR);
+                        fact.ty = self.union_of(fact.ty, incoming);
+                        self.flow_joins.push(fact);
+                    }
+                    j += 1;
                 }
             }
             self.rewind_flow(start);
             let mut i = joins_start;
             while i < self.flow_joins.len() {
                 let fact = self.flow_joins[i];
-                self.record_flow(fact.key, fact.ty);
+                self.record_flow_fact(fact.key, fact.ty, fact.assignment);
                 i += 1;
             }
         } else if !else_reaches {
