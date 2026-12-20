@@ -82,6 +82,8 @@ pub const NODE_FLAG_TRAILING_COMMA: u16 = 2;
 
 // Namespace, enum, variable statement and function declaration flags.
 pub const NODE_FLAG_AMBIENT_CONTEXT: u16 = 1;
+// Parameter flags. A default value is the last child.
+pub const NODE_FLAG_PARAMETER_DEFAULT: u16 = 1;
 
 // TSRS `OperatorPrecedence` values.
 const PREC_INVALID: u8 = 0;
@@ -136,6 +138,7 @@ pub struct ParameterParts {
     pub name: u32,
     pub optional: u32,
     pub type_node: u32,
+    pub initializer: u32,
 }
 
 impl Ast {
@@ -197,7 +200,13 @@ impl Ast {
         } else {
             NONE
         };
-        ParameterParts { rest, name, optional, type_node: next }
+        let (type_node, initializer) = if parameter.flags & NODE_FLAG_PARAMETER_DEFAULT != 0 {
+            let after_next = self.node(next).next_sibling;
+            if after_next == NONE { (NONE, next) } else { (next, after_next) }
+        } else {
+            (next, NONE)
+        };
+        ParameterParts { rest, name, optional, type_node, initializer }
     }
 
     #[inline]
@@ -432,7 +441,8 @@ enum StatementContext {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParameterContext {
-    Declaration,
+    Implementation,
+    AmbientFunction,
     MethodSignature,
     FunctionType,
     IndexSignature,
@@ -1586,7 +1596,8 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         let ambient = inherited_ambient || modifiers.declare;
-        self.parse_parameters(&mut first, &mut last, ParameterContext::Declaration);
+        let context = if ambient { ParameterContext::AmbientFunction } else { ParameterContext::Implementation };
+        self.parse_parameters(&mut first, &mut last, context);
         if self.error.is_some() {
             return NONE;
         }
@@ -1687,11 +1698,28 @@ impl<'a> Parser<'a> {
         }
         self.link_child(&mut first, &mut last, type_node);
 
-        if self.token == Kind::EqualsToken {
-            return self.set_error(self.token_start(), "default parameter initializer");
-        }
+        let flags = if self.token == Kind::EqualsToken {
+            if rest {
+                return self.set_error(self.token_start(), "rest parameter initializer");
+            }
+            if optional {
+                return self.set_error(self.token_start(), "optional parameter initializer");
+            }
+            if context != ParameterContext::Implementation {
+                return self.set_error(self.token_start(), "parameter initializer requires an implementation");
+            }
+            self.next_token();
+            let initializer = self.parse_binary_expression_or_higher(PREC_YIELD);
+            if self.error.is_some() {
+                return NONE;
+            }
+            self.link_child(&mut first, &mut last, initializer);
+            NODE_FLAG_PARAMETER_DEFAULT
+        } else {
+            0
+        };
         let end = self.node_pos();
-        self.alloc_node(NODE_PARAMETER, 0, pos, end, first, 0)
+        self.alloc_node(NODE_PARAMETER, flags, pos, end, first, 0)
     }
 
     fn parse_block(&mut self) -> u32 {

@@ -1653,17 +1653,40 @@ impl<'a> Emitter<'a> {
             end = question.end;
         }
 
-        if parts.type_node != NONE {
+        let annotated = parts.type_node != NONE;
+        if annotated {
             let type_start = self.ast.first_token_start(parts.type_node);
             let colon = find_byte_outside_comments(self.bytes, end as usize, type_start as usize, b':')
                 .ok_or(EmitError { pos: end, reason: "expected parameter type annotation" })? as u32;
             if parts.optional == NONE {
                 self.emit_inline_comments(end, colon, true, false);
             }
+            if parts.initializer != NONE {
+                // TypeScript prints the initializer's equals at the erased colon's comment position.
+                self.w.write_str(" =");
+                self.emit_trailing_comments(colon + 1, type_start);
+            }
             end = self.ast.node(parts.type_node).end;
             self.skip_comments_to(end);
         }
-        Ok(end)
+        if parts.initializer == NONE {
+            return Ok(end);
+        }
+
+        let initializer_start = self.ast.first_token_start(parts.initializer);
+        let equals = find_byte_outside_comments(self.bytes, end as usize, initializer_start as usize, b'=')
+            .ok_or(EmitError { pos: end, reason: "expected parameter initializer" })? as u32;
+        if annotated {
+            self.skip_same_line_comments(equals + 1, initializer_start);
+        } else {
+            self.emit_inline_comments(end, equals, true, false);
+            self.w.write_str(" =");
+            self.emit_trailing_comments(equals + 1, initializer_start);
+        }
+        self.w.write_space();
+        self.emit_next_leading_comments(equals + 1, initializer_start);
+        self.emit_expr(parts.initializer)?;
+        Ok(self.ast.node(parts.initializer).end)
     }
 
     fn emit_variable_statement(&mut self, stmt_id: u32) -> Result<(), EmitError> {
