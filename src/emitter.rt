@@ -27,7 +27,7 @@ use crate::parser::{
     NODE_FLAG_TRAILING_COMMA, NODE_FLAG_CLASS_FIELD_INITIALIZER, NODE_FLAG_NEW_ARGUMENTS,
     NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT, NODE_FUNCTION_DECLARATION,
     NODE_FUNCTION_EXPRESSION, NODE_GET_ACCESSOR, NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT,
-    NODE_INTERFACE_DECLARATION, NODE_MODULE_DECLARATION, NODE_NEW_EXPRESSION, NODE_NEW_TYPE_ARGUMENT_SHIFT,
+    NODE_INTERFACE_DECLARATION, NODE_METHOD_DECLARATION, NODE_MODULE_DECLARATION, NODE_NEW_EXPRESSION, NODE_NEW_TYPE_ARGUMENT_SHIFT,
     NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT,
     NODE_PROPERTY_DECLARATION, NODE_RETURN_STATEMENT, NODE_SEMICOLON_CLASS_ELEMENT, NODE_SET_ACCESSOR,
@@ -931,8 +931,57 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn emit_object_property_name(&mut self, id: u32) -> Result<(), EmitError> {
+        let n = *self.ast.node(id);
+        if n.kind != NODE_COMPUTED_PROPERTY_NAME {
+            return self.emit_expr(id);
+        }
+        let expression = n.first_child;
+        self.w.write_ascii('[');
+        let expression_start = self.ast.first_token_start(expression);
+        self.skip_same_line_comments(n.data + 1, expression_start);
+        self.emit_next_leading_comments(n.data + 1, expression_start);
+        self.emit_expr(expression)?;
+        self.emit_inline_comments(self.ast.node(expression).end, n.end - 1, true, false);
+        self.w.write_ascii(']');
+        Ok(())
+    }
+
+    fn emit_object_method(&mut self, node: parser::Node) -> Result<(), EmitError> {
+        let mut name = node.first_child;
+        if matches!(node.kind, NODE_GET_ACCESSOR | NODE_SET_ACCESSOR) {
+            let keyword = if node.kind == NODE_GET_ACCESSOR { "get" } else { "set" };
+            self.w.write_str(keyword);
+            self.emit_inline_comments(node.data + 3, self.ast.first_token_start(name), true, false);
+            if !self.w.line_start {
+                self.w.write_space();
+            }
+        }
+        if self.ast.node(name).kind == Kind::AsyncKeyword as u16 {
+            let modifier = *self.ast.node(name);
+            name = modifier.next_sibling;
+            self.w.write_str("async");
+            self.emit_inline_comments(modifier.end, self.ast.first_token_start(name), true, false);
+            if !self.w.line_start {
+                self.w.write_space();
+            }
+        }
+        if self.ast.node(name).kind == Kind::AsteriskToken as u16 {
+            let modifier = *self.ast.node(name);
+            name = modifier.next_sibling;
+            self.w.write_ascii('*');
+            self.emit_inline_comments(modifier.end, self.ast.first_token_start(name), true, false);
+        }
+        self.emit_object_property_name(name)?;
+        let property = self.ast.node(name);
+        self.emit_callable_body(property.next_sibling, property.end, node.data, true)
+    }
+
     fn emit_object_member(&mut self, id: u32) -> Result<(), EmitError> {
         let m = *self.ast.node(id);
+        if matches!(m.kind, NODE_METHOD_DECLARATION | NODE_GET_ACCESSOR | NODE_SET_ACCESSOR) {
+            return self.emit_object_method(m);
+        }
         if m.kind == NODE_SPREAD_ASSIGNMENT {
             return self.emit_spread(m);
         }
@@ -960,7 +1009,7 @@ impl<'a> Emitter<'a> {
                     });
                 }
             };
-            self.emit_expr(name_id)?;
+            self.emit_object_property_name(name_id)?;
             self.emit_inline_comments(name_end, colon_pos, true, false);
             self.w.write_ascii(':');
             self.emit_inline_comments(colon_pos + 1, init_start, true, false);
@@ -2075,7 +2124,7 @@ impl<'a> Emitter<'a> {
         } else {
             self.emit_inline_comments(name_end, lparen, true, false);
         }
-        self.emit_parameters(param, lparen, limit)?;
+        self.emit_parameters(param, lparen, limit, false)?;
         self.skip_comments_to(body_start);
         self.w.write_space();
         self.emit_block_body(body, false)?;
@@ -2158,6 +2207,12 @@ impl<'a> Emitter<'a> {
             head_end = name.end;
             cur = name.next_sibling;
         }
+        self.emit_callable_body(cur, head_end, fn_node.data, false)
+    }
+
+    fn emit_callable_body(
+        &mut self, mut cur: u32, head_end: u32, pos: u32, pad_empty_comments: bool,
+    ) -> Result<(), EmitError> {
         let first_type = cur;
         let mut type_end = head_end;
         while cur != NONE && self.ast.node(cur).kind == NODE_TYPE_PARAMETER {
@@ -2181,7 +2236,7 @@ impl<'a> Emitter<'a> {
         }
         if body_id == NONE {
             return Err(EmitError {
-                pos: fn_node.data,
+                pos,
                 reason: "expected function body",
             });
         }
@@ -2210,7 +2265,7 @@ impl<'a> Emitter<'a> {
         } else {
             body_lbrace
         };
-        self.emit_parameters(cur, lparen_pos, rparen_limit)?;
+        self.emit_parameters(cur, lparen_pos, rparen_limit, pad_empty_comments)?;
         if ret_type_id != NONE {
             self.skip_comments_to(self.ast.node(ret_type_id).end);
         }
@@ -2249,7 +2304,7 @@ impl<'a> Emitter<'a> {
                 self.emit_erased_type_list_gap(n.data, n.first_child, lparen)?;
             }
             let rparen_limit = if result != NONE { self.ast.first_token_start(result) } else { arrow.data };
-            self.emit_parameters(first, lparen, rparen_limit)? + 1
+            self.emit_parameters(first, lparen, rparen_limit, false)? + 1
         } else {
             self.emit_function_parameter(first)?
         };
@@ -2275,7 +2330,9 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_parameters(&mut self, mut cur: u32, lparen_pos: u32, rparen_limit: u32) -> Result<u32, EmitError> {
+    fn emit_parameters(
+        &mut self, mut cur: u32, lparen_pos: u32, rparen_limit: u32, pad_empty_comments: bool,
+    ) -> Result<u32, EmitError> {
         self.w.write_ascii('(');
 
         let mut prev_end = lparen_pos + 1;
@@ -2327,7 +2384,7 @@ impl<'a> Emitter<'a> {
             }
         };
         if !has_params {
-            self.emit_inline_comments(prev_end, rparen_pos, false, false);
+            self.emit_inline_comments(prev_end, rparen_pos, pad_empty_comments, false);
         } else if let Some(comma) = find_byte_outside_comments(
             self.bytes,
             prev_end as usize,

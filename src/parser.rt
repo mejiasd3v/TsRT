@@ -1756,14 +1756,26 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_computed_member_name(&mut self, marker: &'static str) -> u32 {
+        let start = self.token_start();
+        let name = self.parse_computed_property_name(false);
+        if name != NONE {
+            self.require_type_semantics(start, marker);
+        }
+        name
+    }
+
+    fn parse_computed_property_name(&mut self, object_literal: bool) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
         self.next_token(); // [
-        let expression = self.parse_assignment_expression();
+        let expression = if object_literal {
+            self.parse_expression_allow_in()
+        } else {
+            self.parse_assignment_expression()
+        };
         if self.error.is_some() || !self.parse_expected(Kind::CloseBracketToken, "expected ] in computed property name") {
             return NONE;
         }
-        self.require_type_semantics(start, marker);
         self.alloc_node(NODE_COMPUTED_PROPERTY_NAME, 0, pos, self.node_pos(), expression, start)
     }
 
@@ -3857,12 +3869,33 @@ impl<'a> Parser<'a> {
         if self.token == Kind::DotDotDotToken {
             return self.parse_spread(NODE_SPREAD_ASSIGNMENT, "spread property");
         }
+        let start = self.token_start();
+        let mut first = NONE;
+        let mut last = NONE;
+        let mut method_kind = NODE_METHOD_DECLARATION;
+        if matches!(self.token, Kind::GetKeyword | Kind::SetKeyword | Kind::AsyncKeyword) {
+            let (next, line_break) = self.peek_token();
+            let has_name = is_identifier_or_keyword(next)
+                || matches!(next, Kind::StringLiteral | Kind::NumericLiteral | Kind::OpenBracketToken);
+            if self.token == Kind::AsyncKeyword {
+                if !line_break && (has_name || next == Kind::AsteriskToken) {
+                    let modifier = self.parse_token_node();
+                    self.link_child(&mut first, &mut last, modifier);
+                }
+            } else if has_name {
+                method_kind = if self.token == Kind::GetKeyword { NODE_GET_ACCESSOR } else { NODE_SET_ACCESSOR };
+                self.next_token();
+            }
+        }
+        if method_kind == NODE_METHOD_DECLARATION && self.token == Kind::AsteriskToken {
+            let asterisk = self.parse_token_node();
+            self.link_child(&mut first, &mut last, asterisk);
+        }
         let is_shorthand_allowed = is_binding_identifier_kind(self.token);
-        let name = if self.token == Kind::StringLiteral {
-            self.require_type_semantics(self.token_start(), "quoted object property");
-            self.parse_literal()
-        } else {
-            self.parse_property_name("expected property name")
+        let name = match self.token {
+            Kind::StringLiteral => self.parse_literal(),
+            Kind::OpenBracketToken => self.parse_computed_property_name(true),
+            _ => self.parse_property_name("expected property name"),
         };
         if self.error.is_some() {
             return NONE;
@@ -3870,8 +3903,17 @@ impl<'a> Parser<'a> {
         if self.token == Kind::QuestionToken || self.token == Kind::ExclamationToken {
             return self.set_error(self.token_start(), "invalid property modifier");
         }
-        if self.token == Kind::OpenParenToken || self.token == Kind::LessThanToken {
-            return self.set_error(self.token_start(), "method assignment");
+        if first != NONE || method_kind != NODE_METHOD_DECLARATION
+            || matches!(self.token, Kind::OpenParenToken | Kind::LessThanToken)
+        {
+            self.link_child(&mut first, &mut last, name);
+            return self.parse_object_method(method_kind, pos, start, first, last);
+        }
+        let name_node = self.nodes[name as usize];
+        if name_node.kind == Kind::StringLiteral as u16 {
+            self.require_type_semantics(name_node.data, "quoted object property");
+        } else if name_node.kind == NODE_COMPUTED_PROPERTY_NAME {
+            self.require_type_semantics(name_node.data, "computed object property");
         }
         if self.parse_optional(Kind::ColonToken) {
             let init = self.parse_assignment_expression_allow_in();
@@ -3890,6 +3932,27 @@ impl<'a> Parser<'a> {
         }
         let end = self.node_pos();
         self.alloc_node(NODE_SHORTHAND_PROPERTY_ASSIGNMENT, 0, pos, end, name, 0)
+    }
+
+    fn parse_object_method(
+        &mut self, kind: u16, pos: u32, start: u32, mut first: u32, mut last: u32,
+    ) -> u32 {
+        let reason = match kind {
+            NODE_GET_ACCESSOR => "object getter",
+            NODE_SET_ACCESSOR => "object setter",
+            _ => "object literal method",
+        };
+        self.require_type_semantics(start, reason);
+        self.parse_function_signature(&mut first, &mut last, ParameterContext::Implementation);
+        if self.error.is_some() {
+            return NONE;
+        }
+        let body = self.parse_function_body();
+        if self.error.is_some() {
+            return NONE;
+        }
+        self.link_child(&mut first, &mut last, body);
+        self.alloc_node(kind, 0, pos, self.node_pos(), first, start)
     }
 
     fn parse_primary_expression(&mut self) -> u32 {
