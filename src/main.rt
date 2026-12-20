@@ -1,7 +1,14 @@
 #![dialect(Rust)]
 
+mod parser;
 mod scanner;
 
+use parser::{
+    Ast, NODE_BINARY_EXPRESSION, NODE_BLOCK, NODE_CALL_EXPRESSION, NODE_EXPRESSION_STATEMENT,
+    NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_PARAMETER,
+    NODE_PARENTHESIZED_EXPRESSION, NODE_PREFIX_UNARY_EXPRESSION, NODE_PROPERTY_ACCESS_EXPRESSION,
+    NODE_RETURN_STATEMENT, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_STATEMENT, NONE,
+};
 use scanner::{
     Kind, Scanner, FLAG_BINARY_SPECIFIER, FLAG_CONTAINS_CONTROL_IN_STRING,
     FLAG_CONTAINS_ESCAPE, FLAG_CONTAINS_LEADING_ZERO, FLAG_CONTAINS_SEPARATOR,
@@ -10,145 +17,9 @@ use scanner::{
 };
 use std::process::ExitCode;
 
-#[derive(Clone, Copy)]
-struct Token<'a> {
-    kind: Kind,
-    text: &'a str,
-    line: usize,
-    column: usize,
-}
-
-impl<'a> Token<'a> {
-    fn is_word(&self) -> bool {
-        self.kind == Kind::Identifier || self.kind as u8 >= Kind::BreakKeyword as u8
-    }
-}
-
 fn unsupported(line: usize, column: usize, reason: &str) -> ! {
     eprintln!("{}:{} unsupported: {}", line, column, reason);
     std::process::exit(1)
-}
-
-fn advance_line_col(
-    bytes: &[u8],
-    pos: &mut usize,
-    line: &mut usize,
-    line_start: &mut usize,
-    target: usize,
-) {
-    let limit = if target < bytes.len() { target } else { bytes.len() };
-    while *pos < limit {
-        let b = bytes[*pos];
-        if b == b'\n' || b == b'\r' {
-            *pos += 1;
-            if b == b'\r' && *pos < limit && bytes[*pos] == b'\n' {
-                *pos += 1;
-            }
-            *line += 1;
-            *line_start = *pos;
-        } else {
-            *pos += 1;
-        }
-    }
-}
-
-fn lex(source: &str) -> Vec<Token<'_>> {
-    let bytes = source.as_bytes();
-    let mut scanner = Scanner::new(source);
-    let mut tokens = Vec::new();
-    let mut cursor = 0usize;
-    let mut line = 1usize;
-    let mut line_start = 0usize;
-    loop {
-        let mut kind = scanner.scan();
-        if let Some(err) = scanner.error() {
-            let (err_line, err_col) = scanner::line_and_column(bytes, err.pos as usize);
-            unsupported(err_line, err_col, err.reason);
-        }
-        if kind == Kind::GreaterThanToken {
-            kind = scanner.re_scan_greater_than_token();
-        }
-        let start = scanner.token_start() as usize;
-        let end = scanner.token_end() as usize;
-        advance_line_col(bytes, &mut cursor, &mut line, &mut line_start, start);
-        let column = start - line_start + 1;
-        if kind == Kind::EndOfFile {
-            tokens.push(Token {
-                kind: Kind::EndOfFile,
-                text: "",
-                line,
-                column,
-            });
-            break;
-        }
-        let flags = scanner.token_flags();
-        match kind {
-            Kind::NumericLiteral => {
-                if flags & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO) != 0 {
-                    unsupported(line, column, "leading zero");
-                }
-                if flags
-                    & (FLAG_HEX_SPECIFIER
-                        | FLAG_BINARY_SPECIFIER
-                        | FLAG_OCTAL_SPECIFIER
-                        | FLAG_CONTAINS_SEPARATOR
-                        | FLAG_SCIENTIFIC)
-                    != 0
-                    || bytes[start] == b'.'
-                    || bytes[end - 1] == b'.'
-                {
-                    unsupported(line, column, "unsupported numeric literal");
-                }
-            }
-            Kind::BigIntLiteral => unsupported(line, column, "bigint literal"),
-            Kind::StringLiteral => {
-                if flags & (FLAG_CONTAINS_ESCAPE | FLAG_CONTAINS_CONTROL_IN_STRING) != 0 {
-                    unsupported(line, column, "only simple ASCII strings");
-                }
-                if flags & FLAG_UNTERMINATED != 0 {
-                    unsupported(line, column, "unterminated string");
-                }
-            }
-            Kind::PlusPlusToken | Kind::MinusMinusToken => {
-                unsupported(line, column, "increment or decrement");
-            }
-            Kind::OpenParenToken
-            | Kind::CloseParenToken
-            | Kind::OpenBraceToken
-            | Kind::CloseBraceToken
-            | Kind::ColonToken
-            | Kind::SemicolonToken
-            | Kind::CommaToken
-            | Kind::DotToken
-            | Kind::EqualsToken
-            | Kind::EqualsEqualsToken
-            | Kind::EqualsEqualsEqualsToken
-            | Kind::ExclamationToken
-            | Kind::ExclamationEqualsToken
-            | Kind::ExclamationEqualsEqualsToken
-            | Kind::LessThanToken
-            | Kind::LessThanEqualsToken
-            | Kind::GreaterThanToken
-            | Kind::GreaterThanEqualsToken
-            | Kind::PlusToken
-            | Kind::MinusToken
-            | Kind::AsteriskToken
-            | Kind::SlashToken
-            | Kind::PercentToken => {}
-            _ => {
-                if kind != Kind::Identifier && (kind as u8) < (Kind::BreakKeyword as u8) {
-                    unsupported(line, column, "character outside grammar");
-                }
-            }
-        }
-        tokens.push(Token {
-            kind,
-            text: scanner.token_text(),
-            line,
-            column,
-        });
-    }
-    tokens
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,21 +34,21 @@ enum Type {
 }
 
 struct Binding<'a> {
-    name: Token<'a>,
+    name: &'a str,
     ty: Type,
 }
 
 struct Function<'a> {
-    name: Token<'a>,
+    name: &'a str,
     params: Vec<Binding<'a>>,
     result: Option<Type>,
-    body: usize,
-    end: usize,
+    body: u32,
 }
 
 struct Compiler<'a> {
-    tokens: Vec<Token<'a>>,
-    pos: usize,
+    source: &'a str,
+    bytes: &'a [u8],
+    ast: Ast,
     globals: Vec<Binding<'a>>,
     functions: Vec<Function<'a>>,
     scope: Option<usize>,
@@ -185,127 +56,189 @@ struct Compiler<'a> {
     js: String,
 }
 
-fn precedence(op: &str) -> u8 {
-    match op {
-        "==" | "!=" | "===" | "!==" => 1,
-        "<" | ">" | "<=" | ">=" => 2,
-        "+" | "-" => 3,
-        "*" | "/" | "%" => 4,
-        _ => 0,
+fn op_precedence(kind: u16) -> u8 {
+    if kind == Kind::EqualsEqualsToken as u16
+        || kind == Kind::ExclamationEqualsToken as u16
+        || kind == Kind::EqualsEqualsEqualsToken as u16
+        || kind == Kind::ExclamationEqualsEqualsToken as u16
+    {
+        1
+    } else if kind == Kind::LessThanToken as u16
+        || kind == Kind::GreaterThanToken as u16
+        || kind == Kind::LessThanEqualsToken as u16
+        || kind == Kind::GreaterThanEqualsToken as u16
+    {
+        2
+    } else if kind == Kind::PlusToken as u16 || kind == Kind::MinusToken as u16 {
+        3
+    } else if kind == Kind::AsteriskToken as u16
+        || kind == Kind::SlashToken as u16
+        || kind == Kind::PercentToken as u16
+    {
+        4
+    } else {
+        0
     }
 }
 
+fn has_line_break(bytes: &[u8], start: usize, end: usize) -> bool {
+    let limit = if end < bytes.len() { end } else { bytes.len() };
+    let mut i = start;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 impl<'a> Compiler<'a> {
-    fn peek(&self) -> Token<'a> {
-        self.tokens[self.pos]
+    fn unsupported_at(&self, pos: u32, reason: &str) -> ! {
+        let (line, col) = scanner::line_and_column(self.bytes, pos as usize);
+        unsupported(line, col, reason)
     }
 
-    fn take(&mut self) -> Token<'a> {
-        let t = self.peek();
-        if t.kind == Kind::EndOfFile {
-            unsupported(t.line, t.column, "unexpected end of file");
-        }
-        self.pos += 1;
-        t
+    fn error_at(&mut self, pos: u32, code: u32) {
+        let (line, col) = scanner::line_and_column(self.bytes, pos as usize);
+        self.errors.push((line, col, code));
     }
 
-    fn eat(&mut self, text: &str) -> bool {
-        if self.peek().text != text {
-            return false;
-        }
-        self.pos += 1;
-        true
-    }
-
-    fn expect(&mut self, text: &str) {
-        if !self.eat(text) {
-            let t = self.peek();
-            unsupported(t.line, t.column, &format!("expected {}", text));
-        }
-    }
-
-    fn identifier(&mut self) -> Token<'a> {
-        let t = self.take();
-        if !t.is_word() || scanner::is_reserved_word(t.kind) {
-            unsupported(t.line, t.column, "expected identifier");
-        }
-        t
-    }
-
-    fn annotation(&mut self) -> Option<Type> {
-        if !self.eat(":") {
-            return None;
-        }
-        let t = self.take();
-        Some(match t.text {
-            "string" => Type::String,
-            "number" => Type::Number,
-            "boolean" => Type::Boolean,
-            _ => unsupported(t.line, t.column, "type annotation"),
-        })
-    }
-
-    fn error(&mut self, t: Token<'a>, code: u32) {
-        self.errors.push((t.line, t.column, code));
-    }
-
-    fn check(&mut self, t: Token<'a>, want: Type, got: Type, code: u32) {
+    fn check(&mut self, pos: u32, want: Type, got: Type, code: u32) {
         if want != got && want != Type::Any && got != Type::Any {
-            self.error(t, code);
+            self.error_at(pos, code);
+        }
+    }
+
+    fn node_text(&self, id: u32) -> &'a str {
+        self.ast.text(self.source, id)
+    }
+
+    fn validate_numeric(&self, id: u32) {
+        let n = self.ast.node(id);
+        let flags = n.flags as u32;
+        if flags & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO) != 0 {
+            self.unsupported_at(n.data, "leading zero");
+        }
+        let start = n.data as usize;
+        let end = n.end as usize;
+        if flags
+            & (FLAG_HEX_SPECIFIER
+                | FLAG_BINARY_SPECIFIER
+                | FLAG_OCTAL_SPECIFIER
+                | FLAG_CONTAINS_SEPARATOR
+                | FLAG_SCIENTIFIC)
+            != 0
+            || self.bytes[start] == b'.'
+            || self.bytes[end - 1] == b'.'
+        {
+            self.unsupported_at(n.data, "unsupported numeric literal");
+        }
+    }
+
+    fn validate_string(&self, id: u32) {
+        let n = self.ast.node(id);
+        let flags = n.flags as u32;
+        if flags & (FLAG_CONTAINS_ESCAPE | FLAG_CONTAINS_CONTROL_IN_STRING) != 0 {
+            self.unsupported_at(n.data, "only simple ASCII strings");
+        }
+        if flags & FLAG_UNTERMINATED != 0 {
+            self.unsupported_at(n.data, "unterminated string");
+        }
+    }
+
+    fn parse_annotation(&self, id: u32) -> Type {
+        let n = self.ast.node(id);
+        if n.kind == Kind::StringKeyword as u16 {
+            Type::String
+        } else if n.kind == Kind::NumberKeyword as u16 {
+            Type::Number
+        } else if n.kind == Kind::BooleanKeyword as u16 {
+            Type::Boolean
+        } else {
+            self.unsupported_at(self.ast.first_token_start(id), "type annotation")
         }
     }
 
     fn function_id(&self, name: &str) -> Option<usize> {
-        self.functions.iter().position(|f| f.name.text == name)
+        self.functions.iter().position(|f| f.name == name)
     }
 
-    fn lookup(&mut self, t: Token<'a>) -> Type {
+    fn lookup(&mut self, name: &str, pos: u32) -> Type {
         if let Some(id) = self.scope {
             for p in &self.functions[id].params {
-                if p.name.text == t.text {
+                if p.name == name {
                     return p.ty;
                 }
             }
         }
         for g in &self.globals {
-            if g.name.text == t.text {
+            if g.name == name {
                 return g.ty;
             }
         }
-        if self.function_id(t.text).is_some() {
+        if self.function_id(name).is_some() {
             return Type::Function;
         }
-        if t.text == "Error" {
+        if name == "Error" {
             return Type::ErrorConstructor;
         }
-        self.error(t, 2304);
+        self.error_at(pos, 2304);
         Type::Any
     }
 
-    fn call(&mut self, callee: Token<'a>, ty: Type) -> Type {
-        let id = if ty == Type::Function {
-            self.function_id(callee.text)
-        } else {
-            if ty != Type::Any && ty != Type::IsError {
-                self.error(callee, 2349);
+    fn emit_call(&mut self, callee_id: u32, first_arg: u32) -> Type {
+        let callee_node = self.ast.node(callee_id);
+        let (callee_name, callee_pos, ty, id) = if callee_node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            let obj_id = callee_node.first_child;
+            let prop_id = self.ast.node(obj_id).next_sibling;
+            if self.ast.node(obj_id).kind != Kind::Identifier as u16
+                || self.node_text(obj_id) != "Error"
+                || self.node_text(prop_id) != "isError"
+            {
+                self.unsupported_at(self.ast.first_token_start(callee_id), "property access");
             }
-            None
-        };
-        self.js.push('(');
-        let mut args = Vec::new();
-        if !self.eat(")") {
-            loop {
-                let t = self.peek();
-                let arg = self.expression(1);
-                args.push((t, arg));
-                if self.eat(")") {
-                    break;
+            self.js.push_str("Error.isError");
+            ("isError", self.ast.node(prop_id).data, Type::IsError, None)
+        } else if callee_node.kind == Kind::Identifier as u16 {
+            let name = self.node_text(callee_id);
+            let pos = callee_node.data;
+            let ty = self.lookup(name, pos);
+            if ty == Type::ErrorConstructor {
+                self.unsupported_at(pos, "expected .");
+            }
+            self.js.push_str(name);
+            let id = if ty == Type::Function {
+                self.function_id(name)
+            } else {
+                if ty != Type::Any {
+                    self.error_at(pos, 2349);
                 }
-                self.expect(",");
+                None
+            };
+            (name, pos, ty, id)
+        } else {
+            self.unsupported_at(self.ast.first_token_start(callee_id), "call target");
+        };
+        let _ = callee_name;
+
+        self.js.push('(');
+        let mut args: Vec<(u32, Type)> = Vec::new();
+        let mut cur = first_arg;
+        let mut first = true;
+        while cur != NONE {
+            if !first {
                 self.js.push_str(", ");
             }
+            first = false;
+            let arg_pos = self.ast.first_token_start(cur);
+            let arg_ty = self.emit_expr(cur);
+            args.push((arg_pos, arg_ty));
+            cur = self.ast.node(cur).next_sibling;
         }
         self.js.push(')');
+
         if id.is_some() || ty == Type::IsError {
             // ES2026 Error.isError accepts one unknown value and returns boolean.
             let count = match id {
@@ -313,13 +246,13 @@ impl<'a> Compiler<'a> {
                 None => 1,
             };
             if args.len() < count {
-                self.error(callee, 2554);
+                self.error_at(callee_pos, 2554);
             } else if args.len() > count {
-                self.error(args[count].0, 2554);
+                self.error_at(args[count].0, 2554);
             } else if let Some(i) = id {
-                for (j, &(t, arg)) in args.iter().enumerate() {
+                for (j, &(pos, arg)) in args.iter().enumerate() {
                     let want = self.functions[i].params[j].ty;
-                    self.check(t, want, arg, 2345);
+                    self.check(pos, want, arg, 2345);
                 }
             }
             let Some(i) = id else {
@@ -327,9 +260,8 @@ impl<'a> Compiler<'a> {
             };
             match self.functions[i].result {
                 Some(result) => result,
-                None => unsupported(
-                    callee.line,
-                    callee.column,
+                None => self.unsupported_at(
+                    callee_pos,
                     "forward or recursive call needs a return type",
                 ),
             }
@@ -338,219 +270,316 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn primary(&mut self) -> Type {
-        let t = self.peek();
-        if self.eat("(") {
+    fn emit_expr(&mut self, id: u32) -> Type {
+        let n = *self.ast.node(id);
+        if n.kind == NODE_PARENTHESIZED_EXPRESSION {
             self.js.push('(');
-            let ty = self.expression(1);
-            self.expect(")");
+            let ty = self.emit_expr(n.first_child);
             self.js.push(')');
             return ty;
         }
-        self.js.push_str(t.text);
-        if self.eat("!") || self.eat("-") || self.eat("+") {
-            if (t.text == "-" || t.text == "+") && self.peek().text == t.text {
+        if n.kind == NODE_PREFIX_UNARY_EXPRESSION {
+            let op_kind = n.flags;
+            let op_text = if op_kind == Kind::ExclamationToken as u16 {
+                "!"
+            } else if op_kind == Kind::MinusToken as u16 {
+                "-"
+            } else if op_kind == Kind::PlusToken as u16 {
+                "+"
+            } else {
+                self.unsupported_at(n.data, "unary operator")
+            };
+            self.js.push_str(op_text);
+            let operand = n.first_child;
+            let operand_node = self.ast.node(operand);
+            if (op_kind == Kind::MinusToken as u16 || op_kind == Kind::PlusToken as u16)
+                && operand_node.kind == NODE_PREFIX_UNARY_EXPRESSION
+                && operand_node.flags == op_kind
+            {
                 self.js.push(' ');
             }
-            self.primary();
-            return if t.text == "!" {
+            self.emit_expr(operand);
+            return if op_kind == Kind::ExclamationToken as u16 {
                 Type::Boolean
             } else {
                 Type::Number
             };
         }
-        if self.eat("true") || self.eat("false") {
+        if n.kind == Kind::TrueKeyword as u16 || n.kind == Kind::FalseKeyword as u16 {
+            self.js.push_str(self.node_text(id));
             return Type::Boolean;
         }
-        if t.kind == Kind::StringLiteral || t.kind == Kind::NumericLiteral {
-            self.take();
-            return if t.kind == Kind::StringLiteral {
-                Type::String
-            } else {
-                Type::Number
-            };
+        if n.kind == Kind::StringLiteral as u16 {
+            self.validate_string(id);
+            self.js.push_str(self.node_text(id));
+            return Type::String;
         }
-        self.identifier();
-        let ty = self.lookup(t);
-        if ty == Type::ErrorConstructor {
-            self.expect(".");
-            let method = self.peek();
-            self.expect("isError");
-            self.expect("(");
-            self.js.push_str(".isError");
-            return self.call(method, Type::IsError);
+        if n.kind == Kind::NumericLiteral as u16 {
+            self.validate_numeric(id);
+            self.js.push_str(self.node_text(id));
+            return Type::Number;
         }
-        if self.eat("(") {
-            return self.call(t, ty);
+        if n.kind == Kind::Identifier as u16 {
+            let name = self.node_text(id);
+            self.js.push_str(name);
+            let ty = self.lookup(name, n.data);
+            if ty == Type::ErrorConstructor {
+                self.unsupported_at(n.data, "expected .");
+            }
+            if ty == Type::Function {
+                self.unsupported_at(n.data, "function value");
+            }
+            return ty;
         }
-        if ty == Type::Function {
-            unsupported(t.line, t.column, "function value");
+        if n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            self.unsupported_at(self.ast.first_token_start(id), "property access");
         }
-        ty
-    }
-
-    // Precedence climbing. Emit from the same parse that computes the type.
-    fn expression(&mut self, min: u8) -> Type {
-        let start = self.peek();
-        let mut left = self.primary();
-        while precedence(self.peek().text) >= min {
-            let op = self.take();
+        if n.kind == NODE_CALL_EXPRESSION {
+            let callee = n.first_child;
+            let first_arg = self.ast.node(callee).next_sibling;
+            return self.emit_call(callee, first_arg);
+        }
+        if n.kind == NODE_BINARY_EXPRESSION {
+            let left_id = n.first_child;
+            let op_id = self.ast.node(left_id).next_sibling;
+            let right_id = self.ast.node(op_id).next_sibling;
+            let op_kind = self.ast.node(op_id).kind;
+            let prec = op_precedence(op_kind);
+            if prec == 0 {
+                self.unsupported_at(self.ast.node(op_id).data, "binary operator");
+            }
+            let start_pos = self.ast.first_token_start(left_id);
+            let left = self.emit_expr(left_id);
+            let op_text = self.node_text(op_id);
             self.js.push(' ');
-            self.js.push_str(op.text);
+            self.js.push_str(op_text);
             self.js.push(' ');
-            let rhs = self.peek();
-            let right = self.expression(precedence(op.text) + 1);
+            let rhs_pos = self.ast.first_token_start(right_id);
+            let right = self.emit_expr(right_id);
             let unknown = left == Type::Any || right == Type::Any;
-            if precedence(op.text) <= 2 {
+            if prec <= 2 {
                 if !unknown && left != right {
-                    self.error(start, if precedence(op.text) == 1 { 2367 } else { 2365 });
+                    self.error_at(start_pos, if prec == 1 { 2367 } else { 2365 });
                 }
-                left = Type::Boolean;
-            } else if op.text == "+" {
+                return Type::Boolean;
+            }
+            if op_kind == Kind::PlusToken as u16 {
                 if left == Type::String || right == Type::String {
-                    left = Type::String;
-                } else if unknown {
-                    left = Type::Any;
-                } else if left != Type::Number || right != Type::Number {
-                    self.error(start, 2365);
-                    left = Type::Any;
+                    return Type::String;
                 }
-            } else {
-                self.check(start, Type::Number, left, 2362);
-                self.check(rhs, Type::Number, right, 2363);
-                left = Type::Number;
+                if unknown {
+                    return Type::Any;
+                }
+                if left != Type::Number || right != Type::Number {
+                    self.error_at(start_pos, 2365);
+                    return Type::Any;
+                }
+                return Type::Number;
             }
+            self.check(start_pos, Type::Number, left, 2362);
+            self.check(rhs_pos, Type::Number, right, 2363);
+            return Type::Number;
         }
-        left
+        self.unsupported_at(self.ast.first_token_start(id), "expression")
     }
 
-    // Collect signatures before checking expressions so annotated calls may precede definitions.
-    fn signatures(&mut self) {
-        while self.peek().kind != Kind::EndOfFile {
-            if !self.eat("function") {
-                self.take();
-                continue;
-            }
-            let name = self.identifier();
-            if self.function_id(name.text).is_some() {
-                unsupported(name.line, name.column, "duplicate function");
-            }
-            self.expect("(");
-            let mut params: Vec<Binding> = Vec::new();
-            if !self.eat(")") {
-                loop {
-                    let p = self.identifier();
-                    if params.iter().any(|b| b.name.text == p.text) {
-                        unsupported(p.line, p.column, "duplicate parameter");
+    // Collect signatures from parsed FunctionDeclaration AST nodes before checking expressions
+    // so annotated calls may precede definitions.
+    fn collect_signatures(&mut self) {
+        let root = self.ast.root;
+        let mut stmt = self.ast.node(root).first_child;
+        while stmt != NONE {
+            let sn = *self.ast.node(stmt);
+            if sn.kind == NODE_FUNCTION_DECLARATION {
+                let name_id = sn.first_child;
+                let name = self.node_text(name_id);
+                let name_pos = self.ast.node(name_id).data;
+                if self.function_id(name).is_some() {
+                    self.unsupported_at(name_pos, "duplicate function");
+                }
+                let mut cur = self.ast.node(name_id).next_sibling;
+                let mut params: Vec<Binding<'a>> = Vec::new();
+                while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
+                    let pname_id = self.ast.node(cur).first_child;
+                    let pname = self.node_text(pname_id);
+                    let ppos = self.ast.node(pname_id).data;
+                    if params.iter().any(|b| b.name == pname) {
+                        self.unsupported_at(ppos, "duplicate parameter");
                     }
-                    let ty = match self.annotation() {
-                        Some(ty) => ty,
-                        None => {
-                            self.error(p, 7006);
-                            Type::Any
-                        }
+                    let ptype_id = self.ast.node(pname_id).next_sibling;
+                    let ty = if ptype_id != NONE {
+                        self.parse_annotation(ptype_id)
+                    } else {
+                        self.error_at(ppos, 7006);
+                        Type::Any
                     };
-                    params.push(Binding { name: p, ty });
-                    if self.eat(")") {
-                        break;
-                    }
-                    self.expect(",");
+                    params.push(Binding { name: pname, ty });
+                    cur = self.ast.node(cur).next_sibling;
                 }
+                let mut result: Option<Type> = None;
+                if cur != NONE && self.ast.node(cur).kind != NODE_BLOCK {
+                    result = Some(self.parse_annotation(cur));
+                    cur = self.ast.node(cur).next_sibling;
+                }
+                if cur == NONE || self.ast.node(cur).kind != NODE_BLOCK {
+                    self.unsupported_at(sn.data, "expected {");
+                }
+                self.functions.push(Function {
+                    name,
+                    params,
+                    result,
+                    body: cur,
+                });
             }
-            let result = self.annotation();
-            self.expect("{");
-            let body = self.pos;
-            while !self.eat("}") {
-                self.take();
-            }
-            self.functions.push(Function {
-                name,
-                params,
-                result,
-                body,
-                end: self.pos,
-            });
+            stmt = sn.next_sibling;
         }
-        self.pos = 0;
     }
 
-    fn function(&mut self, id: usize) {
-        let f = &self.functions[id];
+    fn emit_function(&mut self, id: usize) {
+        let name = self.functions[id].name;
+        let body_id = self.functions[id].body;
+        let param_count = self.functions[id].params.len();
         self.js.push_str("function ");
-        self.js.push_str(f.name.text);
+        self.js.push_str(name);
         self.js.push('(');
-        for (i, p) in f.params.iter().enumerate() {
+        let mut i = 0usize;
+        while i < param_count {
             if i != 0 {
                 self.js.push_str(", ");
             }
-            self.js.push_str(p.name.text);
+            let pname = self.functions[id].params[i].name;
+            self.js.push_str(pname);
+            i += 1;
         }
-        self.pos = f.body;
-        let multiline = self.tokens[f.body - 1].line != self.tokens[f.end - 1].line;
+        let body_node = *self.ast.node(body_id);
+        let multiline = has_line_break(self.bytes, body_node.data as usize, body_node.end as usize);
         self.js.push_str(if multiline {
             ") {\n    return "
         } else {
             ") { return "
         });
-        let ret = self.peek();
-        self.expect("return");
-        if self.peek().line != ret.line {
-            unsupported(ret.line, ret.column, "newline after return");
+        let ret_id = body_node.first_child;
+        if ret_id == NONE || self.ast.node(ret_id).kind != NODE_RETURN_STATEMENT {
+            self.unsupported_at(body_node.data, "expected return");
+        }
+        let ret_node = *self.ast.node(ret_id);
+        let expr_id = ret_node.first_child;
+        if expr_id == NONE {
+            self.unsupported_at(ret_node.data, "newline after return");
+        }
+        if has_line_break(self.bytes, ret_node.data as usize, self.ast.first_token_start(expr_id) as usize) {
+            self.unsupported_at(ret_node.data, "newline after return");
+        }
+        if ret_node.next_sibling != NONE {
+            self.unsupported_at(self.ast.first_token_start(ret_node.next_sibling), "expected }");
         }
         self.scope = Some(id);
-        let value = self.expression(1);
+        let value = self.emit_expr(expr_id);
         self.scope = None;
-        self.eat(";");
-        self.expect("}");
         self.js.push_str(if multiline { ";\n}\n" } else { "; }\n" });
         if let Some(want) = self.functions[id].result {
-            self.check(ret, want, value, 2322);
+            self.check(ret_node.data, want, value, 2322);
         } else {
             self.functions[id].result = Some(value);
         }
     }
 
-    fn statement(&mut self) {
-        let keyword = self.peek().text;
-        if self.eat("let") || self.eat("const") || self.eat("var") {
-            let name = self.identifier();
-            if self.globals.iter().any(|b| b.name.text == name.text)
-                || self.function_id(name.text).is_some()
-            {
-                unsupported(name.line, name.column, "duplicate declaration");
+    fn emit_statement(&mut self, stmt_id: u32) {
+        let sn = *self.ast.node(stmt_id);
+        if sn.kind == NODE_VARIABLE_STATEMENT {
+            let list_id = sn.first_child;
+            let list_node = *self.ast.node(list_id);
+            let keyword = if list_node.flags == NODE_FLAG_LET {
+                "let"
+            } else if list_node.flags == NODE_FLAG_CONST {
+                "const"
+            } else {
+                "var"
+            };
+            let decl_id = list_node.first_child;
+            if decl_id == NONE || self.ast.node(decl_id).next_sibling != NONE {
+                self.unsupported_at(list_node.data, "expected ;");
             }
-            let declared = self.annotation();
-            self.expect("=");
+            let decl_node = *self.ast.node(decl_id);
+            if decl_node.kind != NODE_VARIABLE_DECLARATION {
+                self.unsupported_at(list_node.data, "variable declaration");
+            }
+            let name_id = decl_node.first_child;
+            let name = self.node_text(name_id);
+            let name_pos = self.ast.node(name_id).data;
+            if self.globals.iter().any(|b| b.name == name) || self.function_id(name).is_some() {
+                self.unsupported_at(name_pos, "duplicate declaration");
+            }
+            let mut cur = self.ast.node(name_id).next_sibling;
+            let mut declared: Option<Type> = None;
+            if cur != NONE {
+                // Distinguish optional type annotation from initializer:
+                // VariableDeclaration stores children in order: name, [type], [init].
+                // If there are two remaining children, first is type and second is init.
+                // If there is one remaining child, it's an initializer (only `=` parses after `: type`
+                // so missing initializer is rejected below).
+                let next = self.ast.node(cur).next_sibling;
+                if next != NONE {
+                    declared = Some(self.parse_annotation(cur));
+                    cur = next;
+                } else {
+                    // Check if single remaining child is a type annotation (no initializer).
+                    let ck = self.ast.node(cur).kind;
+                    if ck == parser::NODE_TYPE_REFERENCE
+                        || ck == Kind::StringKeyword as u16
+                        || ck == Kind::NumberKeyword as u16
+                        || ck == Kind::BooleanKeyword as u16
+                        || ck == Kind::AnyKeyword as u16
+                        || ck == Kind::VoidKeyword as u16
+                        || ck == Kind::UnknownKeyword as u16
+                        || ck == Kind::NeverKeyword as u16
+                        || ck == Kind::UndefinedKeyword as u16
+                        || ck == Kind::ObjectKeyword as u16
+                        || ck == Kind::SymbolKeyword as u16
+                        || ck == Kind::BigIntKeyword as u16
+                    {
+                        self.unsupported_at(self.ast.node(cur).end, "expected =");
+                    }
+                }
+            }
+            if cur == NONE {
+                self.unsupported_at(self.ast.node(name_id).end, "expected =");
+            }
             self.js.push_str(keyword);
             self.js.push(' ');
-            self.js.push_str(name.text);
+            self.js.push_str(name);
             self.js.push_str(" = ");
-            let value = self.expression(1);
+            let value = self.emit_expr(cur);
             let ty = declared.unwrap_or(value);
-            self.check(name, ty, value, 2322);
+            self.check(name_pos, ty, value, 2322);
             self.globals.push(Binding { name, ty });
-        } else {
-            self.expression(1);
+            self.js.push_str(";\n");
+            return;
         }
-        if !self.eat(";")
-            && self.peek().kind != Kind::EndOfFile
-            && self.tokens[self.pos - 1].line == self.peek().line
-        {
-            self.expect(";");
+        if sn.kind == NODE_EXPRESSION_STATEMENT {
+            self.emit_expr(sn.first_child);
+            self.js.push_str(";\n");
+            return;
         }
-        self.js.push_str(";\n");
+        self.unsupported_at(self.ast.first_token_start(stmt_id), "expected identifier")
     }
 
     fn compile(&mut self) -> ExitCode {
-        self.signatures();
-        let mut id = 0;
-        while self.peek().kind != Kind::EndOfFile {
-            if self.peek().text == "function" {
-                self.function(id);
-                id += 1;
-            } else {
-                self.statement();
+        self.collect_signatures();
+        let mut stmt = self.ast.node(self.ast.root).first_child;
+        let mut fn_id = 0usize;
+        while stmt != NONE {
+            let kind = self.ast.node(stmt).kind;
+            if kind == Kind::EndOfFile as u16 {
+                break;
             }
+            if kind == NODE_FUNCTION_DECLARATION {
+                self.emit_function(fn_id);
+                fn_id += 1;
+            } else {
+                self.emit_statement(stmt);
+            }
+            stmt = self.ast.node(stmt).next_sibling;
         }
         print!("{}", self.js);
         self.errors.sort();
@@ -630,11 +659,61 @@ fn scan_bench(source: &str, repeats: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn parse_bench(source: &str, repeats: u64) -> ExitCode {
+    let bytes = source.as_bytes();
+    if repeats == 0 {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut out = String::with_capacity(ast.nodes.len() * 16);
+        ast.dump(&mut out);
+        print!("{}", out);
+        return ExitCode::SUCCESS;
+    }
+    let mut total = 0u64;
+    let mut checksum = 0u64;
+    let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+    let mut iter = 0u64;
+    while iter < repeats {
+        let ast = match parser::parse(source) {
+            Ok(ast) => ast,
+            Err(err) => {
+                let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+                eprintln!("{}:{} unsupported: {}", line, column, err.reason);
+                return ExitCode::FAILURE;
+            }
+        };
+        ast.traverse_checksum(&mut stack, &mut total, &mut checksum);
+        iter += 1;
+    }
+    println!("{} {}", total, checksum);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1].as_str() == "--parse" {
+        let Some(repeats) = parse_repeats(args[3].as_str()) else {
+            eprintln!("usage: rts [--parse] FILE.ts [REPEATS]");
+            return ExitCode::FAILURE;
+        };
+        let source = match std::fs::read_to_string(args[2].as_str()) {
+            Ok(source) => source,
+            Err(_) => {
+                eprintln!("cannot read {}", args[2]);
+                return ExitCode::FAILURE;
+            }
+        };
+        return parse_bench(&source, repeats);
+    }
     if args.len() == 3 {
         let Some(repeats) = parse_repeats(args[2].as_str()) else {
-            eprintln!("usage: rts FILE.ts [REPEATS]");
+            eprintln!("usage: rts [--parse] FILE.ts [REPEATS]");
             return ExitCode::FAILURE;
         };
         let source = match std::fs::read_to_string(args[1].as_str()) {
@@ -647,7 +726,7 @@ fn main() -> ExitCode {
         return scan_bench(&source, repeats);
     }
     if args.len() != 2 || !args[1].ends_with(".ts") {
-        eprintln!("usage: rts FILE.ts [REPEATS]");
+        eprintln!("usage: rts [--parse] FILE.ts [REPEATS]");
         return ExitCode::FAILURE;
     }
     let source = match std::fs::read_to_string(args[1].as_str()) {
@@ -657,9 +736,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let bytes = source.as_bytes();
+    let ast = match parser::parse(&source) {
+        Ok(ast) => ast,
+        Err(err) => {
+            let (line, column) = scanner::line_and_column(bytes, err.pos as usize);
+            unsupported(line, column, err.reason);
+        }
+    };
     let mut compiler = Compiler {
-        tokens: lex(&source),
-        pos: 0,
+        source: &source,
+        bytes,
+        ast,
         globals: Vec::new(),
         functions: Vec::new(),
         scope: None,
