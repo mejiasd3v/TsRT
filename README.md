@@ -7,48 +7,78 @@ use Microsoft's TypeScript 7.1.2 compiler as an independent reference.
 
 ## Current scope
 
-The compiler lives in [src/main.rt](src/main.rt) and [src/scanner.rt](src/scanner.rt)
-and uses Rattle's Rust dialect. `src/scanner.rt` is a bounded ASCII port of
-upstream `tsrs`'s plain scanner; `src/main.rt` collects function signatures,
-parses expressions by precedence, checks types and prints JavaScript during the
-second pass. There is no TypeScript runtime dependency in the compiler.
+The compiler lives in [src/main.rt](src/main.rt), [src/parser.rt](src/parser.rt)
+and [src/scanner.rt](src/scanner.rt), using Rattle's Rust dialect with no
+TypeScript runtime dependency:
+
+- `src/scanner.rt` is a bounded ASCII port of upstream `tsrs`'s plain scanner.
+- `src/parser.rt` is a compact flat-arena recursive-descent / precedence-climbing
+  port of core `tsrs_parser` built directly atop `src/scanner.rt`.
+- `src/main.rt` consumes the parsed AST directly (no separate `lex()` pass or
+  independent parser) to collect function signatures, type-check, report
+  diagnostics, and emit JavaScript.
 
 ### Compiler mode (`build/rts FILE.ts`)
 
-Run `build/rts path.ts` on a trusted local fixture (the single-argument mode
-requires a `.ts` suffix). JavaScript goes to stdout. Semantic errors go to
-stderr as `line:column TSnumber` and exit with status 2 after emission. Success
-returns 0. Unsupported syntax or a CLI error returns 1 without JavaScript.
+Run `build/rts path.ts` (or `build/rts-o3 path.ts`) on a trusted local fixture
+(single-argument mode requires a `.ts` suffix). JavaScript goes to stdout.
+Semantic errors go to stderr as `line:column TSnumber` and exit with status 2
+after emission. Success returns 0. Unsupported syntax or a CLI error returns 1
+with no JavaScript.
 
-Supported compiler grammar:
+Supported compiler checking and emit subset:
 
-- Initialized `const`, `let` and `var` with optional `number`, `boolean` or
-  `string` types.
-- Named functions with a single return, primitive parameters, inferred or
-  annotated results, nested calls and primitive expressions.
+- Single initialized `const`, `let` and `var` declarations with optional
+  `number`, `boolean` or `string` types.
+- Named functions with a single `return` statement (no newline after `return`),
+  primitive parameters (optional annotations; trailing commas allowed),
+  inferred or annotated return types, nested calls (trailing commas allowed)
+  and primitive expressions.
 - Simple decimal numbers (no leading zero, no leading/trailing dot, no
   separators, exponents, radix prefixes or `n` suffix), unescaped printable
-  ASCII strings, booleans, grouping, arithmetic (`+ - * / %`), comparisons
-  (`< <= > >= == != === !==`), and concatenation.
+  ASCII strings, booleans, grouping, prefix `! - +`, arithmetic (`+ - * / %`),
+  comparisons (`< <= > >= == != === !==`), and string concatenation.
 - ES2026 `Error.isError(value)` calls, including arity and boolean result checks.
-- Line comments (`//`), block comments (`/* ... */`) and a leading `#!` shebang,
-  which are skipped as trivia because `Compiler::lex()` uses `Scanner::scan()`.
-  `Compiler::lex()` also calls `Scanner::re_scan_greater_than_token()` so `>=`
-  compiles while shift operators remain outside the grammar.
+- Line comments (`//`), block comments (`/* ... */`), leading `#!` shebangs,
+  semicolons, and ASI as handled by the scanner and parser.
 
-**Tokenization is broader than compilation.** `src/scanner.rt` scans the full
-ASCII `Standard`-variant token set described below, including tokens outside the
-compiler grammar (such as `[ ]`, `& | ^ ~ ?`, `=>`, `+=`, `++`, `--`,
-`#private`, numeric separators/exponents/radix prefixes/BigInts, and string
-escapes). Compiler mode still explicitly rejects those constructs (plus
-unterminated strings, control characters in strings, and leading zeros) as
-`unsupported` with exit status 1 and no JavaScript.
+**Parser and scanner support are broader than compilation.** Constructs parsed
+into the AST or tokenized outside the compiler subset (such as extra binary
+operators like `**`, shifts, bitwise or logical operators, prefix `~`, `null`,
+`TypeReference` annotations, additional keyword types, empty statements,
+multi-declarator lists, uninitialized variable declarations, bare `return`,
+general property access, and tokens outside the parser grammar) are explicitly
+rejected by compiler mode as `unsupported` with exit status 1 and no partial
+JavaScript. Forward or recursive calls require an annotated return type. TsRT
+lacks full scope and literal-type analysis, a standard library, syntax error
+recovery, and a general formatter. Only use trusted test files.
 
-This remains a small script grammar. Modules, objects, arrays, generics, unions,
-assignments and control flow are outside it. Forward calls need an annotated
-return type. TsRT lacks full scope and literal-type analysis, a standard
-library, syntax error recovery and a general formatter. Only use trusted test
-files.
+### Parser CLI (`build/rts --parse FILE.ts REPEATS`)
+
+The binary exposes a parser mode using `src/parser.rt` atop `src/scanner.rt`:
+
+```sh
+build/rts --parse FILE.ts 0         # dump one line per AST node (preorder):
+                                    # "<kind> <pos> <end> <depth>"
+build/rts --parse FILE.ts REPEATS   # read once, independently parse to AST and
+                                    # traverse REPEATS times in-process, print:
+                                    # "<total_nodes> <wrapping_u64_checksum>"
+```
+
+Traversal follows TSRS `for_each_child` preorder (starting at `SourceFile` with
+`depth = 0`, including binary operator tokens and `EndOfFile`, excluding
+`PrefixUnaryExpression` operator tokens and synthetic `NodeArray`/`SyntaxList`
+nodes). `kind` is the 0-based raw TSRS `Kind`, `pos` is the full-start UTF-8
+byte offset (including leading trivia), and `end` is the exclusive byte end.
+Positive `REPEATS` seeds `checksum = 0u64` once and accumulates
+`checksum = checksum.wrapping_mul(31).wrapping_add(value)` for each of `kind`,
+`pos`, `end`, `depth` across all preorder nodes and iterations. Malformed or
+unsupported input exits with status 1, empty stdout, and
+`line:column unsupported: ...` on stderr.
+
+See [bench/PARSER.md](bench/PARSER.md) for the parser differential harness,
+corpus, matched AST fields, and measurements. No performance conclusions are
+reported here.
 
 ### Scanner CLI (`build/rts FILE.ts REPEATS`)
 
@@ -69,94 +99,118 @@ each non-EOF token updates left-to-right as
 all repeats succeed. Unsupported input exits with status 1 and
 `line:column unsupported: ...` on stderr.
 
-See [bench/README.md](bench/README.md) for the TSRS reference driver, corpus,
-differential runner and measurement methodology. No performance conclusions are
-reported here.
+See [bench/README.md](bench/README.md) for the TSRS scanner reference driver,
+corpus, differential runner and measurement methodology.
 
-## TSRS scanner port and attribution
+## TSRS port and attribution
 
-[src/scanner.rt](src/scanner.rt) is adapted from
-[oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
+[src/scanner.rt](src/scanner.rt) and [src/parser.rt](src/parser.rt) are adapted
+from [oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
 [`9551cbe0ec390411cd563b46068ea008ab336dfb`](https://github.com/oxc-project/tsrs/tree/9551cbe0ec390411cd563b46068ea008ab336dfb)
-(`crates/tsrs_scanner/src/scanner.rs` and `crates/tsrs_ast/src/kind.rs`,
-Apache-2.0). Upstream license and notices are kept in
+(`crates/tsrs_scanner/src/scanner.rs`,
+`crates/tsrs_parser/src/parser_{1,2,3}.rs`, and
+`crates/tsrs_ast/src/{kind.rs,precedence.rs,generated.rs}`, Apache-2.0).
+Upstream license and notices are kept in
 [third_party/tsrs/LICENSE](third_party/tsrs/LICENSE) and
 [third_party/tsrs/NOTICE](third_party/tsrs/NOTICE).
 
+### Parser scope and limitations
+
+Ported core grammar (`src/parser.rt`):
+
+- Statements and declarations: `SourceFile`, `VariableStatement`,
+  `VariableDeclarationList` (`var`, `let`, `const`), `VariableDeclaration`
+  (comma-delimited declarators, optional type, optional initializer),
+  `FunctionDeclaration` (optional return type, formal `Parameter` list with
+  optional types and trailing commas), `Block`, `ReturnStatement`,
+  `ExpressionStatement`, and `EmptyStatement`.
+- Types: keyword types (`any`, `unknown`, `string`, `number`, `bigint`,
+  `symbol`, `boolean`, `undefined`, `never`, `object`, `void`) and
+  identifier-only `TypeReference`.
+- Expressions: parenthesized grouping, prefix unary (`+`, `-`, `!`, `~`),
+  precedence-climbing binary operators (`||`, `??`, `&&`, `|`, `^`, `&`, `==`,
+  `!=`, `===`, `!==`, `<`, `>`, `<=`, `>=`, `<<`, `>>`, `>>>`, `+`, `-`, `*`,
+  `/`, `%`, right-associative `**`) with parser-driven
+  `re_scan_greater_than_token()`, chained property access (allowing keyword
+  names), nested calls (with trailing commas), identifiers (including contextual
+  keywords), numeric/string literals, and `true`/`false`/`null`.
+- Trivia/ASI: comments, whitespace, line breaks, semicolons, and ASI matching
+  TSRS `can_parse_semicolon()`. Rejects unparenthesized prefix unary on the left
+  of `**`, unterminated strings, `++`/`--`, and syntax outside the subset with
+  no error-recovery swallowing.
+
+Limitations relative to TSRS:
+
+- TSRS supports a substantially fuller TypeScript/JavaScript grammar (control
+  flow, classes, interfaces, objects, arrays, assignments, conditionals,
+  modules, generics, templates, JSX, JSDoc, regexes, etc.) and much richer AST
+  metadata (parent pointers, full node flags, cooked literal/identifier values,
+  full diagnostics, and error recovery).
+- TsRT stores a compact 24-byte arena `Node` (`kind`, `flags`, `pos`, `end`,
+  `first_child`, `next_sibling`, `data`) with no synthetic list nodes.
+  Parser benchmarks compare matched AST fields (`kind`, `pos`, `end`, `depth`)
+  rather than full TSRS AST payloads or metadata.
+
+### Scanner scope and limits
+
 Ported scope (plain `scan`, `skip_trivia = true`, `Standard` variant):
 
-- All 167 `Kind` numeric discriminants (`0..=166`) and exact byte spans.
-- All 85 keywords via the upstream perfect hash (`0x9E68_67BF`) with literal
-  lookup tables.
-- ASCII identifiers (`[A-Za-z_$][A-Za-z0-9_$]*`) and private identifiers
-  (`#...`).
-- ASCII whitespace (` `, `\t`, `0x0B`, `0x0C`), line breaks (`\r`, `\n`, UTF-8
-  U+2028/U+2029), leading `#!` shebang at byte 0, and `//` / `/* ... */`
-  comments (raw UTF-8 bytes allowed inside comments).
+- All 167 `Kind` numeric discriminants (`0..=166`), exact byte spans, and all
+  85 keywords via the upstream perfect hash (`0x9E68_67BF`) with literal lookup
+  tables.
+- ASCII identifiers (`[A-Za-z_$][A-Za-z0-9_$]*`), private identifiers (`#...`),
+  ASCII whitespace, line breaks (`\r`, `\n`, UTF-8 U+2028/U+2029), leading `#!`
+  shebang at byte 0, and `//` / `/* ... */` comments (raw UTF-8 bytes allowed
+  inside comments).
 - `'` and `"` string literals with upstream-matching ASCII escape span
-  advancement and `FLAG_UNTERMINATED` / `FLAG_CONTAINS_ESCAPE` /
-  `FLAG_CONTAINS_CONTROL_IN_STRING`.
-- Decimal, fractional, exponent, `0x`/`0b`/`0o`, `_`-separator, leading-zero
-  and BigInt (`n`) numeric spans matching upstream plain `scan` boundaries.
-- All `Standard`-variant punctuators and operators (with `>` single in `scan()`,
-  `?.` rejected before a digit, and `</` split as `<` and `/`).
-- `re_scan_greater_than_token()` (called only by `Compiler::lex()`), lazy
-  line/column computation outside the hot scan loop, and explicit `ScanError`
-  reporting.
+  advancement and flags; decimal, fractional, exponent, `0x`/`0b`/`0o`,
+  `_`-separator, leading-zero, and BigInt (`n`) numeric spans; all
+  `Standard`-variant punctuators/operators; `re_scan_greater_than_token()`
+  (called only by the parser, not scanner bench mode); lazy line/column helper.
 
-Omissions and explicit limits:
+Explicit scanner limits: returns `ScanError` (`unsupported`) for non-ASCII
+bytes outside comments (other than U+2028/U+2029 line breaks), template
+literals (`` ` ``), Unicode identifier escapes (`\`), unterminated `/* ... */`
+comments, lone `#`, `#!` after byte 0, invalid/control ASCII bytes, and sources
+larger than `u32::MAX` bytes. Omits cooked values, JSX/JSDoc/regex rescanning,
+conflict markers, `@ts-*` directives, `mark`/`rewind`, remaining `re_scan_*` /
+`skip_trivia_ex` helpers, and SIMD scanning.
 
-- Returns `ScanError` (`unsupported`) for non-ASCII bytes outside comments
-  (identifiers, private identifiers, strings, string escapes, non-ASCII
-  whitespace other than U+2028/U+2029), template literals (`` ` ``), Unicode
-  identifier escapes (`\`), unterminated `/* ... */` comments, lone `#`, `#!`
-  after byte 0, invalid/control ASCII bytes, and sources larger than `u32::MAX`
-  bytes.
-- Omits cooked token values, canonical numeric/hex strings, full TSRS
-  diagnostics and error recovery, JSX scanning, JSDoc token/tag scanning, regex
-  rescanning, conflict markers, `@ts-*` comment directives, `mark`/`rewind`/saved
-  state, remaining `re_scan_*` / `skip_trivia_ex` / line-map helpers, and
-  `as_chunks`/`memchr` SIMD scanning.
+## Build and tests
 
-## Native build and tests
+All Rattle builds currently pass `--unproved`, so no proof covers the resulting
+binaries. Use x86-64 Linux with AVX2, Git 2.49+, Bash, GNU tools, gcc, rustup,
+and a space-free checkout path.
 
-Use x86-64 Linux with AVX2, Git 2.49 or later, Bash, GNU tools, gcc, rustup
-and at least 32 GiB of RAM. Keep the checkout path free of spaces. The script
-fetches the pinned Rattle revision, builds AnTT with the upstream Rust nightly
-and musl target, hashes all `src/*.rt` files for the stage 0 work key, and runs
-the upstream [stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
-Allow substantial time and disk space. It caches work under `.tools/`.
+### Stage 0 build and `-O3` build
+
+`scripts/build.sh` fetches the pinned Rattle revision, builds AnTT with the
+upstream nightly and musl target, and runs the stage 0 compiler to produce
+`build/rts`. Allow substantial time and disk space (cached under `.tools/`).
+Once an `-O3`-capable Rattle compiler is available under `.tools/rattle`,
+`scripts/build-o3.sh` builds `build/rts-o3` at whole-program `-O3`:
 
 ```sh
 ./scripts/build.sh
-./build/rts tests/fixtures/functions.ts
-(cd tests && nub ci)
-python3 tests/differential.py
+THREADS=2 ./scripts/build-o3.sh
+./build/rts-o3 tests/fixtures/functions.ts
+./build/rts-o3 --parse tests/fixtures/primitives.ts 0
+./build/rts-o3 tests/fixtures/primitives.ts 0
 ```
 
-This early build uses `--unproved`. Stage 0 does not check all language rules
-or prove the program safe. A successful test run covers only these fixtures.
-The full self-hosting bootstrap is separate and is not required by the script.
-
-### Verified behavior at the first milestone
-
-On x86-64 Linux, the stage 0 executable from commit `5448162` (before the TSRS
-scanner port) matched TypeScript 7.1.2 on all 13 fixtures for emitted JavaScript
-bytes, diagnostic codes and positions, and exit status, and rejected three
-unsupported inputs without emitting partial JavaScript. The build used
-`JOBS=10`. The reference front end skipped 146 items in upstream library crates
-and none in TsRT, and the backend reported zero uncompiled functions.
-
-## Fast host check
-
-`scripts/test-host.sh` stages every `src/*.rt` file as `.rs` (removing
-`#![dialect(Rust)]`), compiles with `rustc -O --edition=2021` using toolchain
-`1.100.1`, writes `build/rts-host`, and runs the compiler differential tests.
-This checks behavior on the shared language subset only; it cannot verify
-Rattle acceptance, memory safety or any proof.
+### Verification commands
 
 ```sh
-rustup toolchain install 1.100.1
 (cd tests && nub ci)
 ./scripts/test-host.sh
+python3 tests/differential.py --compiler build/rts-o3
+python3 tests/test_comments.py
+python3 tests/test_keywords.py
+python3 bench/bench_parser.py --diff-only
 ```
+
+`scripts/test-host.sh` stages `src/*.rt` as `.rs` (stripping
+`#![dialect(Rust)]`), compiles with `rustc -O --edition=2021` (toolchain
+`1.100.1`) to `build/rts-host`, and runs the compiler differential tests. It
+checks behavior on the shared subset only and cannot verify Rattle acceptance,
+memory safety, or any proof.
