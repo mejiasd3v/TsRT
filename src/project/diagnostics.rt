@@ -32,6 +32,11 @@ pub fn message(code: u32, source: &str, position: u32) -> Option<String> {
         checker::DIAG_USED_BEFORE_ASSIGNED => Some(format!("Variable '{}' is used before being assigned.", name_at(source, position)?)),
         checker::DIAG_ASSIGN_CONST => Some(format!("Cannot assign to '{}' because it is a constant.", name_at(source, position)?)),
         checker::DIAG_IMPLICIT_ANY_PARAM => Some(format!("Parameter '{}' implicitly has an 'any' type.", name_at(source, position)?)),
+        checker::DIAG_UNUSED_VALUE => Some(format!("'{}' is declared but its value is never read.", name_at(source, position)?)),
+        checker::DIAG_UNUSED_TYPE => Some(format!("'{}' is declared but never used.", name_at(source, position)?)),
+        checker::DIAG_UNUSED_BINDINGS => Some(String::from("All destructured elements are unused.")),
+        checker::DIAG_UNUSED_VARIABLES => Some(String::from("All variables are unused.")),
+        checker::DIAG_UNUSED_TYPE_PARAMETERS => Some(String::from("All type parameters are unused.")),
         _ => None,
     }
 }

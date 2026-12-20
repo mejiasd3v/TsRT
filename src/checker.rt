@@ -16,6 +16,12 @@
 //   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
 
 mod classes;
+mod unused;
+
+pub use unused::{
+    DIAG_UNUSED_BINDINGS, DIAG_UNUSED_TYPE, DIAG_UNUSED_TYPE_PARAMETERS, DIAG_UNUSED_VALUE,
+    DIAG_UNUSED_VARIABLES, is_diagnostic as is_unused_diagnostic,
+};
 
 use crate::binder::{
     ambient_declaration, callable_expression_head, declaration_head, hash_bytes, is_callable_expression, is_callable_scope,
@@ -13283,5 +13289,9 @@ pub fn check(
     if let Some(unsupported) = ast.unsupported_type_semantics {
         return Err(CheckError { pos: unsupported.pos, reason: unsupported.reason });
     }
-    Checker::new(source, ast, bound, opts).run()
+    let mut checked = Checker::new(source, ast, bound, opts).run()?;
+    if opts.no_unused_locals || opts.no_unused_parameters {
+        unused::check(source, ast, bound, opts, &mut checked.diagnostics);
+    }
+    Ok(checked)
 }

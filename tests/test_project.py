@@ -207,10 +207,7 @@ const wrongReturn: (value: AnimalValue) => number = forAnimal;
     assert check("variance.json", 2) == check("base.json", 2)
 
     put(directory / "unused.json", '{"extends":"./loose","compilerOptions":{"noUnusedParameters":true}}')
-    unsupported = run(compiler, directory, "-p", "unused.json", *FLAGS, libs=libraries)
-    assert (unsupported.returncode, unsupported.stdout, unsupported.stderr.strip()) == (
-        1, "", "unsupported project checker setting 'noUnusedParameters'",
-    ), unsupported
+    assert check("unused.json", 2) == check("loose.json", 2)
     put(directory / "re-enabled.json", json.dumps({
         "extends": "./unused",
         "compilerOptions": {
@@ -220,6 +217,43 @@ const wrongReturn: (value: AnimalValue) => number = forAnimal;
     }))
     assert check("re-enabled.json", 2) == check("base.json", 2)
 
+
+def check_unused_options(compiler, oracles, directory):
+    put(directory / "base.json", '{"compilerOptions":{"noLib":true,"strict":true,'
+        '"skipLibCheck":true,"types":[]},"files":["globals.d.ts","first.ts","second.ts"]}')
+    put(directory / "globals.d.ts", GLOBALS + "interface Library<T, U> { value: T; }\n")
+    put(directory / "first.ts", """\
+namespace Work {
+    export const visible = 1;
+    const hidden = 2;
+    type HiddenType = number;
+    export function check(_ignored: number, unused: number, used: number): number {
+        let writtenOnly = 0;
+        writtenOnly = 1;
+        const captured = used;
+        const read = (): number => captured;
+        return read();
+    }
+}
+""")
+    put(directory / "second.ts", """\
+namespace Work {
+    export const fromFirst = visible;
+}
+""")
+    for locals_enabled, parameters_enabled, count in [
+        (False, False, 0), (True, False, 3), (False, True, 1), (True, True, 4),
+    ]:
+        local_policy = str(locals_enabled).lower()
+        parameter_policy = str(parameters_enabled).lower()
+        put(directory / "tsconfig.json", '{"extends":"./base.json","compilerOptions":'
+            f'{{"noUnusedLocals":{local_policy},"noUnusedParameters":{parameter_policy}}}}}')
+        native = run(compiler, directory, "-p", ".", *FLAGS)
+        for oracle in oracles:
+            expected = run(oracle, directory, "-p", ".", *FLAGS)
+            compare(native, expected, 2 if count else 0)
+            assert native.stdout == expected.stdout, (native, expected)
+        assert len(native.stdout.splitlines()) == count, native
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -362,6 +396,7 @@ def main():
 
         check_declaration_policy(compiler, oracles, root / "declaration-policy")
         check_strictness_overrides(compiler, oracles, root / "strictness-overrides")
+        check_unused_options(compiler, oracles, root / "unused-options")
 
         unicode_project = root / "unicode"
         put(unicode_project / "tsconfig.json", '{"compilerOptions":{"noLib":true},"files":["globals.d.ts"],"include":["?.ts"]}')

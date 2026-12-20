@@ -1,0 +1,568 @@
+#![dialect(Rust)]
+
+// Diagnostic rules follow TSRS at 9551cbe0 (Apache-2.0). Run this pass
+// only after normal checking with either unused diagnostic policy enabled.
+use crate::binder::{
+    self, BoundProgram, SYMBOL_ENUM, SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE,
+};
+use crate::parser::{
+    self, Ast, NODE_ARRAY_BINDING_PATTERN, NODE_ARROW_FUNCTION, NODE_AS_EXPRESSION,
+    NODE_BINARY_EXPRESSION, NODE_BINDING_ELEMENT, NODE_BREAK_STATEMENT,
+    NODE_CALL_SIGNATURE, NODE_CLASS_DECLARATION, NODE_CONSTRUCTOR_TYPE, NODE_CONSTRUCT_SIGNATURE,
+    NODE_CONTINUE_STATEMENT, NODE_CONSTRUCTOR, NODE_ENUM_DECLARATION, NODE_ENUM_MEMBER, NODE_FOR_IN_STATEMENT,
+    NODE_FOR_OF_STATEMENT, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_EXPRESSION, NODE_FUNCTION_TYPE,
+    NODE_GET_ACCESSOR, NODE_INTERFACE_DECLARATION, NODE_LABELED_STATEMENT, NODE_METHOD_DECLARATION,
+    NODE_METHOD_SIGNATURE, NODE_MODULE_DECLARATION, NODE_NON_NULL_EXPRESSION,
+    NODE_OBJECT_BINDING_PATTERN, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
+    NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_DECLARATION,
+    NODE_PROPERTY_SIGNATURE, NODE_QUALIFIED_NAME, NODE_SET_ACCESSOR, NODE_SOURCE_FILE,
+    NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER, NODE_TYPE_QUERY, NODE_TYPE_REFERENCE,
+    NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NONE,
+};
+use crate::scanner::Kind;
+use super::{CheckDiagnostic, CheckOptions};
+
+pub const DIAG_UNUSED_VALUE: u32 = 6133;
+pub const DIAG_UNUSED_TYPE: u32 = 6196;
+pub const DIAG_UNUSED_BINDINGS: u32 = 6198;
+pub const DIAG_UNUSED_VARIABLES: u32 = 6199;
+pub const DIAG_UNUSED_TYPE_PARAMETERS: u32 = 6205;
+
+pub fn is_diagnostic(code: u32) -> bool {
+    matches!(code, DIAG_UNUSED_VALUE | DIAG_UNUSED_TYPE | DIAG_UNUSED_BINDINGS
+        | DIAG_UNUSED_VARIABLES | DIAG_UNUSED_TYPE_PARAMETERS)
+}
+
+const VALUE_READ: u8 = 1;
+const TYPE_READ: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct Context {
+    parent: u32,
+    scope: u32,
+    signature: u32,
+    ambient: bool,
+}
+
+struct Usage<'a> {
+    bytes: &'a [u8],
+    ast: &'a Ast,
+    bound: &'a BoundProgram,
+    options: CheckOptions,
+    context: Vec<Context>,
+    ordered: Vec<u32>,
+    // Store ordinary uses on binder symbols. Signature-local type parameters
+    // have no binder scope and keep their own AST declaration identity.
+    uses: Vec<u8>,
+    signature_params: Vec<(u32, &'a [u8], u32)>,
+    signature_uses: Vec<bool>,
+    binding_usage: Vec<u8>,
+    parameter_triggers: Vec<bool>,
+    last_child: Vec<u32>,
+    source_starts: Vec<u32>,
+    cross_file_merge: Vec<bool>,
+}
+
+pub fn check(
+    source: &str,
+    ast: &Ast,
+    bound: &BoundProgram,
+    options: CheckOptions,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    if ast.root == NONE {
+        return;
+    }
+    let empty = Context { parent: NONE, scope: NONE, signature: NONE, ambient: false };
+    let mut usage = Usage {
+        bytes: source.as_bytes(),
+        ast,
+        bound,
+        options,
+        context: vec![empty; ast.nodes.len()],
+        ordered: Vec::new(),
+        uses: vec![0; bound.symbols.len()],
+        signature_params: Vec::new(),
+        signature_uses: Vec::new(),
+        binding_usage: vec![0; ast.nodes.len()],
+        parameter_triggers: vec![false; ast.nodes.len()],
+        last_child: vec![NONE; ast.nodes.len()],
+        source_starts: Vec::new(),
+        cross_file_merge: Vec::new(),
+    };
+    usage.layout();
+    usage.record_reads();
+    usage.report(diagnostics);
+}
+
+fn is_signature(kind: u16) -> bool {
+    matches!(kind, NODE_FUNCTION_TYPE | NODE_CONSTRUCTOR_TYPE | NODE_METHOD_SIGNATURE
+        | NODE_CALL_SIGNATURE | NODE_CONSTRUCT_SIGNATURE)
+}
+
+fn is_self_declaration(kind: u16) -> bool {
+    matches!(kind, NODE_FUNCTION_DECLARATION | NODE_INTERFACE_DECLARATION | NODE_TYPE_ALIAS_DECLARATION
+        | NODE_MODULE_DECLARATION | NODE_ENUM_DECLARATION | NODE_CLASS_DECLARATION)
+}
+
+impl<'a> Usage<'a> {
+    fn name(&self, id: u32) -> &'a [u8] {
+        let n = self.ast.node(id);
+        &self.bytes[n.data as usize..n.end as usize]
+    }
+
+    fn layout(&mut self) {
+        let mut scope_nodes = vec![NONE; self.ast.nodes.len()];
+        for (index, scope) in self.bound.scopes.iter().enumerate() {
+            if scope.node_id != NONE {
+                scope_nodes[scope.node_id as usize] = index as u32;
+            }
+        }
+        let root_context = Context { parent: NONE, scope: 0, signature: NONE, ambient: false };
+        let mut pending = vec![(self.ast.root, root_context)];
+        while let Some((id, surrounding)) = pending.pop() {
+            let n = self.ast.node(id);
+            let mut context = surrounding;
+            let own_scope = scope_nodes[id as usize];
+            if own_scope != NONE {
+                context.scope = own_scope;
+            }
+            if matches!(n.kind, NODE_MODULE_DECLARATION | NODE_FUNCTION_DECLARATION
+                | NODE_VARIABLE_STATEMENT | NODE_INTERFACE_DECLARATION | NODE_TYPE_ALIAS_DECLARATION
+                | NODE_ENUM_DECLARATION | NODE_CLASS_DECLARATION)
+                && binder::ambient_declaration(self.ast, id)
+            {
+                context.ambient = true;
+            }
+            self.context[id as usize] = context;
+            self.ordered.push(id);
+            if n.next_sibling == NONE && context.parent != NONE {
+                self.last_child[context.parent as usize] = id;
+            }
+            if n.kind == NODE_TYPE_PARAMETER && self.bound.decl_symbols[id as usize] == NONE
+                && is_signature(self.ast.node(context.parent).kind)
+            {
+                let name = self.name(n.first_child);
+                self.signature_params.push((context.parent, name, id));
+            }
+            if n.next_sibling != NONE {
+                pending.push((n.next_sibling, surrounding));
+            }
+            if n.first_child != NONE {
+                context.parent = id;
+                if is_signature(n.kind) {
+                    context.signature = id;
+                }
+                pending.push((n.first_child, context));
+            }
+        }
+        self.signature_params.sort_unstable();
+        self.signature_uses.resize(self.signature_params.len(), false);
+        if self.options.no_unused_parameters {
+            for n in &self.ast.nodes {
+                if n.kind == NODE_SOURCE_FILE {
+                    self.source_starts.push(n.pos);
+                }
+            }
+            self.source_starts.sort_unstable();
+            self.cache_cross_file_merges();
+        }
+    }
+
+    fn cache_cross_file_merges(&mut self) {
+        self.cross_file_merge.resize(self.bound.symbols.len(), false);
+        for (index, sym) in self.bound.symbols.iter().enumerate() {
+            if sym.decl_count < 2 {
+                continue;
+            }
+            let start = self.ast.node(sym.first_decl).pos;
+            let file = self.source_index(start);
+            let mut link = sym.extra_head;
+            while link != NONE {
+                let decl = self.bound.extra_decls[link as usize];
+                let pos = self.ast.node(decl.node_id).pos;
+                if self.source_index(pos) != file {
+                    self.cross_file_merge[index] = true;
+                    break;
+                }
+                link = decl.next;
+            }
+        }
+    }
+
+    fn source_index(&self, position: u32) -> usize {
+        let mut start = 0;
+        let mut end = self.source_starts.len();
+        while start < end {
+            let middle = start + (end - start) / 2;
+            if self.source_starts[middle] <= position {
+                start = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        start
+    }
+
+    fn record_reads(&mut self) {
+        for index in 0..self.ordered.len() {
+            let id = self.ordered[index];
+            let n = self.ast.node(id);
+            let context = self.context[id as usize];
+            if n.kind == NODE_TYPE_REFERENCE || n.kind == NODE_TYPE_QUERY {
+                let meaning = if n.kind == NODE_TYPE_QUERY { SYMBOL_VALUE } else { SYMBOL_TYPE };
+                if n.first_child != NONE {
+                    self.mark_entity(n.first_child, context, meaning);
+                }
+            } else if n.kind == Kind::Identifier as u16 && self.is_expression_name(id, context.parent)
+                && !self.is_write_only(id)
+            {
+                let meaning = if self.ast.node(context.parent).kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+                    SYMBOL_VALUE | SYMBOL_NAMESPACE
+                } else {
+                    SYMBOL_VALUE
+                };
+                if let Some(symbol) = self.bound.resolve_space(self.bytes, context.scope, self.name(id), meaning) {
+                    self.mark(id, symbol, VALUE_READ);
+                }
+            }
+        }
+    }
+
+    fn is_expression_name(&self, id: u32, owner: u32) -> bool {
+        if owner == NONE {
+            return false;
+        }
+        let parent = self.ast.node(owner);
+        match parent.kind {
+            NODE_QUALIFIED_NAME | NODE_TYPE_REFERENCE | NODE_TYPE_QUERY
+            | NODE_BREAK_STATEMENT | NODE_CONTINUE_STATEMENT => false,
+            NODE_PROPERTY_ACCESS_EXPRESSION => parent.first_child == id,
+            NODE_BINDING_ELEMENT => {
+                let parts = self.ast.binding_element_parts(owner);
+                parts.name != id && parts.property != id
+            }
+            NODE_VARIABLE_DECLARATION | NODE_PARAMETER | NODE_TYPE_PARAMETER | NODE_FUNCTION_DECLARATION
+            | NODE_FUNCTION_EXPRESSION | NODE_INTERFACE_DECLARATION | NODE_TYPE_ALIAS_DECLARATION
+            | NODE_MODULE_DECLARATION | NODE_ENUM_DECLARATION | NODE_CLASS_DECLARATION => {
+                binder::declaration_head(self.ast, owner) != id
+            }
+            NODE_PROPERTY_DECLARATION => {
+                let mut name = parent.first_child;
+                while parser::is_class_member_modifier(self.ast.node(name).kind) {
+                    name = self.ast.node(name).next_sibling;
+                }
+                name != id
+            }
+            NODE_PROPERTY_SIGNATURE | NODE_METHOD_SIGNATURE | NODE_METHOD_DECLARATION | NODE_GET_ACCESSOR
+            | NODE_SET_ACCESSOR => false,
+            NODE_PROPERTY_ASSIGNMENT | NODE_ENUM_MEMBER | NODE_LABELED_STATEMENT => parent.first_child != id,
+            _ => true,
+        }
+    }
+
+    fn is_write_only(&self, mut id: u32) -> bool {
+        loop {
+            let owner = self.context[id as usize].parent;
+            if owner == NONE {
+                return false;
+            }
+            let node = self.ast.node(owner);
+            if matches!(node.kind, NODE_PARENTHESIZED_EXPRESSION | NODE_NON_NULL_EXPRESSION | NODE_AS_EXPRESSION) {
+                id = owner;
+                continue;
+            }
+            if node.first_child != id {
+                return false;
+            }
+            if matches!(node.kind, NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT) {
+                return true;
+            }
+            return node.kind == NODE_BINARY_EXPRESSION
+                && self.ast.node(self.ast.node(id).next_sibling).kind == Kind::EqualsToken as u16;
+        }
+    }
+
+    fn mark_entity(&mut self, id: u32, context: Context, meaning: u32) -> Option<u32> {
+        let n = self.ast.node(id);
+        if n.kind == NODE_QUALIFIED_NAME {
+            let prefix = self.mark_entity(n.first_child, context, SYMBOL_NAMESPACE | SYMBOL_ENUM)?;
+            let right = self.ast.node(n.first_child).next_sibling;
+            let symbol = self.bound.lookup_export(self.bytes, prefix, self.name(right))?;
+            if self.bound.symbols[symbol as usize].flags & meaning != 0 {
+                self.mark(right, symbol, if meaning == SYMBOL_VALUE { VALUE_READ } else { TYPE_READ });
+                return Some(symbol);
+            }
+            return None;
+        }
+        if n.kind != Kind::Identifier as u16 {
+            return None;
+        }
+        let name = self.name(id);
+        if meaning == SYMBOL_TYPE {
+            let mut scope = context.signature;
+            while scope != NONE {
+                if let Ok(index) = self.signature_params.binary_search_by(|key|
+                    (key.0, key.1).cmp(&(scope, name))
+                ) {
+                    self.signature_uses[index] = true;
+                    return None;
+                }
+                scope = self.context[scope as usize].signature;
+            }
+        }
+        let symbol = self.bound.resolve_space(self.bytes, context.scope, name, meaning)?;
+        self.mark(id, symbol, if meaning == SYMBOL_VALUE { VALUE_READ } else { TYPE_READ });
+        Some(symbol)
+    }
+
+    fn mark(&mut self, id: u32, symbol: u32, kind: u8) {
+        if self.uses[symbol as usize] & kind != 0 {
+            return;
+        }
+        let sym = &self.bound.symbols[symbol as usize];
+        let declaration = self.ast.node(sym.first_decl);
+        if is_self_declaration(declaration.kind) {
+            let pos = self.ast.node(id).data;
+            if declaration.pos <= pos && pos < declaration.end {
+                return;
+            }
+            if sym.decl_count > 1 {
+                let mut owner = self.context[id as usize].parent;
+                while owner != NONE {
+                    if self.bound.decl_symbols[owner as usize] == symbol
+                        && is_self_declaration(self.ast.node(owner).kind)
+                    {
+                        return;
+                    }
+                    owner = self.context[owner as usize].parent;
+                }
+            }
+        }
+        self.uses[symbol as usize] |= kind;
+    }
+}
+
+const READ_BINDING: u8 = 1;
+const UNREAD_BINDING: u8 = 2;
+const CHECK_BINDING_GROUP: u8 = 4;
+
+impl<'a> Usage<'a> {
+    fn report(&mut self, diagnostics: &mut Vec<CheckDiagnostic>) {
+        // A postorder summary enables group diagnostics and avoids
+        // re-scanning the leaves for each enclosing binding pattern.
+        for index in (0..self.ordered.len()).rev() {
+            let id = self.ordered[index];
+            let n = self.ast.node(id);
+            if matches!(n.kind, NODE_ARRAY_BINDING_PATTERN | NODE_OBJECT_BINDING_PATTERN | NODE_VARIABLE_DECLARATION_LIST) {
+                let mut child = n.first_child;
+                let mut usage = 0;
+                while child != NONE {
+                    usage |= self.binding_usage[child as usize];
+                    child = self.ast.node(child).next_sibling;
+                }
+                self.binding_usage[id as usize] = usage;
+            } else if matches!(n.kind, NODE_VARIABLE_DECLARATION | NODE_PARAMETER | NODE_BINDING_ELEMENT) {
+                let name = binder::declaration_head(self.ast, id);
+                if name == NONE {
+                    continue;
+                }
+                let target = self.ast.node(name);
+                let usage = if matches!(target.kind, NODE_ARRAY_BINDING_PATTERN | NODE_OBJECT_BINDING_PATTERN) {
+                    self.binding_usage[name as usize]
+                } else {
+                    self.binding_leaf_usage(id, name)
+                };
+                self.binding_usage[id as usize] = usage;
+                if n.kind == NODE_PARAMETER && usage & CHECK_BINDING_GROUP != 0 {
+                    self.parameter_triggers[self.context[id as usize].parent as usize] = true;
+                }
+            }
+        }
+        for &id in &self.ordered {
+            let n = self.ast.node(id);
+            if n.kind == NODE_VARIABLE_DECLARATION_LIST {
+                self.report_binding_group(id, DIAG_UNUSED_VARIABLES, diagnostics);
+            } else if n.kind == NODE_PARAMETER && self.parameter_triggers[self.context[id as usize].parent as usize] {
+                self.report_binding(id, diagnostics);
+            } else if self.options.no_unused_locals && is_self_declaration(n.kind) {
+                self.report_declaration(id, diagnostics);
+            }
+            if self.options.no_unused_parameters && !self.context[id as usize].ambient {
+                self.report_type_parameters(id, diagnostics);
+            }
+        }
+    }
+
+    fn binding_leaf_usage(&self, id: u32, name: u32) -> u8 {
+        let symbol = self.bound.decl_symbols[id as usize];
+        if symbol == NONE || self.context[id as usize].ambient || self.bound.declaration_scope(id, NONE) != NONE
+        {
+            return READ_BINDING;
+        }
+        let node = self.ast.node(id);
+        let root = self.bound.binding_group_id(id)
+            .map_or(id, |index| self.bound.binding_groups[index].declaration);
+        let parameter = self.ast.node(root).kind == NODE_PARAMETER;
+        if parameter {
+            let function = self.ast.node(self.context[root as usize].parent);
+            if !self.options.no_unused_parameters || !matches!(function.kind,
+                NODE_FUNCTION_DECLARATION | NODE_FUNCTION_EXPRESSION | NODE_ARROW_FUNCTION
+                | NODE_CONSTRUCTOR | NODE_METHOD_DECLARATION | NODE_GET_ACCESSOR | NODE_SET_ACCESSOR)
+                || function.kind == NODE_FUNCTION_DECLARATION && function.flags & parser::NODE_FLAG_FUNCTION_OVERLOAD != 0
+            {
+                return READ_BINDING;
+            }
+        } else if !self.options.no_unused_locals || self.bound.symbols[symbol as usize].scope_id == 0 {
+            return READ_BINDING;
+        }
+        let references = self.uses[symbol as usize];
+        if references & VALUE_READ != 0 {
+            return READ_BINDING;
+        }
+        // A type-only use can keep a shared symbol out of the unused set.
+        // If a sibling triggers this group's check, only value reads count.
+        let check_group = if references == 0 || self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_PARAMETER != 0 {
+            CHECK_BINDING_GROUP
+        } else {
+            0
+        };
+        let usage = if self.binding_is_exempt(id, name, parameter) { READ_BINDING } else { UNREAD_BINDING };
+        check_group | usage
+    }
+
+    fn binding_is_exempt(&self, id: u32, name: u32, parameter: bool) -> bool {
+        let node = self.ast.node(id);
+        let underscore = self.name(name).starts_with(b"_");
+        if node.kind == NODE_BINDING_ELEMENT {
+            let pattern = self.ast.node(self.context[id as usize].parent);
+            let parts = self.ast.binding_element_parts(id);
+            if pattern.kind == NODE_OBJECT_BINDING_PATTERN {
+                if node.next_sibling != NONE {
+                    // Earlier properties contribute to the value of object rest.
+                    let last = self.last_child[self.context[id as usize].parent as usize];
+                    if self.ast.binding_element_parts(last).rest != NONE {
+                        return true;
+                    }
+                }
+                return underscore && parts.property != NONE;
+            }
+            return underscore;
+        }
+        if parameter {
+            return underscore;
+        }
+        let list = self.context[id as usize].parent;
+        let container = self.context[list as usize].parent;
+        let for_in_or_of = container != NONE && matches!(self.ast.node(container).kind,
+            NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT);
+        underscore && for_in_or_of
+    }
+
+    fn report_binding_group(&self, id: u32, code: u32, diagnostics: &mut Vec<CheckDiagnostic>) {
+        let usage = self.binding_usage[id as usize];
+        if usage & UNREAD_BINDING == 0 || code == DIAG_UNUSED_VARIABLES && usage & CHECK_BINDING_GROUP == 0 {
+            return;
+        }
+        let n = self.ast.node(id);
+        if usage & READ_BINDING == 0 && self.ast.node(n.first_child).next_sibling != NONE {
+            diagnostics.push(CheckDiagnostic { pos: n.data, code });
+            return;
+        }
+        let mut current = n.first_child;
+        while current != NONE {
+            self.report_binding(current, diagnostics);
+            current = self.ast.node(current).next_sibling;
+        }
+    }
+
+    fn report_binding(&self, id: u32, diagnostics: &mut Vec<CheckDiagnostic>) {
+        if self.binding_usage[id as usize] & UNREAD_BINDING == 0 {
+            return;
+        }
+        let name = binder::declaration_head(self.ast, id);
+        let n = self.ast.node(name);
+        if matches!(n.kind, NODE_ARRAY_BINDING_PATTERN | NODE_OBJECT_BINDING_PATTERN) {
+            self.report_binding_group(name, DIAG_UNUSED_BINDINGS, diagnostics);
+        } else {
+            diagnostics.push(CheckDiagnostic { pos: n.data, code: DIAG_UNUSED_VALUE });
+        }
+    }
+
+    fn report_declaration(&self, id: u32, diagnostics: &mut Vec<CheckDiagnostic>) {
+        let symbol = self.bound.decl_symbols[id as usize];
+        if symbol == NONE || self.uses[symbol as usize] != 0
+            || self.bound.symbols[symbol as usize].scope_id == 0
+            || self.context[id as usize].ambient || self.bound.declaration_scope(id, NONE) != NONE
+        {
+            return;
+        }
+        let n = self.ast.node(id);
+        let code = if matches!(n.kind, NODE_INTERFACE_DECLARATION | NODE_TYPE_ALIAS_DECLARATION
+            | NODE_CLASS_DECLARATION | NODE_ENUM_DECLARATION)
+        {
+            DIAG_UNUSED_TYPE
+        } else {
+            DIAG_UNUSED_VALUE
+        };
+        let name = binder::declaration_head(self.ast, id);
+        diagnostics.push(CheckDiagnostic { pos: self.ast.node(name).data, code });
+    }
+
+    fn type_parameter_is_unused(&self, id: u32) -> bool {
+        let name = self.name(self.ast.node(id).first_child);
+        if name.starts_with(b"_") {
+            return false;
+        }
+        let symbol = self.bound.decl_symbols[id as usize];
+        if symbol != NONE {
+            return self.uses[symbol as usize] & TYPE_READ == 0;
+        }
+        let owner = self.context[id as usize].parent;
+        if let Ok(index) = self.signature_params.binary_search(&(owner, name, id)) {
+            return !self.signature_uses[index];
+        }
+        false
+    }
+
+    fn report_type_parameters(&self, id: u32, diagnostics: &mut Vec<CheckDiagnostic>) {
+        let owner = self.ast.node(id);
+        if !is_signature(owner.kind) && !matches!(owner.kind, NODE_FUNCTION_DECLARATION
+            | NODE_FUNCTION_EXPRESSION | NODE_ARROW_FUNCTION | NODE_INTERFACE_DECLARATION | NODE_TYPE_ALIAS_DECLARATION
+            | NODE_CLASS_DECLARATION | NODE_METHOD_DECLARATION)
+        {
+            return;
+        }
+        let symbol = self.bound.decl_symbols[id as usize];
+        if symbol != NONE && self.cross_file_merge[symbol as usize] {
+            return;
+        }
+        let mut first = owner.first_child;
+        while first != NONE && self.ast.node(first).kind != NODE_TYPE_PARAMETER {
+            first = self.ast.node(first).next_sibling;
+        }
+        if first == NONE {
+            return;
+        }
+        let mut current = first;
+        let mut count = 0;
+        let mut all_unused = true;
+        while current != NONE && self.ast.node(current).kind == NODE_TYPE_PARAMETER {
+            all_unused &= self.type_parameter_is_unused(current);
+            count += 1;
+            current = self.ast.node(current).next_sibling;
+        }
+        if count > 1 && all_unused {
+            diagnostics.push(CheckDiagnostic { pos: self.ast.node(first).pos - 1, code: DIAG_UNUSED_TYPE_PARAMETERS });
+            return;
+        }
+        current = first;
+        while current != NONE && self.ast.node(current).kind == NODE_TYPE_PARAMETER {
+            if self.type_parameter_is_unused(current) {
+                let name = self.ast.node(current).first_child;
+                diagnostics.push(CheckDiagnostic { pos: self.ast.node(name).data, code: DIAG_UNUSED_TYPE });
+            }
+            current = self.ast.node(current).next_sibling;
+        }
+    }
+}

@@ -392,10 +392,6 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     if let Some(reason) = config.semantic_limits.first() {
         return Err(format!("unsupported project checker setting '{}'", reason));
     }
-    if options.no_unused_locals || options.no_unused_parameters {
-        let name = if options.no_unused_locals { "noUnusedLocals" } else { "noUnusedParameters" };
-        return Err(format!("unsupported project checker setting '{}'", name));
-    }
     let mut program = Program::new();
     for file in &inputs.libraries {
         let ast = parse_file(file, cwd, false)?;
@@ -435,6 +431,9 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     let mut diagnostics: Vec<(&str, usize, usize, u32, u32)> = Vec::new();
     for diagnostic in &checked.diagnostics {
         let (file, pos) = program.location(diagnostic.pos);
+        if file.kind.is_declaration() && checker::is_unused_diagnostic(diagnostic.code) {
+            continue;
+        }
         if policy.skips(file.kind) {
             return Err(source_error(file, cwd, pos, "checker cannot defer this declaration diagnostic"));
         }
