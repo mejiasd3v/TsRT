@@ -7,16 +7,18 @@ use Microsoft's TypeScript 7.1.2 compiler as an independent reference.
 
 ## Current scope
 
-The compiler lives in [src/main.rt](src/main.rt), [src/parser.rt](src/parser.rt)
-and [src/scanner.rt](src/scanner.rt), using Rattle's Rust dialect with no
-TypeScript runtime dependency:
+The compiler lives in [src/main.rt](src/main.rt), [src/binder.rt](src/binder.rt),
+[src/parser.rt](src/parser.rt) and [src/scanner.rt](src/scanner.rt), using
+Rattle's Rust dialect with no TypeScript runtime dependency:
 
 - `src/scanner.rt` is a bounded ASCII port of upstream `tsrs`'s plain scanner.
 - `src/parser.rt` is a compact flat-arena recursive-descent / precedence-climbing
   port of core `tsrs_parser` built directly atop `src/scanner.rt`.
-- `src/main.rt` consumes the parsed AST directly (no separate `lex()` pass or
-  independent parser) to collect function signatures, type-check, report
-  diagnostics, and emit JavaScript.
+- `src/binder.rt` is a flat-arena port of core `tsrs_binder` built directly atop
+  `src/parser.rt` with real per-scope open-addressing hash tables.
+- `src/main.rt` consumes the parsed AST and bound `BoundProgram` directly (no
+  separate `lex()` pass or independent parser) to collect function signatures,
+  resolve symbols, type-check, report diagnostics, and emit JavaScript.
 
 ### Compiler mode (`build/rts FILE.ts`)
 
@@ -42,16 +44,64 @@ Supported compiler checking and emit subset:
 - Line comments (`//`), block comments (`/* ... */`), leading `#!` shebangs,
   semicolons, and ASI as handled by the scanner and parser.
 
-**Parser and scanner support are broader than compilation.** Constructs parsed
-into the AST or tokenized outside the compiler subset (such as extra binary
-operators like `**`, shifts, bitwise or logical operators, prefix `~`, `null`,
-`TypeReference` annotations, additional keyword types, empty statements,
-multi-declarator lists, uninitialized variable declarations, bare `return`,
-general property access, and tokens outside the parser grammar) are explicitly
-rejected by compiler mode as `unsupported` with exit status 1 and no partial
-JavaScript. Forward or recursive calls require an annotated return type. TsRT
-lacks full scope and literal-type analysis, a standard library, syntax error
-recovery, and a general formatter. Only use trusted test files.
+**Binder, parser, and scanner support are broader than compilation.** Compiler
+mode runs `binder::bind` on the parsed AST, resolves function, parameter, and
+top-level variable lookups through the bound per-scope tables, and rejects bind
+diagnostics (such as redeclarations and strict-mode `eval`/`arguments` names)
+and merged duplicates (`duplicate function`, `duplicate declaration`,
+`duplicate parameter`) as `unsupported` with exit status 1 and no partial
+JavaScript. Other constructs parsed into the AST or tokenized outside the
+compiler subset (such as nested blocks, extra binary operators like `**`,
+shifts, bitwise or logical operators, prefix `~`, `null`, `TypeReference`
+annotations, additional keyword types, empty statements, multi-declarator lists,
+uninitialized variable declarations, bare `return`, general property access, and
+tokens outside the parser grammar) are likewise rejected as `unsupported` with
+exit status 1 and no partial JavaScript. Forward or recursive calls require an
+annotated return type. TsRT lacks full scope and literal-type analysis, a
+standard library, syntax error recovery, and a general formatter. Only use
+trusted test files.
+
+### Binder CLI (`build/rts --bind FILE.ts REPEATS` / `--bind-time`)
+
+The binary exposes binder modes using `src/binder.rt` atop `src/parser.rt` and
+`src/scanner.rt`:
+
+```sh
+build/rts --bind FILE.ts 0              # dump one line per named declaration in AST preorder:
+                                        # "<declaration_kind> <name_pos> <name_end> <scope_kind> <scope_pos> <scope_end> <symbol_flags> <first_name_pos> <declaration_count>"
+build/rts --bind FILE.ts REPEATS        # read once, fresh parse + bind + verify REPEATS times
+                                        # in-process (no timer calls), print:
+                                        # "<total_rows> <wrapping_u64_checksum>"
+build/rts --bind-time FILE.ts REPEATS   # REPEATS >= 1 only; same stdout as --bind, times only
+                                        # binder::bind per iteration with std::time::Instant
+                                        # (CLOCK_MONOTONIC) and prints "bind_ns <total>" on
+                                        # stderr on success only
+```
+
+Rows cover named `FunctionDeclaration`, `Parameter`, and `VariableDeclaration`
+nodes in AST preorder using raw numeric TSRS `Kind`, full-start UTF-8 byte
+offsets (including leading trivia), exclusive byte ends, owning scope table
+metadata, bound `SymbolFlags` bits, and the merged symbol's `first_name_pos` and
+`declaration_count`. Every dumped and timed row verifies that looking up the
+symbol name in its owner scope table returns that symbol. Positive `REPEATS`
+seeds `checksum = 0u64` once and accumulates
+`checksum = checksum.wrapping_mul(31).wrapping_add(value)` across all 9 fields
+in row order across all iterations; each iteration drops its AST and
+`BoundProgram`.
+
+In `--bind-time`, parsing, bind diagnostic checks, and row/checksum verification
+run outside the clock on every iteration, and elapsed nanoseconds are
+accumulated with checked `u64` arithmetic. On syntax errors, all binder modes
+exit with status 1, empty stdout, and a non-empty stderr diagnostic (no
+`bind_ns`). On bind diagnostics (`TS1100`, `TS2300`, `TS2451`), they exit with
+status 1, empty stdout, and `TS<code> <start> <length>` (unsigned decimal byte
+offsets) per line on stderr (no `bind_ns`). `--bind-time` rejects `REPEATS = 0`
+with status 1, empty stdout, and no `bind_ns`.
+
+Use `./bench/build-tsrs-binder.sh` to build the upstream reference driver
+(`build/tsrs-bind`), and see [bench/BINDER.md](bench/BINDER.md) for full binder
+differential/benchmark instructions and measurements. No performance conclusions
+are reported here.
 
 ### Parser CLI (`build/rts --parse FILE.ts REPEATS`)
 
@@ -104,15 +154,54 @@ corpus, differential runner and measurement methodology.
 
 ## TSRS port and attribution
 
-[src/scanner.rt](src/scanner.rt) and [src/parser.rt](src/parser.rt) are adapted
-from [oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
+[src/scanner.rt](src/scanner.rt), [src/parser.rt](src/parser.rt), and
+[src/binder.rt](src/binder.rt) are adapted from
+[oxc-project/tsrs](https://github.com/oxc-project/tsrs) at commit
 [`9551cbe0ec390411cd563b46068ea008ab336dfb`](https://github.com/oxc-project/tsrs/tree/9551cbe0ec390411cd563b46068ea008ab336dfb)
 (`crates/tsrs_scanner/src/scanner.rs`,
-`crates/tsrs_parser/src/parser_{1,2,3}.rs`, and
-`crates/tsrs_ast/src/{kind.rs,precedence.rs,generated.rs}`, Apache-2.0).
-Upstream license and notices are kept in
+`crates/tsrs_parser/src/parser_{1,2,3}.rs`,
+`crates/tsrs_binder/src/binder.rs`, and
+`crates/tsrs_ast/src/{kind.rs,precedence.rs,generated.rs,symbolflags.rs}`,
+Apache-2.0). Upstream license and notices are kept in
 [third_party/tsrs/LICENSE](third_party/tsrs/LICENSE) and
 [third_party/tsrs/NOTICE](third_party/tsrs/NOTICE).
+
+### Binder scope and limitations
+
+Ported core script binder (`src/binder.rt`):
+
+- Real per-scope open-addressing hash tables backed by a flat `slot_pool`
+  (collision-safe exact byte-slice comparison; empty blocks allocate zero slots)
+  plus checker-ready `BoundProgram` storage (`scopes`, `symbols`, `extra_decls`,
+  `decl_symbols`, `diagnostics`).
+- Scope and declaration semantics matching TSRS for the parser's script subset:
+  `SourceFile` scope, `FunctionDeclaration` scopes for parameters and direct
+  function-body locals (`ContainerFlags::None` on function body `Block`), nested
+  lexical `Block` scopes (including block-scoped `function` declarations),
+  `var` hoisting to the nearest `SourceFile` or `FunctionDeclaration`,
+  functions-first binding order in `SourceFile` and `Block`, shadowing, and
+  declaration merging (`var`+`var`, `Parameter`+`var`, `function`+`function`)
+  with exact `SymbolFlags` (`FunctionScopedVariable`, `BlockScopedVariable`,
+  `Function`).
+- Reports bind diagnostics with non-trivia byte spans and upstream ordering:
+  `TS1100` (`eval`/`arguments` declaration names), `TS2451` (conflicts with an
+  existing `BlockScopedVariable`), and `TS2300` (other duplicate conflicts).
+  Conflicting declarations receive a fresh symbol not inserted into the scope
+  table.
+
+Limitations relative to TSRS:
+
+- No control-flow graph (CFG) construction, no modules/exports, classes,
+  interfaces, enums, namespaces, destructuring binding patterns, JSDoc, or error
+  recovery. Expression, return, and empty statements are skipped during binding
+  because the parser subset cannot place declarations or bind diagnostics inside
+  them.
+- TSRS performs substantially more work per bind (CFG nodes, parent pointers,
+  full AST/symbol metadata, module/export/member tables, and expression-subtree
+  checks), so binder comparisons cover only the matched script subset.
+- Compiler mode remains narrower than the binder: nested blocks, multi-declarator
+  lists, uninitialized variables, and merged redeclarations are rejected as
+  `unsupported` rather than compiled.
 
 ### Parser scope and limitations
 
@@ -194,6 +283,8 @@ Once an `-O3`-capable Rattle compiler is available under `.tools/rattle`,
 ./scripts/build.sh
 THREADS=2 ./scripts/build-o3.sh
 ./build/rts-o3 tests/fixtures/functions.ts
+./build/rts-o3 --bind tests/fixtures/functions.ts 0
+./build/rts-o3 --bind-time tests/fixtures/functions.ts 1
 ./build/rts-o3 --parse tests/fixtures/primitives.ts 0
 ./build/rts-o3 tests/fixtures/primitives.ts 0
 ```
