@@ -45,10 +45,11 @@
 //!   - `FunctionDeclaration`: return type of the single call signature of the symbol's type.
 //!   Literal types are normalized to their primitive family for observation only:
 //!     1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null,
-//!     10=object (supported non-generic interfaces/record types/object literals with no call,
-//!     construct, or index signatures), 11=array (`Array<T>` via `is_array_type_exported`).
-//!   Any other type (unions other than `boolean`, intersections, tuples, mapped/class/generic
-//!   objects, functions/constructors, index-signature types, `object` keyword, enums, symbols,
+//!     10=object (record types, including instantiated interfaces, with no call, construct,
+//!     or index signatures), 11=array (`Array<T>` via `is_array_type_exported`),
+//!     12=union (other than `boolean`), 13=type parameter.
+//!   Any other type (intersections, tuples, mapped/class types, functions/constructors,
+//!   index-signature types, `object` keyword, enums, symbols,
 //!   bigints, error types, overloaded/zero-signature functions, etc.) fails clearly with exit 1.
 //!
 //! Arena safety:
@@ -545,14 +546,23 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
     if flags.intersects(TypeFlags::Null) {
         return Ok(9);
     }
+    if flags == TypeFlags::TypeParameter {
+        return Ok(13);
+    }
     if flags == TypeFlags::Object {
         if checker.is_array_type_exported(ty) {
             return Ok(11);
         }
         let obj_flags = ty.object_flags();
-        let supported_kind = obj_flags.intersects(ObjectFlags::Interface | ObjectFlags::Anonymous);
+        let is_interface_instance = obj_flags.contains(ObjectFlags::Reference)
+            && ty.target().is_some_and(|target| {
+                target != ty
+                    && target.object_flags().contains(ObjectFlags::Interface)
+                    && !target.object_flags().intersects(ObjectFlags::Class | ObjectFlags::Tuple)
+            });
+        let is_record = obj_flags.intersects(ObjectFlags::Interface | ObjectFlags::Anonymous)
+            && !obj_flags.contains(ObjectFlags::Reference);
         let forbidden = ObjectFlags::Class
-            | ObjectFlags::Reference
             | ObjectFlags::Tuple
             | ObjectFlags::Mapped
             | ObjectFlags::Instantiated
@@ -567,7 +577,7 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
             | ObjectFlags::InstantiationExpressionType
             | ObjectFlags::SingleSignatureType
             | ObjectFlags::IsClassInstanceClone;
-        if supported_kind && !obj_flags.intersects(forbidden) {
+        if (is_interface_instance || is_record) && !obj_flags.intersects(forbidden) {
             let call_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Call);
             let ctor_sigs = checker.get_signatures_of_type_exported(ty, SignatureKind::Construct);
             let index_infos = checker.get_index_infos_of_type(ty);
@@ -594,6 +604,12 @@ fn project_type_tag(checker: &mut Checker, ty: P<Type>) -> Result<u8, String> {
                 .all(|m| m.flags().intersects(TypeFlags::Boolean | TypeFlags::BooleanLiteral))
         {
             return Ok(3);
+        }
+        if members.len() >= 2 {
+            for &member in members {
+                project_type_tag(checker, member)?;
+            }
+            return Ok(12);
         }
     }
     Err(format!("unsupported type projection for {flags:?}"))

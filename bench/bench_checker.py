@@ -42,6 +42,7 @@ if str(BENCH_DIR) not in sys.path:
 import bench as sb  # noqa: E402
 import bench_binder as bb  # noqa: E402
 import bench_parser as bp  # noqa: E402
+import combined_workloads as cw  # noqa: E402
 import structural_workloads as sw  # noqa: E402
 
 CHECKER_CORPUS_DIR = BENCH_DIR / "checker-corpus"
@@ -52,6 +53,7 @@ DEFAULT_WORKLOAD_DIR = sb.REPO_ROOT / "build" / "checker-harness" / "workloads"
 DEFAULT_STRUCTURAL_WORKLOAD_DIR = (
     sb.REPO_ROOT / "build" / "checker-harness" / "structural-workloads"
 )
+DEFAULT_COMBINED_WORKLOAD_DIR = DEFAULT_WORKLOAD_DIR.parent / "combined-workloads"
 
 ALL_WORKLOADS = (
     "typed_decls",
@@ -65,7 +67,6 @@ NUM_FIELDS = 4
 VALID_DECL_KINDS = frozenset(
     (bb.KIND_PARAMETER, bb.KIND_VARIABLE_DECLARATION, bb.KIND_FUNCTION_DECLARATION)
 )
-VALID_TYPE_TAGS = frozenset(range(1, 12))
 TYPE_TAG_NAMES = {
     1: "number",
     2: "string",
@@ -78,6 +79,8 @@ TYPE_TAG_NAMES = {
     9: "null",
     10: "object",
     11: "array",
+    12: "union",
+    13: "type parameter",
 }
 
 CHECK_DIAG_RE = re.compile(r"^TS([0-9]+) ([1-9][0-9]*) ([1-9][0-9]*)$")
@@ -169,9 +172,9 @@ def parse_check_dump(
             raise ValueError(
                 f"check dump line {lineno}: invalid name span {name_pos}..{name_end} (file_len={file_len})"
             )
-        if type_tag not in VALID_TYPE_TAGS:
+        if type_tag not in TYPE_TAG_NAMES:
             raise ValueError(
-                f"check dump line {lineno}: invalid type_tag {type_tag} (expected 1..11)"
+                f"check dump line {lineno}: invalid type_tag {type_tag}"
             )
         ident = bb.strip_leading_trivia(src_bytes, name_pos, name_end)
         if not ident:
@@ -446,6 +449,8 @@ def ensure_workloads(
     for name in names:
         if suite == "structural":
             data = sw.generate_structural_workload_bytes(name)
+        elif suite == "combined":
+            data = cw.generate_workload_bytes(name)
         else:
             data = generate_workload_bytes(name)
         path = workload_dir / f"{name}.ts"
@@ -471,7 +476,7 @@ def run_tsc_isolated(path: Path) -> tuple[int, list[str], str]:
     """Run pinned tsc 7.1.2 --strict on one isolated script file."""
     with tempfile.TemporaryDirectory(prefix="tsrt-tsc-") as iso_dir:
         res = subprocess.run(
-            [str(bb.TSC_BIN), *bb.TSC_FLAGS, str(path)],
+            [str(bb.TSC_BIN), *bb.TSC_FLAGS, str(path.resolve())],
             cwd=iso_dir,
             capture_output=True,
             text=True,
@@ -606,6 +611,8 @@ def collect_valid_entries(
     if VALID_CORPUS_DIR.is_dir():
         for p in sorted(VALID_CORPUS_DIR.glob("*.ts")):
             meta = valid_meta.get(p.name, {})
+            if meta.get("suite", args.suite) != args.suite:
+                continue
             entries.append(
                 (
                     p,
@@ -642,7 +649,10 @@ def collect_error_entries(
 
     if ERRORS_CORPUS_DIR.is_dir():
         for p in sorted(ERRORS_CORPUS_DIR.glob("*.ts")):
-            exp = err_meta.get(p.name, {}).get("tsc_diags")
+            meta = err_meta.get(p.name, {})
+            if meta.get("suite", args.suite) != args.suite:
+                continue
+            exp = meta.get("tsc_diags")
             entries.append((p, "error", list(exp) if exp is not None else None))
 
     if not args.skip_fixtures and sb.DEFAULT_FIXTURES_DIR.is_dir():
@@ -692,6 +702,7 @@ def run_mutations(
     *,
     check_time: bool,
     verify_tsc: bool,
+    suite: str,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Run focused negative mutations proving full-file real checking."""
     print("\n=== Negative Mutation Checks ===")
@@ -770,10 +781,12 @@ def run_mutations(
         # 3. Tail-of-file mutation on each generated workload (defeats early-stop/skipping).
         for wname, wpath, _wsize, _wsha in workloads:
             base = wpath.read_bytes()
-            sep = b"" if base.endswith(b"\n") else b"\n"
-            tail_stmt = b'const _mut_tail_bad: number = "tail";\n'
-            mutated = base + sep + tail_stmt
-            tail_line = mutated.count(b"\n")
+            if suite == "combined":
+                mutated, tail_line = cw.mutate_tail(base)
+            else:
+                sep = b"" if base.endswith(b"\n") else b"\n"
+                mutated = base + sep + b'const _mut_tail_bad: number = "tail";\n'
+                tail_line = mutated.count(b"\n")
             want_diags = [f"TS2322 {tail_line} 7"]
             p = tmp / f"mut_tail_{wname}.ts"
             p.write_bytes(mutated)
@@ -1538,7 +1551,7 @@ def run_self_test() -> int:
         (b"261 -5 7 1\n", False),  # negative
         (b"999 5 7 1\n", False),  # bad decl kind
         (b"261 5 7 0\n", False),  # tag 0
-        (b"261 5 7 12\n", False),  # tag 12 (outside 1..11)
+        (b"261 5 7 14\n", False),  # unknown tag
         (b"261 8 7 1\n", False),  # inverted span
         (b"261 5 999 1\n", False),  # OOB span
     ]
@@ -1549,9 +1562,11 @@ def run_self_test() -> int:
         except ValueError:
             pass
     assert parse_check_dump(b"", b"", allow_empty=True) == []
-    assert parse_check_dump(b"261 5 7 10\n261 5 7 11\n", src) == [
+    assert parse_check_dump(b"261 5 7 10\n261 5 7 11\n261 5 7 12\n261 5 7 13\n", src) == [
         (261, 5, 7, 10),
         (261, 5, 7, 11),
+        (261, 5, 7, 12),
+        (261, 5, 7, 13),
     ]
 
     # 3. --check-time stderr parser.
@@ -1678,9 +1693,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--extra-corpus", action="append", default=[], help="Extra valid .ts file for diff check")
     p.add_argument(
         "--suite",
-        choices=("legacy", "structural"),
+        choices=("legacy", "structural", "combined"),
         default="legacy",
-        help="Workload suite: 'legacy' (default, unchanged) or 'structural' (interfaces/aliases/objects/arrays/indexing)",
+        help="Workload suite (combined covers unions, optional members, narrowing, and generics)",
     )
     p.add_argument(
         "--workloads",
@@ -1688,7 +1703,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             f"Comma-separated workload profiles "
             f"(default: {','.join(ALL_WORKLOADS)} for legacy, "
-            f"{','.join(sw.STRUCTURAL_WORKLOADS)} for structural)"
+            f"{','.join(sw.STRUCTURAL_WORKLOADS)} for structural, "
+            f"{','.join(cw.COMBINED_WORKLOADS)} for combined)"
         ),
     )
     p.add_argument(
@@ -1735,10 +1751,12 @@ def _collect_tsc_items(
     workloads: list[tuple[str, Path, int, str]],
 ) -> list[tuple[str, Path, list[str] | None]]:
     items: list[tuple[str, Path, list[str] | None]] = []
-    for fname in sorted(manifest.get("valid", {})):
-        items.append((f"valid/{fname}", VALID_CORPUS_DIR / fname, []))
+    for fname, meta in sorted(manifest.get("valid", {}).items()):
+        if meta.get("suite", args.suite) == args.suite:
+            items.append((f"valid/{fname}", VALID_CORPUS_DIR / fname, []))
     for fname, meta in sorted(manifest.get("errors", {}).items()):
-        items.append((f"errors/{fname}", ERRORS_CORPUS_DIR / fname, list(meta.get("tsc_diags", []))))
+        if meta.get("suite", args.suite) == args.suite:
+            items.append((f"errors/{fname}", ERRORS_CORPUS_DIR / fname, list(meta.get("tsc_diags", []))))
     if not args.skip_fixtures and sb.DEFAULT_FIXTURES_DIR.is_dir():
         es2026_meta = manifest.get("fixtures_es2026", {})
         for p in sorted(sb.DEFAULT_FIXTURES_DIR.glob("*.ts")):
@@ -1764,10 +1782,12 @@ def main() -> int:
     if args.target_mib <= 0 or args.verify_dump_max_mib < 0 or args.min_wall_ms <= 0:
         raise SystemExit("error: --target-mib and --min-wall-ms must be > 0 and --verify-dump-max-mib >= 0")
 
-    suite_workloads = sw.STRUCTURAL_WORKLOADS if args.suite == "structural" else ALL_WORKLOADS
-    default_workload_dir = (
-        DEFAULT_STRUCTURAL_WORKLOAD_DIR if args.suite == "structural" else DEFAULT_WORKLOAD_DIR
-    )
+    suite_workloads, default_workload_dir = {
+        "legacy": (ALL_WORKLOADS, DEFAULT_WORKLOAD_DIR),
+        "structural": (sw.STRUCTURAL_WORKLOADS, DEFAULT_STRUCTURAL_WORKLOAD_DIR),
+        "combined": (cw.COMBINED_WORKLOADS, DEFAULT_COMBINED_WORKLOAD_DIR),
+    }[args.suite]
+    args.verify_tsc = args.verify_tsc or args.suite == "combined"
     raw_workloads = ",".join(suite_workloads) if args.workloads is None else args.workloads
     workload_names = [w.strip() for w in raw_workloads.split(",") if w.strip()]
     unknown = [w for w in workload_names if w not in suite_workloads]
@@ -1843,6 +1863,8 @@ def main() -> int:
 
         if not args.bench_only:
             valid_entries = collect_valid_entries(args, manifest)
+            if args.suite == "combined":
+                valid_entries.extend((path, "workload", False, None) for _, path, _, _ in workloads)
             error_entries = collect_error_entries(args, manifest)
             invalid_files = (
                 []
@@ -1869,11 +1891,12 @@ def main() -> int:
                     workloads,
                     check_time=args.check_time,
                     verify_tsc=args.verify_tsc,
+                    suite=args.suite,
                 )
                 overall_ok = overall_ok and mut_ok
                 json_data["mutations"] = mut_report
 
-        if not args.diff_only:
+        if not args.diff_only and (args.suite != "combined" or overall_ok):
             bench_ok, bench_report = run_benchmarks(
                 launcher, engines, ref_engine, workloads, args
             )

@@ -1,5 +1,5 @@
 {
-  "notes": "Checker differential corpus metadata. Normalized type tags: 1=number, 2=string, 3=boolean, 4=void, 5=any, 6=undefined, 7=never, 8=unknown, 9=null, 10=object, 11=array. Diagnostic lines are sorted and deduplicated by (line, column, code) as 'TS<code> <line> <column>'.",
+  "notes": "Checker differential corpus metadata. Diagnostic lines are sorted and deduplicated by (line, column, code) as 'TS<code> <line> <column>'.",
   "type_tags": {
     "1": "number",
     "2": "string",
@@ -11,7 +11,9 @@
     "8": "unknown",
     "9": "null",
     "10": "object",
-    "11": "array"
+    "11": "array",
+    "12": "union",
+    "13": "type parameter"
   },
   "valid": {
     "annotations_and_inference.ts": {
@@ -59,6 +61,22 @@
       "allow_empty_rows": true,
       "note": "trivia only, zero declarations",
       "expected_rows": []
+    },
+    "combined_observations.ts": {
+      "suite": "combined",
+      "note": "generic parameter and return, instantiated interface and alias, optional union read, and inferred locals after undefined and typeof guards",
+      "expected_rows": [
+        [263, 94, 99, 13],
+        [170, 103, 106, 13],
+        [263, 138, 143, 2],
+        [170, 144, 147, 10],
+        [261, 182, 188, 12],
+        [261, 303, 309, 1],
+        [261, 367, 373, 2],
+        [261, 408, 417, 10],
+        [261, 442, 451, 1],
+        [261, 469, 476, 2]
+      ]
     },
     "crlf_valid.ts": {
       "note": "CRLF line endings with typed/inferred declarations and function call",
@@ -158,6 +176,11 @@
     "calls_arity_and_types.errors.ts": {
       "tsc_diags": ["TS2345 1 23", "TS2554 2 28", "TS2554 5 12", "TS2345 6 17", "TS2345 7 23", "TS2554 8 29"],
       "note": "argument type and count mistakes including forward calls"
+    },
+    "combined_observations.errors.ts": {
+      "suite": "combined",
+      "tsc_diags": ["TS2322 4 7", "TS2322 5 31", "TS2345 6 31", "TS2322 10 11", "TS2322 14 5"],
+      "note": "wrong union arm, wrong generic optional member, wrong explicit generic argument, incompatible narrowed local, and unguarded optional read"
     },
     "crlf_errors.errors.ts": {
       "tsc_diags": ["TS2322 2 7", "TS2365 3 16", "TS2322 4 38", "TS2345 5 24", "TS2304 6 16"],
