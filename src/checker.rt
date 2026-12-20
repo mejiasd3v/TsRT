@@ -85,7 +85,8 @@ const TY_LABEL_OBJECT: u32 = 22;
 const TY_LABEL_FUNCTION: u32 = 23;
 const TY_LABEL_SYMBOL: u32 = 24;
 const TY_LABEL_BIGINT: u32 = 25;
-const TY_STRUCT_BASE: u32 = 26;
+const TY_PRIMITIVE_TO_STRING: u32 = 26;
+const TY_STRUCT_BASE: u32 = 27;
 
 const STRUCT_OBJECT: u8 = 0;
 const STRUCT_ARRAY: u8 = 1;
@@ -706,6 +707,9 @@ impl CheckedProgram {
         }
         if is_typeof_label(ty) {
             return TAG_STRING;
+        }
+        if ty == TY_PRIMITIVE_TO_STRING {
+            return TAG_CALLABLE;
         }
         if ty >= TY_STRUCT_BASE {
             let idx = (ty - TY_STRUCT_BASE) as usize;
@@ -1442,9 +1446,8 @@ impl<'a> Checker<'a> {
             let mut i = start;
             while i < end {
                 let arm = self.type_list[i];
-                if self.is_type_parameter(arm) || self.guard_arm_matches(arm, target, loose, typeof_test) {
-                    self.push_union_arm(arm);
-                }
+                let narrowed = self.narrow_guard_arm(arm, target, loose, typeof_test);
+                self.push_union_arm(narrowed);
                 i += 1;
             }
             if self.union_scratch.len() == scratch {
@@ -1464,13 +1467,37 @@ impl<'a> Checker<'a> {
         if self.guard_arm_matches(ty, target, loose, typeof_test) {
             (ty, TY_NEVER)
         } else {
-            (TY_NEVER, ty)
+            (self.narrow_guard_arm(ty, target, loose, typeof_test), ty)
         }
     }
 
-    fn guard_value_type(&mut self, key: FlowKey) -> Option<u32> {
+    fn narrow_guard_arm(&mut self, arm: u32, target: u32, loose: bool, typeof_test: bool) -> u32 {
+        if self.is_type_parameter(arm) || self.guard_arm_matches(arm, target, loose, typeof_test) {
+            return arm;
+        }
+        if typeof_test && (target == TY_STRING || target == TY_NUMBER || target == TY_BOOLEAN)
+            && self.is_struct_object(arm) && self.is_assignable(arm, target)
+        {
+            return target;
+        }
+        TY_NEVER
+    }
+
+    fn guard_value_type(&mut self, key: FlowKey, pos: u32) -> Option<u32> {
         let declared = self.sym_types[key.symbol as usize];
-        let ty = self.flow_type(FlowKey { symbol: key.symbol, property: NONE }, declared);
+        let root = FlowKey { symbol: key.symbol, property: NONE };
+        let fact = self.flow_fact_index(root, self.flow_floor);
+        let ty = if fact != NONE {
+            self.flow_facts[fact as usize].ty
+        } else {
+            let sym = &self.bound.symbols[key.symbol as usize];
+            let uninit = (self.sym_flags_ext[key.symbol as usize] & EXT_UNINIT) != 0;
+            if (uninit || pos < sym.name_start) && self.is_same_function_scope(self.current_scope, sym.scope_id) {
+                self.union_of(declared, TY_UNDEFINED)
+            } else {
+                declared
+            }
+        };
         if key.property == NONE {
             return Some(ty);
         }
@@ -1507,11 +1534,12 @@ impl<'a> Checker<'a> {
                 || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16)
         {
             let key = self.flow_key(expr)?;
-            let ty = self.guard_value_type(key)?;
+            let pos = self.ast.first_token_start(expr);
+            let ty = self.guard_value_type(key, pos)?;
             let value_ty = self.intern_literal(value).ok()?;
             if key.property != NONE {
                 let base = FlowKey { symbol: key.symbol, property: NONE };
-                let root_ty = self.guard_value_type(base)?;
+                let root_ty = self.guard_value_type(base, pos)?;
                 if let Some((start, end)) = self.union_range(root_ty) {
                     let name = self.node_bytes(key.property);
                     let hash = hash_bytes(name);
@@ -1558,7 +1586,7 @@ impl<'a> Checker<'a> {
             return None;
         };
         let key = self.flow_key(if typeof_test { left.first_child } else { expr })?;
-        let ty = self.guard_value_type(key)?;
+        let ty = self.guard_value_type(key, self.ast.first_token_start(expr))?;
         let (when_true, when_false) = self.partition_guard(ty, target, loose, typeof_test);
         Some(Guard { key, when_true, when_false })
     }
@@ -1841,6 +1869,16 @@ impl<'a> Checker<'a> {
 
     #[inline]
     fn callable_type(&self, ty: u32) -> Option<StructType> {
+        if ty == TY_PRIMITIVE_TO_STRING {
+            return Some(StructType {
+                kind: STRUCT_CALLABLE,
+                prop_start: 0,
+                prop_count: 0,
+                table_offset: 0,
+                table_mask: METHOD_CALLABLE,
+                type_sym_id: TY_STRING,
+            });
+        }
         if ty >= TY_STRUCT_BASE {
             let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             if slot.kind == STRUCT_CALLABLE {
@@ -2277,6 +2315,12 @@ impl<'a> Checker<'a> {
         if name == b"length" && (self.literal_base(ty) == TY_STRING || ty == TY_EMPTY_ARRAY || self.is_struct_array(ty)) {
             return Some((TY_NUMBER, false));
         }
+        if name == b"toString" {
+            let base = self.literal_base(ty);
+            if base == TY_STRING || base == TY_NUMBER || base == TY_BOOLEAN {
+                return Some((TY_PRIMITIVE_TO_STRING, false));
+            }
+        }
         None
     }
 
@@ -2570,7 +2614,10 @@ impl<'a> Checker<'a> {
                 // `{}` accepts any non-nullish value.
                 return source != TY_NULL && source != TY_UNDEFINED && source != TY_VOID;
             }
-            if self.literal_base(source) < TY_STRUCT_BASE && source != TY_EMPTY_ARRAY {
+            let base = self.literal_base(source);
+            if base < TY_STRUCT_BASE && source != TY_EMPTY_ARRAY
+                && base != TY_STRING && base != TY_NUMBER && base != TY_BOOLEAN
+            {
                 return false;
             }
             self.coinductive_pairs.push((target, source));
@@ -4291,7 +4338,7 @@ impl<'a> Checker<'a> {
         false
     }
 
-    fn check_var_used_before_decl(&mut self, sym_id: u32, ty: u32, pos: u32, check_uninit: bool) {
+    fn check_var_used_before_decl(&mut self, sym_id: u32, ty: u32, pos: u32, check_uninit: bool) -> bool {
         let sym = &self.bound.symbols[sym_id as usize];
         let ext = self.sym_flags_ext[sym_id as usize];
         let same_fn = self.is_same_function_scope(self.current_scope, sym.scope_id);
@@ -4300,7 +4347,7 @@ impl<'a> Checker<'a> {
             self.error_at(pos, DIAG_BLOCK_SCOPED_USED_BEFORE_DECL);
         }
         if !same_fn || (!check_uninit && !used_before_decl) {
-            return;
+            return false;
         }
         let needs_assigned = ty != TY_ANY
             && !self.includes_type(ty, TY_UNDEFINED)
@@ -4310,8 +4357,29 @@ impl<'a> Checker<'a> {
         if needs_assigned
             && (((ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) == 0) || used_before_decl)
         {
+            let key = FlowKey { symbol: sym_id, property: NONE };
+            let fact = self.flow_fact_index(key, self.flow_floor);
+            if fact != NONE && !self.includes_type(self.flow_facts[fact as usize].ty, TY_UNDEFINED) {
+                return false;
+            }
             self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
+            return true;
         }
+        false
+    }
+
+    fn read_variable_value(&mut self, sym_id: u32, pos: u32, for_call: bool) -> Result<u32, CheckError> {
+        let declared = self.resolve_variable_symbol(sym_id)?;
+        let ext = self.sym_flags_ext[sym_id as usize];
+        if self.check_var_used_before_decl(sym_id, declared, pos, !for_call) {
+            // After TS2454, TypeScript uses the declared type for the rest of the expression.
+            return Ok(declared);
+        }
+        if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
+            return Ok(TY_UNDEFINED);
+        }
+        let key = FlowKey { symbol: sym_id, property: NONE };
+        Ok(self.flow_type(key, declared))
     }
 
     fn resolve_identifier(&mut self, name_bytes: &[u8], pos: u32, for_call: bool) -> Result<(u32, u32), CheckError> {
@@ -4321,14 +4389,7 @@ impl<'a> Checker<'a> {
                 if (flags & SYMBOL_FUNCTION) != 0 {
                     return Ok((TY_FUNCTION, sym_id));
                 }
-                let ty = self.resolve_variable_symbol(sym_id)?;
-                let ext = self.sym_flags_ext[sym_id as usize];
-                self.check_var_used_before_decl(sym_id, ty, pos, !for_call);
-                if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
-                    return Ok((TY_UNDEFINED, sym_id));
-                }
-                let key = FlowKey { symbol: sym_id, property: NONE };
-                return Ok((self.flow_type(key, ty), sym_id));
+                return Ok((self.read_variable_value(sym_id, pos, for_call)?, sym_id));
             }
             if self
                 .bound
@@ -5171,14 +5232,7 @@ impl<'a> Checker<'a> {
                 if (flags & SYMBOL_FUNCTION) != 0 {
                     return self.function_value(sym_id);
                 }
-                let ty = self.resolve_variable_symbol(sym_id)?;
-                let ext = self.sym_flags_ext[sym_id as usize];
-                self.check_var_used_before_decl(sym_id, ty, pos, true);
-                if (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
-                    return Ok(TY_UNDEFINED);
-                }
-                let key = FlowKey { symbol: sym_id, property: NONE };
-                return Ok(self.flow_type(key, ty));
+                return self.read_variable_value(sym_id, pos, false);
             }
             if self
                 .bound
