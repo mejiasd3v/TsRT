@@ -477,6 +477,291 @@ pub struct ScanError {
     pub reason: &'static str,
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_NOT_HI: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+const SWAR_ADD_0A: u64 = 0x7676_7676_7676_7676; // 0x80 - 0x0A
+const SWAR_ADD_0E: u64 = 0x7272_7272_7272_7272; // 0x80 - 0x0E
+const SWAR_LF: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+const SWAR_CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+const SWAR_STAR: u64 = 0x2A2A_2A2A_2A2A_2A2A;
+const SWAR_SLASH: u64 = 0x2F2F_2F2F_2F2F_2F2F;
+const SWAR_E2: u64 = 0xE2E2_E2E2_E2E2_E2E2;
+
+#[inline(always)]
+fn swar_eq_mask(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+// Non-zero high bit in every byte in 0x0A..=0x0D (covers \n=0x0A, \r=0x0D)
+// or >= 0x80 (covers U+2028/U+2029 lead byte 0xE2).
+// Masking bit 7 prevents any cross-byte carry (max byte sum: 0x7F + 0x76 = 0xF5),
+// and skips tabs (0x09) and all other ASCII bytes without false positives.
+#[inline(always)]
+fn swar_line_hit(w: u64) -> u64 {
+    let lo = w & SWAR_NOT_HI;
+    let ge_0a = lo.wrapping_add(SWAR_ADD_0A);
+    let ge_0e = lo.wrapping_add(SWAR_ADD_0E);
+    ((ge_0a & !ge_0e) | w) & SWAR_HI
+}
+
+// Non-zero high bit at offsets 0..=6 where `*/` starts inside `w`, given `star = swar_eq_mask(w, SWAR_STAR)`.
+// Only computes the slash mask when a `*` is actually present in `w`.
+#[inline(always)]
+fn swar_star_slash_from_star(w: u64, star: u64) -> u64 {
+    star & (swar_eq_mask(w, SWAR_SLASH) >> 8)
+}
+
+// Exact SWAR fallback for comments containing non-ASCII UTF-8 bytes so we only
+// stop on '\n', '\r', or 0xE2 (the lead byte of U+2028/U+2029).
+#[inline(never)]
+fn find_line_comment_end_utf8(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut pos = start;
+    if len >= 8 {
+        let word_end = len - 8;
+        while pos <= word_end {
+            let w = read_u64_le(bytes, pos);
+            let hit = swar_eq_mask(w, SWAR_LF)
+                | swar_eq_mask(w, SWAR_CR)
+                | swar_eq_mask(w, SWAR_E2);
+            if hit == 0 {
+                pos += 8;
+                continue;
+            }
+            pos += (hit.trailing_zeros() >> 3) as usize;
+            if bytes[pos] != 0xE2 || is_line_separator_utf8(bytes, pos) {
+                return pos;
+            }
+            pos += 1;
+        }
+    }
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'\n' || b == b'\r' || is_line_separator_utf8(bytes, pos) {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+// Scans past a `//` line comment body starting after `//`.
+// Returns the index of the terminating line break (`\n`, `\r`, or U+2028/U+2029)
+// or `bytes.len()` at EOF.
+#[inline(always)]
+fn find_line_comment_end(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut pos = start;
+    if len >= 8 {
+        let word_end = len - 8;
+        if len >= 16 {
+            let unroll_end = len - 16;
+            while pos <= unroll_end {
+                let mut hit = swar_line_hit(read_u64_le(bytes, pos));
+                if hit == 0 {
+                    hit = swar_line_hit(read_u64_le(bytes, pos + 8));
+                    if hit == 0 {
+                        pos += 16;
+                        continue;
+                    }
+                    pos += 8;
+                }
+                pos += (hit.trailing_zeros() >> 3) as usize;
+                let b = bytes[pos];
+                if b == b'\n' || b == b'\r' || (b == 0xE2 && is_line_separator_utf8(bytes, pos)) {
+                    return pos;
+                }
+                if b >= 0x80 {
+                    return find_line_comment_end_utf8(bytes, pos + 1);
+                }
+                pos += 1;
+            }
+        }
+        while pos <= word_end {
+            let hit = swar_line_hit(read_u64_le(bytes, pos));
+            if hit == 0 {
+                pos += 8;
+                continue;
+            }
+            pos += (hit.trailing_zeros() >> 3) as usize;
+            let b = bytes[pos];
+            if b == b'\n' || b == b'\r' || (b == 0xE2 && is_line_separator_utf8(bytes, pos)) {
+                return pos;
+            }
+            if b >= 0x80 {
+                return find_line_comment_end_utf8(bytes, pos + 1);
+            }
+            pos += 1;
+        }
+    }
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'\n' || b == b'\r' || is_line_separator_utf8(bytes, pos) {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+// Scans for `*/` once a newline has already been seen (line breaks are idempotent).
+// Returns `(end_pos, closed)`.
+#[inline(always)]
+fn find_block_close(bytes: &[u8], start: usize) -> (usize, bool) {
+    let len = bytes.len();
+    let mut pos = start;
+    if len >= 8 {
+        let word_end = len - 8;
+        if len >= 16 {
+            let unroll_end = len - 16;
+            while pos <= unroll_end {
+                let w0 = read_u64_le(bytes, pos);
+                let mut star = swar_eq_mask(w0, SWAR_STAR);
+                let mut w = w0;
+                if star == 0 {
+                    let w1 = read_u64_le(bytes, pos + 8);
+                    star = swar_eq_mask(w1, SWAR_STAR);
+                    if star == 0 {
+                        pos += 16;
+                        continue;
+                    }
+                    pos += 8;
+                    w = w1;
+                }
+                let pairs = swar_star_slash_from_star(w, star);
+                if pairs != 0 {
+                    return (pos + (pairs.trailing_zeros() >> 3) as usize + 2, true);
+                }
+                if (w >> 56) == (b'*' as u64) && pos + 8 < len && bytes[pos + 8] == b'/' {
+                    return (pos + 9, true);
+                }
+                pos += 8;
+            }
+        }
+        while pos <= word_end {
+            let w = read_u64_le(bytes, pos);
+            let star = swar_eq_mask(w, SWAR_STAR);
+            if star == 0 {
+                pos += 8;
+                continue;
+            }
+            let pairs = swar_star_slash_from_star(w, star);
+            if pairs != 0 {
+                return (pos + (pairs.trailing_zeros() >> 3) as usize + 2, true);
+            }
+            if (w >> 56) == (b'*' as u64) && pos + 8 < len && bytes[pos + 8] == b'/' {
+                return (pos + 9, true);
+            }
+            pos += 8;
+        }
+    }
+    while pos < len {
+        if bytes[pos] == b'*' && pos + 1 < len && bytes[pos + 1] == b'/' {
+            return (pos + 2, true);
+        }
+        pos += 1;
+    }
+    (pos, false)
+}
+
+// Scans a `/* ... */` block comment body starting after `/*`.
+// When `use_utf8` is true, uses exact `LF|CR|0xE2` matching so non-ASCII
+// bytes do not cause repeated exits from the word loop.
+// Returns `(end_pos, closed, saw_newline)`.
+#[inline(always)]
+fn scan_block_comment_body(
+    bytes: &[u8],
+    start: usize,
+    saw_nl: bool,
+    use_utf8: bool,
+) -> (usize, bool, bool) {
+    if saw_nl {
+        let (end, closed) = find_block_close(bytes, start);
+        return (end, closed, true);
+    }
+    let len = bytes.len();
+    // Fast direct close for tiny inline block comments (`/**/`, `/*x*/`).
+    if !use_utf8 && start + 1 < len {
+        let b0 = bytes[start];
+        let b1 = bytes[start + 1];
+        if b0 == b'*' && b1 == b'/' {
+            return (start + 2, true, false);
+        }
+        if b0 != b'\n'
+            && b0 != b'\r'
+            && b0 != 0xE2
+            && b1 == b'*'
+            && start + 2 < len
+            && bytes[start + 2] == b'/'
+        {
+            return (start + 3, true, false);
+        }
+    }
+    let mut pos = start;
+    if len >= 8 {
+        let word_end = len - 8;
+        while pos <= word_end {
+            let w = read_u64_le(bytes, pos);
+            let mut hit = if use_utf8 {
+                swar_eq_mask(w, SWAR_LF) | swar_eq_mask(w, SWAR_CR) | swar_eq_mask(w, SWAR_E2)
+            } else {
+                swar_line_hit(w)
+            };
+            let star = swar_eq_mask(w, SWAR_STAR);
+            if star != 0 {
+                hit |= swar_star_slash_from_star(w, star);
+            }
+            if hit == 0 {
+                if star != 0 && (w >> 56) == (b'*' as u64) && pos + 8 < len && bytes[pos + 8] == b'/' {
+                    return (pos + 9, true, false);
+                }
+                pos += 8;
+                continue;
+            }
+            pos += (hit.trailing_zeros() >> 3) as usize;
+            let b = bytes[pos];
+            if b == b'*' {
+                return (pos + 2, true, false);
+            }
+            if b == b'\n' || b == b'\r' {
+                let (end, closed) = find_block_close(bytes, pos + 1);
+                return (end, closed, true);
+            }
+            if b == 0xE2 && is_line_separator_utf8(bytes, pos) {
+                let (end, closed) = find_block_close(bytes, pos + 3);
+                return (end, closed, true);
+            }
+            if !use_utf8 && b >= 0x80 {
+                return scan_block_comment_utf8(bytes, pos + 1);
+            }
+            pos += 1;
+        }
+    }
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'*' && pos + 1 < len && bytes[pos + 1] == b'/' {
+            return (pos + 2, true, false);
+        }
+        if b == b'\n' || b == b'\r' {
+            let (end, closed) = find_block_close(bytes, pos + 1);
+            return (end, closed, true);
+        }
+        if is_line_separator_utf8(bytes, pos) {
+            let (end, closed) = find_block_close(bytes, pos + 3);
+            return (end, closed, true);
+        }
+        pos += 1;
+    }
+    (pos, false, false)
+}
+
+#[inline(never)]
+fn scan_block_comment_utf8(bytes: &[u8], start: usize) -> (usize, bool, bool) {
+    scan_block_comment_body(bytes, start, false, true)
+}
+
 #[inline(always)]
 fn read_u32_le(bytes: &[u8], i: usize) -> u32 {
     (bytes[i] as u32)
@@ -1120,53 +1405,65 @@ impl<'a> Scanner<'a> {
     // Returns true if a comment was consumed (caller should continue trivia loop).
     #[inline(never)]
     fn scan_slash_trivia(&mut self) -> bool {
-        let start = self.pos;
-        if self.has_byte_at(1, b'/') {
-            let mut pos = start + 2;
-            let bytes = self.bytes;
-            let len = bytes.len();
-            while pos < len {
-                let b = bytes[pos];
-                if b == b'\n' || b == b'\r' || is_line_separator_utf8(bytes, pos) {
-                    break;
-                }
-                pos += 1;
-            }
-            self.pos = pos;
-            return true;
+        let mut cur = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        if cur + 1 >= len {
+            return false;
         }
-        if self.has_byte_at(1, b'*') {
-            let mut pos = start + 2;
-            let bytes = self.bytes;
-            let len = bytes.len();
-            let mut closed = false;
+        let first = bytes[cur + 1];
+        if first != b'/' && first != b'*' {
+            return false;
+        }
+        let mut flags = self.token_flags;
+        loop {
+            let next = bytes[cur + 1];
+            let mut pos = if next == b'/' {
+                find_line_comment_end(bytes, cur + 2)
+            } else {
+                let (end, closed, saw_nl) = scan_block_comment_body(
+                    bytes,
+                    cur + 2,
+                    (flags & FLAG_PRECEDING_LINE_BREAK) != 0,
+                    false,
+                );
+                if saw_nl {
+                    flags |= FLAG_PRECEDING_LINE_BREAK;
+                }
+                if !closed {
+                    self.token_flags = flags | FLAG_UNTERMINATED;
+                    self.set_error(cur, "unterminated comment");
+                    return true;
+                }
+                end
+            };
+            // Consume immediately following line breaks and keep looping if
+            // another comment starts right away (avoids bouncing through scan()).
             while pos < len {
                 let b = bytes[pos];
-                if b == b'*' && pos + 1 < len && bytes[pos + 1] == b'/' {
-                    pos += 2;
-                    closed = true;
-                    break;
-                }
                 if b == b'\n' || b == b'\r' {
-                    self.token_flags |= FLAG_PRECEDING_LINE_BREAK;
+                    flags |= FLAG_PRECEDING_LINE_BREAK;
                     pos += 1;
                     continue;
                 }
-                if is_line_separator_utf8(bytes, pos) {
-                    self.token_flags |= FLAG_PRECEDING_LINE_BREAK;
+                if b == 0xE2 && is_line_separator_utf8(bytes, pos) {
+                    flags |= FLAG_PRECEDING_LINE_BREAK;
                     pos += 3;
                     continue;
                 }
-                pos += 1;
+                break;
+            }
+            if pos + 1 < len && bytes[pos] == b'/' {
+                let nb = bytes[pos + 1];
+                if nb == b'/' || nb == b'*' {
+                    cur = pos;
+                    continue;
+                }
             }
             self.pos = pos;
-            if !closed {
-                self.token_flags |= FLAG_UNTERMINATED;
-                self.set_error(start, "unterminated comment");
-            }
+            self.token_flags = flags;
             return true;
         }
-        false
     }
 
     #[inline(never)]
