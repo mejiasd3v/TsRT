@@ -95,7 +95,14 @@ VALID_SCOPE_KINDS = frozenset((KIND_SOURCE_FILE, KIND_FUNCTION_DECLARATION, KIND
 SYM_FUNCTION_SCOPED_VAR = 1 << 0
 SYM_BLOCK_SCOPED_VAR = 1 << 1
 SYM_FUNCTION = 1 << 4
-VALID_SYMBOL_FLAGS = frozenset((SYM_FUNCTION_SCOPED_VAR, SYM_BLOCK_SCOPED_VAR, SYM_FUNCTION))
+SYM_INTERFACE = 1 << 6
+SYM_TYPE_ALIAS = 1 << 19
+TYPE_ONLY_FLAGS_MASK = SYM_INTERFACE | SYM_TYPE_ALIAS
+VALID_TYPE_ONLY_FLAGS = frozenset((0, SYM_INTERFACE, SYM_TYPE_ALIAS))
+VALID_VALUE_FLAGS = frozenset((SYM_FUNCTION_SCOPED_VAR, SYM_BLOCK_SCOPED_VAR, SYM_FUNCTION))
+VALID_SYMBOL_FLAGS = frozenset(
+    v | t for v in VALID_VALUE_FLAGS for t in VALID_TYPE_ONLY_FLAGS
+)
 
 BIND_DIAG_RE = re.compile(r"^TS([0-9]+) ([0-9]+) ([0-9]+)$")
 BIND_NS_RE = re.compile(rb"^bind_ns ([1-9][0-9]*)\n$")
@@ -221,17 +228,19 @@ def parse_bind_dump(
             raise ValueError(
                 f"bind dump line {lineno}: name span {name_pos}..{name_end} outside scope {scope_pos}..{scope_end}"
             )
-        if symbol_flags not in VALID_SYMBOL_FLAGS:
+        type_flags = symbol_flags & TYPE_ONLY_FLAGS_MASK
+        value_flags = symbol_flags & ~TYPE_ONLY_FLAGS_MASK
+        if symbol_flags not in VALID_SYMBOL_FLAGS or type_flags not in VALID_TYPE_ONLY_FLAGS:
             raise ValueError(f"bind dump line {lineno}: unexpected symbol_flags {symbol_flags}")
-        if decl_kind == KIND_FUNCTION_DECLARATION and symbol_flags != SYM_FUNCTION:
+        if decl_kind == KIND_FUNCTION_DECLARATION and value_flags != SYM_FUNCTION:
             raise ValueError(
-                f"bind dump line {lineno}: FunctionDeclaration expected flags={SYM_FUNCTION}, got {symbol_flags}"
+                f"bind dump line {lineno}: FunctionDeclaration expected value flags={SYM_FUNCTION}, got {symbol_flags}"
             )
-        if decl_kind == KIND_PARAMETER and symbol_flags != SYM_FUNCTION_SCOPED_VAR:
+        if decl_kind == KIND_PARAMETER and value_flags != SYM_FUNCTION_SCOPED_VAR:
             raise ValueError(
-                f"bind dump line {lineno}: Parameter expected flags={SYM_FUNCTION_SCOPED_VAR}, got {symbol_flags}"
+                f"bind dump line {lineno}: Parameter expected value flags={SYM_FUNCTION_SCOPED_VAR}, got {symbol_flags}"
             )
-        if decl_kind == KIND_VARIABLE_DECLARATION and symbol_flags not in (
+        if decl_kind == KIND_VARIABLE_DECLARATION and value_flags not in (
             SYM_FUNCTION_SCOPED_VAR,
             SYM_BLOCK_SCOPED_VAR,
         ):
@@ -267,16 +276,41 @@ def parse_bind_dump(
                     f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
                     f"inconsistent symbol_flags {sorted(flags_set)}"
                 )
-            if first_set != {expected_first}:
-                raise ValueError(
-                    f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
-                    f"first_name_pos {sorted(first_set)} != {expected_first}"
-                )
-            if count_set != {expected_count}:
-                raise ValueError(
-                    f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
-                    f"declaration_count {sorted(count_set)} != {expected_count}"
-                )
+            merged_type_flags = next(iter(flags_set)) & TYPE_ONLY_FLAGS_MASK
+            if merged_type_flags == 0:
+                if first_set != {expected_first}:
+                    raise ValueError(
+                        f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
+                        f"first_name_pos {sorted(first_set)} != {expected_first}"
+                    )
+                if count_set != {expected_count}:
+                    raise ValueError(
+                        f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
+                        f"declaration_count {sorted(count_set)} != {expected_count}"
+                    )
+            else:
+                if len(first_set) != 1:
+                    raise ValueError(
+                        f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
+                        f"inconsistent first_name_pos {sorted(first_set)}"
+                    )
+                first_pos = next(iter(first_set))
+                if first_pos < scope_pos or first_pos > scope_end or first_pos > expected_first:
+                    raise ValueError(
+                        f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
+                        f"first_name_pos {first_pos} out of valid range [{scope_pos}..{expected_first}]"
+                    )
+                if len(count_set) != 1:
+                    raise ValueError(
+                        f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
+                        f"inconsistent declaration_count {sorted(count_set)}"
+                    )
+                decl_count_val = next(iter(count_set))
+                if decl_count_val <= expected_count:
+                    raise ValueError(
+                        f"merged group {ident!r} in scope {scope_kind}@{scope_pos}..{scope_end}: "
+                        f"type-merged declaration_count {decl_count_val} must exceed printed value count {expected_count}"
+                    )
 
     return rows
 
@@ -1447,6 +1481,60 @@ def run_self_test() -> int:
         except ValueError:
             pass
     assert parse_bind_dump(b"", b"", allow_empty=True) == []
+
+    # 2b. Legitimate value+type merged rows (both declaration orders) and invalid combos.
+    valid_type_merges = [
+        # const then type
+        (b"const x = 1;\ntype x = number;\n", b"261 5 7 307 0 30 524290 5 2\n"),
+        # type then const (first_name_pos precedes printed value row)
+        (b"type x = number;\nconst x = 1;\n", b"261 22 24 307 0 30 524290 4 2\n"),
+        # var then interface
+        (b"var x = 1;\ninterface x { a: number; }\n", b"261 3 5 307 0 38 65 3 2\n"),
+        # interface then var
+        (b"interface x { a: number; }\nvar x = 1;\n", b"261 30 32 307 0 38 65 9 2\n"),
+        # function then interface / interface then function
+        (b"function f() { return 1; }\ninterface f { a: number; }\n", b"263 8 10 307 0 54 80 8 2\n"),
+        (b"interface f { a: number; }\nfunction f() { return 1; }\n", b"263 35 37 307 0 54 80 35 2\n"),
+        # function then type / type then function
+        (b"function f() { return 1; }\ntype f = number;\n", b"263 8 10 307 0 44 524304 8 2\n"),
+        (b"type f = number;\nfunction f() { return 1; }\n", b"263 25 27 307 0 44 524304 25 2\n"),
+        # parameter merged with local type or interface
+        (b"function f(x: number) { type x = string; }\n", b"263 8 10 307 0 43 16 8 1\n170 11 12 263 0 42 524289 11 2\n"),
+        (b"function f(x: number) { var x = 1; interface x { a: number; } }\n", b"263 8 10 307 0 64 16 8 1\n170 11 12 263 0 63 65 11 3\n261 27 29 263 0 63 65 11 3\n"),
+        # merged var + interface (count 3 > 2 printed rows)
+        (b"var x = 1;\nvar x = 2;\ninterface x { a: number; }\n", b"261 3 5 307 0 49 65 3 3\n261 14 16 307 0 49 65 3 3\n"),
+    ]
+    for merge_src, merge_dump in valid_type_merges:
+        parse_bind_dump(merge_dump, merge_src)
+
+    bad_type_merges = [
+        # TypeAlias | Interface together (bogus combined type flags)
+        (b"const x = 1;\ntype x = number;\n", b"261 5 7 307 0 30 524354 5 2\n"),
+        # Interface or TypeAlias without value bit
+        (b"const x = 1;\ntype x = number;\n", b"261 5 7 307 0 30 64 5 2\n"),
+        (b"const x = 1;\ntype x = number;\n", b"261 5 7 307 0 30 524288 5 2\n"),
+        # Wrong value flag for declaration kind + valid type flag
+        (b"function f() { return 1; }\ntype f = number;\n", b"263 8 10 307 0 44 524290 8 2\n"),
+        (b"function f(x: number) { type x = string; }\n", b"263 8 10 307 0 43 16 8 1\n170 11 12 263 0 42 524290 11 2\n"),
+        # Unknown extra bit
+        (b"const x = 1;\ntype x = number;\n", b"261 5 7 307 0 30 1572866 5 2\n"),
+        # Incorrect count: type-merged symbol claims only printed count (1 instead of 2)
+        (b"const x = 1;\ntype x = number;\n", b"261 5 7 307 0 30 524290 5 1\n"),
+        # Incorrect count on 2 printed var rows + interface (claims 2 instead of 3)
+        (b"var x = 1;\nvar x = 2;\ninterface x { a: number; }\n", b"261 3 5 307 0 49 65 3 2\n261 14 16 307 0 49 65 3 2\n"),
+        # first_name_pos after first printed value row
+        (b"const x = 1;\ntype x = number;\n", b"261 5 7 307 0 30 524290 10 2\n"),
+        # first_name_pos outside scope
+        (b"function f(x: number) { type x = string; }\n", b"263 8 10 307 0 43 16 8 1\n170 11 12 263 5 42 524289 2 2\n"),
+        # Non-type-merged row cannot claim extra count
+        (b"const x = 1;\n", b"261 5 7 307 0 13 2 5 2\n"),
+    ]
+    for merge_src, merge_dump in bad_type_merges:
+        try:
+            parse_bind_dump(merge_dump, merge_src)
+            raise AssertionError(f"expected parse_bind_dump to reject {merge_dump!r}")
+        except ValueError:
+            pass
 
     # 3. Summary strict parser.
     assert parse_summary_strict(b"123 456\n") == (123, 456)
