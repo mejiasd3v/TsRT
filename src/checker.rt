@@ -7769,6 +7769,23 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn interface_declarations(&self, sym_id: u32) -> Vec<u32> {
+        let mut decls: Vec<u32> = Vec::with_capacity(2);
+        let first_decl = self.bound.symbols[sym_id as usize].first_decl;
+        if first_decl != NONE && self.ast.node(first_decl).kind == NODE_INTERFACE_DECLARATION {
+            decls.push(first_decl);
+        }
+        let mut link = self.bound.symbols[sym_id as usize].extra_head;
+        while link != NONE {
+            let d_id = self.bound.extra_decls[link as usize].node_id;
+            if self.ast.node(d_id).kind == NODE_INTERFACE_DECLARATION {
+                decls.push(d_id);
+            }
+            link = self.bound.extra_decls[link as usize].next;
+        }
+        decls
+    }
+
     fn collect_interface_props_from_ast(
         &mut self,
         sym_id: u32,
@@ -7791,20 +7808,7 @@ impl<'a> Checker<'a> {
         let symbol_scope = self.bound.symbols[sym_id as usize].scope_id;
         let save_scope = self.current_scope;
 
-        // Collect all merged interface declarations (usually 1).
-        let mut decls: Vec<u32> = Vec::with_capacity(2);
-        let first_decl = self.bound.symbols[sym_id as usize].first_decl;
-        if first_decl != NONE && self.ast.node(first_decl).kind == NODE_INTERFACE_DECLARATION {
-            decls.push(first_decl);
-        }
-        let mut link = self.bound.symbols[sym_id as usize].extra_head;
-        while link != NONE {
-            let d_id = self.bound.extra_decls[link as usize].node_id;
-            if self.ast.node(d_id).kind == NODE_INTERFACE_DECLARATION {
-                decls.push(d_id);
-            }
-            link = self.bound.extra_decls[link as usize].next;
-        }
+        let decls = self.interface_declarations(sym_id);
 
         // First validate member order and gather optional heritage clauses.
         let mut heritage_name_pos = 0u32;

@@ -26,7 +26,11 @@ impl<'a> Checker<'a> {
         let node = self.ast.node(name);
         let expression = node.first_child;
         let pos = node.data;
-        let key = self.check_expr(expression)?;
+        let key = if let Some(key) = self.read_unfinished_unique_key(expression)? {
+            key
+        } else {
+            self.check_expr(expression)?
+        };
         if !self.is_unique_symbol(key) {
             return Err(CheckError { pos, reason: "computed type member requires a declared unique symbol" });
         }
@@ -38,6 +42,97 @@ impl<'a> Checker<'a> {
             ty: TY_UNRESOLVED,
             decl_node: member | readonly | SYMBOL_PROP_NAME,
         })
+    }
+
+    // Building an ambient interface may resolve a prototype whose computed key
+    // names a property on that same, still unfinished interface.
+    fn read_unfinished_unique_key(&mut self, expression: u32) -> Result<Option<u32>, CheckError> {
+        let access = self.ast.node(expression);
+        if access.kind != NODE_PROPERTY_ACCESS_EXPRESSION
+            || self.ast.node(access.first_child).kind != Kind::Identifier as u16
+        {
+            return Ok(None);
+        }
+        let base = access.first_child;
+        let name = self.ast.node(base).next_sibling;
+        let Some(value) = self.bound.resolve_space(self.bytes, self.current_scope, self.node_bytes(base), SYMBOL_VALUE) else {
+            return Ok(None);
+        };
+        let info = &self.bound.symbols[value as usize];
+        if info.value_decl == NONE || self.ast.node(info.value_decl).kind != NODE_VARIABLE_DECLARATION
+            || self.sym_flags_ext[value as usize] & EXT_AMBIENT_VAR == 0
+        {
+            return Ok(None);
+        }
+        let (_, annotation, _) = split_var_decl(self.ast, info.value_decl);
+        if annotation == NONE || self.ast.node(annotation).kind != parser::NODE_TYPE_REFERENCE {
+            return Ok(None);
+        }
+        let type_name = self.ast.node(annotation).first_child;
+        if self.ast.node(type_name).kind != Kind::Identifier as u16 || self.ast.node(type_name).next_sibling != NONE {
+            return Ok(None);
+        }
+        let scope = self.bound.declaration_scope(info.value_decl, info.scope_id);
+        let Some(owner) = self.bound.resolve_type(self.bytes, scope, self.node_bytes(type_name)) else {
+            return Ok(None);
+        };
+        let incomplete = self.type_sym_types[owner as usize];
+        if self.bound.symbols[owner as usize].flags & SYMBOL_INTERFACE == 0
+            || !self.is_struct_object(incomplete)
+            || self.sym_flags_ext[owner as usize] & EXT_IFACE_FINALIZED != 0
+        {
+            return Ok(None);
+        }
+        let declared = self.sym_types[value as usize];
+        if declared != TY_UNRESOLVED && declared != incomplete {
+            return Ok(None);
+        }
+        let Some(member) = self.find_declared_unique_key(owner, self.node_bytes(name)) else {
+            return Ok(None);
+        };
+        // Apply ordinary identifier and flow checks even though the receiver
+        // does not yet have a searchable member table.
+        if self.check_expr(base)? != incomplete {
+            return Ok(None);
+        }
+        Ok(Some(self.intern_unique_symbol(member)))
+    }
+
+    fn find_declared_unique_key(&self, owner: u32, name: &[u8]) -> Option<u32> {
+        let mut canonical = None;
+        for declaration in self.interface_declarations(owner) {
+            let declaration_name = declaration_head(self.ast, declaration);
+            let mut member = self.ast.node(declaration_name).next_sibling;
+            if member != NONE && matches!(self.ast.node(member).kind, NODE_TYPE_PARAMETER | NODE_HERITAGE_CLAUSE) {
+                return None;
+            }
+            while member != NONE {
+                let node = self.ast.node(member);
+                if matches!(node.kind, NODE_PROPERTY_SIGNATURE | NODE_METHOD_SIGNATURE) {
+                    let identifier = self.member_name(member);
+                    let kind = self.ast.node(identifier).kind;
+                    let raw = self.node_bytes(identifier);
+                    let text = if kind == Kind::StringLiteral as u16 && raw.len() >= 2 {
+                        &raw[1..raw.len() - 1]
+                    } else {
+                        raw
+                    };
+                    if kind != parser::NODE_COMPUTED_PROPERTY_NAME && text == name {
+                        let (annotation, optional) = self.property_annotation(identifier);
+                        let readonly = identifier != node.first_child;
+                        if node.kind != NODE_PROPERTY_SIGNATURE || !readonly || optional != 0
+                            || annotation == NONE || !self.unique_annotation(annotation)
+                        {
+                            return None;
+                        }
+                        // The completed table uses the first matching declaration.
+                        canonical.get_or_insert(member);
+                    }
+                }
+                member = node.next_sibling;
+            }
+        }
+        canonical
     }
 
     pub(super) fn property_key<'b>(&self, property: ObjectProp, storage: &'b mut [u8; 16]) -> ObjectKey<'b>

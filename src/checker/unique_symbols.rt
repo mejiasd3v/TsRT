@@ -21,7 +21,7 @@ impl<'a> Checker<'a> {
             .is_some_and(|slot| slot.kind == STRUCT_UNIQUE_SYMBOL)
     }
 
-    fn intern_unique_symbol(&mut self, declaration: u32) -> u32 {
+    pub(super) fn intern_unique_symbol(&mut self, declaration: u32) -> u32 {
         let scratch = self.tuple_scratch.len();
         let hash = (declaration ^ u32::from(STRUCT_UNIQUE_SYMBOL)).wrapping_mul(0x9E3779B1);
         self.intern_type_list(STRUCT_UNIQUE_SYMBOL, scratch, scratch, hash, 0, declaration)
