@@ -527,6 +527,7 @@ pub struct ParamInfo {
 #[derive(Clone, Copy)]
 struct CheckedCallable {
     context: u32,
+    contextual_this: u32,
     ty: u32,
 }
 
@@ -1918,6 +1919,8 @@ struct Checker<'a> {
     class_receivers: Vec<(u32, u32)>,
     object_method_receivers: Vec<FunctionReceiver>,
     declared_function_receivers: Vec<u32>,
+    contextual_this_symbol: u32,
+    contextual_this_types: Vec<(u32, u32)>,
     params: Vec<ParamInfo>,
     args_buf: Vec<(u32, u32)>,
     diagnostics: Vec<CheckDiagnostic>,
@@ -2061,6 +2064,10 @@ impl<'a> Checker<'a> {
             class_receivers: Vec::new(),
             object_method_receivers: Vec::new(),
             declared_function_receivers: Vec::new(),
+            contextual_this_symbol: bound.resolve_type(source.as_bytes(), 0, b"ThisType")
+                .filter(|&symbol| bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE != 0)
+                .unwrap_or(NONE),
+            contextual_this_types: Vec::new(),
             params: Vec::with_capacity(fn_cap * 2),
             args_buf: Vec::with_capacity(16),
             diagnostics: Vec::new(),
@@ -3271,6 +3278,7 @@ impl<'a> Checker<'a> {
     }
 
     fn combine_intersection_properties(&mut self, slot: StructType, pos: u32) -> Result<u32, CheckError> {
+        let indexes = self.collect_intersection_indexes(slot, pos)?;
         let scratch = self.prop_scratch.len();
         let result = self.collect_intersection_properties(slot, pos, scratch);
         if let Err(error) = result {
@@ -3279,12 +3287,49 @@ impl<'a> Checker<'a> {
         }
         let view = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
         self.finalize_object_props(view, scratch);
+        self.store_indexes(view, indexes);
         Ok(view)
+    }
+
+    fn collect_intersection_indexes(&mut self, slot: StructType, pos: u32) -> Result<IndexSignatures, CheckError> {
+        let array = self.intersection_array(slot);
+        let first = slot.prop_start as usize;
+        let mut merged = NO_INDEXES;
+        for i in first..first + slot.prop_count as usize {
+            let part = self.type_list[i];
+            if !self.is_struct_object(part) {
+                continue;
+            }
+            for (kind, index) in self.indexes(part).into_iter().enumerate() {
+                if index.node == NONE {
+                    continue;
+                }
+                if let Some(array) = array {
+                    let element = self.array_elem_type(array);
+                    if kind != NUMBER_INDEX || !self.types_structurally_equal(element, index.ty)
+                        && !(index.readonly && self.is_predicate_subtype(index.ty, element))
+                    {
+                        return Err(CheckError { pos, reason: "intersection of index signatures" });
+                    }
+                    continue;
+                }
+                if slot.type_sym_id != NONE {
+                    return Err(CheckError { pos, reason: "intersection of index signatures" });
+                }
+                let existing = &mut merged[kind];
+                if existing.node == NONE {
+                    *existing = index;
+                } else {
+                    existing.ty = self.intersect_property_types(existing.ty, index.ty, pos)?;
+                    existing.readonly &= index.readonly;
+                }
+            }
+        }
+        Ok(merged)
     }
 
     fn collect_intersection_properties(&mut self, slot: StructType, pos: u32, scratch: usize) -> Result<(), CheckError> {
         let start = slot.prop_start as usize;
-        let array = self.intersection_array(slot);
         for i in start..start + slot.prop_count as usize {
             let part = self.type_list[i];
             if !self.is_struct_object(part) {
@@ -3293,17 +3338,6 @@ impl<'a> Checker<'a> {
             let object = self.struct_types[(part - TY_STRUCT_BASE) as usize];
             if object.table_offset == NONE {
                 return Err(CheckError { pos, reason: "recursive intersection object" });
-            }
-            let indexes = self.indexes(part);
-            let numeric = indexes[NUMBER_INDEX];
-            if indexes[STRING_INDEX].node != NONE || indexes[SYMBOL_INDEX].node != NONE || (numeric.node != NONE
-                && !array.is_some_and(|ty| {
-                    let element = self.array_elem_type(ty);
-                    self.types_structurally_equal(element, numeric.ty)
-                        || numeric.readonly && self.is_predicate_subtype(numeric.ty, element)
-                }))
-            {
-                return Err(CheckError { pos, reason: "intersection of index signatures" });
             }
             if object.prop_count as usize + self.prop_scratch.len() - scratch > MAX_INTERSECTION_PROPERTIES {
                 return Err(CheckError { pos, reason: "intersection property limit" });
@@ -4432,6 +4466,7 @@ impl<'a> Checker<'a> {
     }
 
     fn indexes(&self, ty: u32) -> IndexSignatures {
+        let ty = self.object_view(ty);
         if ty == NONE {
             return NO_INDEXES;
         }
@@ -6362,6 +6397,12 @@ impl<'a> Checker<'a> {
             }
             let scratch = self.prop_scratch.len();
             let mut changed = false;
+            let mut receiver = self.this_type_argument(ty);
+            if receiver != TY_UNRESOLVED {
+                let actual = self.substitute_type(receiver, start, pos, depth + 1)?;
+                changed |= actual != receiver;
+                receiver = actual;
+            }
             let mut i = 0u32;
             while i < slot.prop_count {
                 let mut p = self.props[(slot.prop_start + i) as usize];
@@ -6390,6 +6431,9 @@ impl<'a> Checker<'a> {
                 self.finalize_object_props(result, scratch);
                 self.store_indexes(result, indexes);
                 self.store_object_signatures(result, actual_signatures);
+                if receiver != TY_UNRESOLVED {
+                    self.contextual_this_types.push((result, receiver));
+                }
                 return Ok(result);
             }
             self.prop_scratch.truncate(scratch);
@@ -6479,7 +6523,17 @@ impl<'a> Checker<'a> {
             if incomplete_interface {
                 return Err(CheckError { pos, reason: "recursive generic interface specialization" });
             }
-            let result = self.substitute_type(template, start, pos, depth)?;
+            let mut result = self.substitute_type(template, start, pos, depth)?;
+            if symbol == self.contextual_this_symbol && self.bindings.len() == start + 1
+                && self.is_struct_object(result)
+            {
+                let ordinary = result;
+                result = self.alloc_struct_slot(STRUCT_OBJECT, symbol);
+                self.struct_types[(result - TY_STRUCT_BASE) as usize] = self.struct_types[(ordinary - TY_STRUCT_BASE) as usize];
+                self.store_indexes(result, self.indexes(ordinary));
+                self.store_object_signatures(result, self.object_signatures(ordinary));
+                self.contextual_this_types.push((result, self.bindings[start].argument));
+            }
             self.cache_instance(symbol, start, hash, result);
             result
         };
@@ -9693,17 +9747,17 @@ impl<'a> Checker<'a> {
     }
 
     fn check_callable_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
-        self.check_callable_body(id, context, None)
+        self.check_callable_body(id, context, None, TY_UNRESOLVED)
     }
 
     fn check_object_method(
-        &mut self, id: u32, context: u32, receiver: u32, inferred: bool,
+        &mut self, id: u32, context: u32, receiver: u32, inferred: bool, contextual_this: u32,
     ) -> Result<u32, CheckError> {
-        self.check_callable_body(id, context, Some((receiver, inferred)))
+        self.check_callable_body(id, context, Some((receiver, inferred)), contextual_this)
     }
 
     fn check_callable_body(
-        &mut self, id: u32, context: u32, object_receiver: Option<(u32, bool)>,
+        &mut self, id: u32, context: u32, object_receiver: Option<(u32, bool)>, contextual_this: u32,
     ) -> Result<u32, CheckError> {
         let pos = self.ast.node(id).data;
         let context = self.nullable_callable_context(context);
@@ -9711,7 +9765,9 @@ impl<'a> Checker<'a> {
             self.callable_cache.resize(self.ast.nodes.len(), None);
         }
         if let Some(checked) = self.callable_cache[id as usize] {
-            if checked.ty == TY_RESOLVING || (context != TY_UNRESOLVED && checked.context != context) {
+            if checked.ty == TY_RESOLVING || (context != TY_UNRESOLVED && checked.context != context)
+                || checked.contextual_this != contextual_this
+            {
                 return Err(CheckError { pos, reason: "recursive or repeated contextual callable expression" });
             }
             return Ok(checked.ty);
@@ -9744,7 +9800,7 @@ impl<'a> Checker<'a> {
             }
             signature = None;
         }
-        self.callable_cache[id as usize] = Some(CheckedCallable { context, ty: TY_RESOLVING });
+        self.callable_cache[id as usize] = Some(CheckedCallable { context, contextual_this, ty: TY_RESOLVING });
         self.inference_name_pos = NONE;
         self.callable_depth += 1;
         let scope = self.node_scope[id as usize];
@@ -9803,7 +9859,10 @@ impl<'a> Checker<'a> {
         } else {
             None
         };
-        if let Some((receiver, inferred)) = object_receiver {
+        let body_receiver = object_receiver.or_else(|| {
+            (contextual_this != TY_UNRESOLVED).then_some((contextual_this, false))
+        });
+        if let Some((receiver, inferred)) = body_receiver {
             let contextual_receiver = signature.map_or(TY_UNRESOLVED, |ty| self.signature_receiver(ty));
             let (ty, inferred) = if declared_receiver != TY_UNRESOLVED {
                 (declared_receiver, false)
@@ -9840,7 +9899,7 @@ impl<'a> Checker<'a> {
         } else {
             self.function_type(index)?
         };
-        self.callable_cache[id as usize] = Some(CheckedCallable { context, ty });
+        self.callable_cache[id as usize] = Some(CheckedCallable { context, contextual_this, ty });
         self.callable_depth -= 1;
         self.inference_name_pos = initializer_name;
         Ok(ty)
@@ -11339,8 +11398,44 @@ impl<'a> Checker<'a> {
         target
     }
 
+    fn this_type_argument(&self, ty: u32) -> u32 {
+        self.contextual_this_types.binary_search_by_key(&ty, |&(instance, _)| instance)
+            .map_or(TY_UNRESOLVED, |index| self.contextual_this_types[index].1)
+    }
+
+    fn object_literal_this_type(&self, context: u32, inherited: u32, pos: u32) -> Result<u32, CheckError> {
+        let direct = self.this_type_argument(context);
+        if direct != TY_UNRESOLVED {
+            return Ok(direct);
+        }
+        let mut contextual = TY_UNRESOLVED;
+        if !self.contextual_this_types.is_empty() {
+            if let Some(slot) = self.intersection(context) {
+                let first = slot.prop_start as usize;
+                for &part in &self.type_list[first..first + slot.prop_count as usize] {
+                    let receiver = self.this_type_argument(part);
+                    if receiver == TY_UNRESOLVED {
+                        continue;
+                    }
+                    if contextual != TY_UNRESOLVED && contextual != receiver {
+                        return Err(CheckError { pos, reason: "multiple contextual ThisType receivers" });
+                    }
+                    contextual = receiver;
+                }
+            }
+        }
+        Ok(if contextual == TY_UNRESOLVED { inherited } else { contextual })
+    }
+
     fn check_object_literal(&mut self, obj_id: u32, context: u32) -> Result<u32, CheckError> {
+        self.check_object_literal_with_receiver(obj_id, context, TY_UNRESOLVED)
+    }
+
+    fn check_object_literal_with_receiver(
+        &mut self, obj_id: u32, context: u32, inherited: u32,
+    ) -> Result<u32, CheckError> {
         let context = self.boolean_discriminant_context(obj_id, context);
+        let this_type = self.object_literal_this_type(context, inherited, self.ast.node(obj_id).data)?;
         let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
         let scratch_start = self.prop_scratch.len();
         let mut methods = Vec::new();
@@ -11372,7 +11467,11 @@ impl<'a> Checker<'a> {
                 };
                 let inner = unwrap_parens(self.ast, init_id);
                 let kind = self.ast.node(inner).kind;
-                let result = if expected != TY_UNRESOLVED && is_callable_expression(kind) {
+                let result = if this_type != TY_UNRESOLVED
+                    && matches!(kind, NODE_OBJECT_LITERAL_EXPRESSION | parser::NODE_FUNCTION_EXPRESSION)
+                {
+                    self.check_object_literal_member_expression(inner, expected, nn.data, this_type, true)
+                } else if expected != TY_UNRESOLVED && is_callable_expression(kind) {
                     self.check_callable_expression(inner, expected)
                 } else if kind == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(expected) {
                     self.contextual_tuple(inner, expected, None)
@@ -11444,7 +11543,13 @@ impl<'a> Checker<'a> {
         self.finalize_object_props(obj_ty, scratch_start);
         let prop_start = self.struct_types[(obj_ty - TY_STRUCT_BASE) as usize].prop_start as usize;
         let inferred = context == TY_UNRESOLVED;
-        let receiver = if inferred { obj_ty } else { context };
+        let receiver = if this_type != TY_UNRESOLVED {
+            this_type
+        } else if inferred {
+            obj_ty
+        } else {
+            context
+        };
         for (method, slot) in methods {
             let index = prop_start + slot;
             let property = self.props[index];
@@ -11455,7 +11560,9 @@ impl<'a> Checker<'a> {
             } else {
                 self.contextual_property(context, name, property.hash)
             };
-            let actual = self.check_object_method(method, expected, receiver, inferred)?;
+            let actual = self.check_object_method(
+                method, expected, receiver, inferred && this_type == TY_UNRESOLVED, this_type,
+            )?;
             self.props[index].ty = actual;
         }
         Ok(obj_ty)
@@ -11484,22 +11591,54 @@ impl<'a> Checker<'a> {
     }
 
     fn check_object_member_value(
-        &mut self, member: u32, value: u32, receiver: u32, expected: u32, capture_members: bool,
+        &mut self, member: u32, value: u32, receiver: u32, expected: u32, capture_members: bool, this_type: u32,
     ) -> Result<u32, CheckError> {
         let node = self.ast.node(member);
         let pos = self.ast.node(node.first_child).data;
         if node.kind == NODE_METHOD_DECLARATION {
-            let ty = self.check_object_method(member, expected, receiver, false)?;
+            let ty = self.check_object_method(member, expected, receiver, false, this_type)?;
             if expected != TY_UNRESOLVED {
                 self.check_callable_assignment(member, pos, expected, ty, DIAG_NOT_ASSIGNABLE);
             }
             Ok(ty)
+        } else if this_type != TY_UNRESOLVED {
+            let value = unwrap_parens(self.ast, value);
+            self.check_object_literal_member_expression(value, expected, pos, this_type, capture_members)
         } else if expected == TY_UNRESOLVED {
             self.check_expr(value)
         } else {
             self.check_expr_assignable_to_with_members(
                 value, expected, pos, DIAG_NOT_ASSIGNABLE, capture_members,
             )
+        }
+    }
+
+    fn check_object_literal_member_expression(
+        &mut self, value: u32, expected: u32, pos: u32, this_type: u32, capture_members: bool,
+    ) -> Result<u32, CheckError> {
+        let kind = self.ast.node(value).kind;
+        if kind == parser::NODE_FUNCTION_EXPRESSION {
+            let got = self.check_callable_body(value, expected, None, this_type)?;
+            if expected != TY_UNRESOLVED {
+                self.check_callable_assignment(value, pos, expected, got, DIAG_NOT_ASSIGNABLE);
+            }
+            return Ok(got);
+        }
+        if kind == NODE_OBJECT_LITERAL_EXPRESSION {
+            if self.is_struct_object(expected) || self.intersection_object_context(expected).is_some() {
+                return self.check_object_literal_against_with_receiver(
+                    value, expected, pos, DIAG_NOT_ASSIGNABLE, capture_members, this_type,
+                );
+            }
+            if expected == TY_UNRESOLVED || expected == TY_ANY {
+                return self.check_object_literal_with_receiver(value, TY_UNRESOLVED, this_type);
+            }
+            return Err(CheckError { pos: self.ast.node(value).data, reason: "nested object with a combined ThisType context" });
+        }
+        if expected == TY_UNRESOLVED {
+            self.check_expr(value)
+        } else {
+            self.check_expr_assignable_to_with_members(value, expected, pos, DIAG_NOT_ASSIGNABLE, capture_members)
         }
     }
 
@@ -11511,6 +11650,20 @@ impl<'a> Checker<'a> {
         fallback_code: u32,
         capture_members: bool,
     ) -> Result<u32, CheckError> {
+        self.check_object_literal_against_with_receiver(
+            obj_id, target, diag_pos, fallback_code, capture_members, TY_UNRESOLVED,
+        )
+    }
+
+    fn check_object_literal_against_with_receiver(
+        &mut self,
+        obj_id: u32,
+        target: u32,
+        diag_pos: u32,
+        fallback_code: u32,
+        capture_members: bool,
+        inherited: u32,
+    ) -> Result<u32, CheckError> {
         let target_obj = if self.has_intersections {
             self.intersection_object_context(target).unwrap_or(target)
         } else {
@@ -11519,11 +11672,15 @@ impl<'a> Checker<'a> {
         let target_count = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_count as usize;
         let indexes = self.indexes(target_obj);
         let indexed = indexes.iter().any(|index| index.node != NONE);
+        let this_type = self.object_literal_this_type(target, inherited, self.ast.node(obj_id).data)?;
+        let receiver = if this_type == TY_UNRESOLVED { target_obj } else { this_type };
         if target_count == 0 && !indexed && self.object_signatures(target_obj) == NO_SIGNATURES {
             // Empty object target `{}` accepts any object literal without excess property errors.
-            let actual = self.check_object_literal(obj_id, TY_UNRESOLVED)?;
+            let actual = self.check_object_literal_with_receiver(obj_id, TY_UNRESOLVED, this_type)?;
             return Ok(if capture_members { actual } else { target });
         }
+        let check_index_parts = indexed && target_obj != target;
+        let keep_actual = capture_members || check_index_parts;
         let matched_start = self.matched_buf.len();
         self.matched_buf.resize(matched_start + target_count, 0u8);
         let seen_start = self.prop_scratch.len();
@@ -11554,7 +11711,7 @@ impl<'a> Checker<'a> {
                     Some((local_idx, prop)) => {
                         self.matched_buf[matched_start + local_idx as usize] = 1;
                         matched_private |= prop.is_private();
-                        let r = self.check_object_member_value(member, init_id, target_obj, prop.ty, capture_members);
+                        let r = self.check_object_member_value(member, init_id, receiver, prop.ty, keep_actual, this_type);
                         match r {
                             Ok(ty) => ty,
                             Err(e) => {
@@ -11567,7 +11724,7 @@ impl<'a> Checker<'a> {
                     None => {
                         let index = self.index_for_name(indexes, name_bytes);
                         if index.node != NONE {
-                            self.check_object_member_value(member, init_id, target_obj, index.ty, capture_members)?
+                            self.check_object_member_value(member, init_id, receiver, index.ty, keep_actual, this_type)?
                         } else {
                             if !is_dup && !indexed {
                                 self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
@@ -11575,11 +11732,11 @@ impl<'a> Checker<'a> {
                             } else if !is_dup && excess == NONE {
                                 excess = nn.data;
                             }
-                            self.check_object_member_value(member, init_id, target_obj, TY_UNRESOLVED, capture_members)?
+                            self.check_object_member_value(member, init_id, receiver, TY_UNRESOLVED, keep_actual, this_type)?
                         }
                     }
                 };
-                if capture_members && !is_dup {
+                if keep_actual && !is_dup {
                     self.prop_scratch.last_mut().unwrap().ty = actual;
                 }
             } else if mn.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
@@ -11634,7 +11791,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 };
-                if capture_members && !is_dup {
+                if keep_actual && !is_dup {
                     self.prop_scratch.last_mut().unwrap().ty = actual;
                 }
             } else {
@@ -11686,10 +11843,13 @@ impl<'a> Checker<'a> {
         if self.diagnostics.len() == before && self.object_signatures(target_obj) != NO_SIGNATURES {
             self.error_at(diag_pos, fallback_code);
         }
-        if capture_members && self.diagnostics.len() == before {
+        if keep_actual && self.diagnostics.len() == before {
             let actual = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
             self.finalize_object_props(actual, seen_start);
-            return Ok(actual);
+            if check_index_parts {
+                self.check_assignable(diag_pos, target, actual, fallback_code);
+            }
+            return Ok(if capture_members { actual } else { target });
         }
         self.prop_scratch.truncate(seen_start);
         Ok(target)
