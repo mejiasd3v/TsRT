@@ -472,7 +472,9 @@ const NO_INDEX: IndexSignature = IndexSignature { ty: TY_UNRESOLVED, node: NONE,
 const BUILTIN_STRING_INDEX: u32 = NONE - 1;
 const STRING_INDEX: usize = 0;
 const NUMBER_INDEX: usize = 1;
-const NO_INDEXES: [IndexSignature; 2] = [NO_INDEX; 2];
+const SYMBOL_INDEX: usize = 2;
+type IndexSignatures = [IndexSignature; 3];
+const NO_INDEXES: IndexSignatures = [NO_INDEX; 3];
 
 #[derive(Clone, Copy)]
 pub struct StructType {
@@ -1855,7 +1857,7 @@ struct Checker<'a> {
     sym_flags_ext: Vec<u8>,
     struct_types: Vec<StructType>,
     props: Vec<ObjectProp>,
-    object_indexes: Vec<[IndexSignature; 2]>,
+    object_indexes: Vec<IndexSignatures>,
     signature_sets: Vec<ObjectSignatures>,
     interface_member: bool,
     has_receiver_methods: bool,
@@ -3294,7 +3296,7 @@ impl<'a> Checker<'a> {
             }
             let indexes = self.indexes(part);
             let numeric = indexes[NUMBER_INDEX];
-            if indexes[STRING_INDEX].node != NONE || (numeric.node != NONE
+            if indexes[STRING_INDEX].node != NONE || indexes[SYMBOL_INDEX].node != NONE || (numeric.node != NONE
                 && !array.is_some_and(|ty| {
                     let element = self.array_elem_type(ty);
                     self.types_structurally_equal(element, numeric.ty)
@@ -4429,7 +4431,7 @@ impl<'a> Checker<'a> {
         self.widen_nullish_values(ty, pos, 0)
     }
 
-    fn indexes(&self, ty: u32) -> [IndexSignature; 2] {
+    fn indexes(&self, ty: u32) -> IndexSignatures {
         if ty == NONE {
             return NO_INDEXES;
         }
@@ -4459,8 +4461,8 @@ impl<'a> Checker<'a> {
         indexes
     }
 
-    fn store_indexes(&mut self, ty: u32, indexes: [IndexSignature; 2]) {
-        if indexes[STRING_INDEX].node == NONE && indexes[NUMBER_INDEX].node == NONE {
+    fn store_indexes(&mut self, ty: u32, indexes: IndexSignatures) {
+        if indexes.iter().all(|index| index.node == NONE) {
             return;
         }
         let i = (ty - TY_STRUCT_BASE) as usize;
@@ -5139,7 +5141,7 @@ impl<'a> Checker<'a> {
         if self.is_struct_object(target) {
             let t_st = self.struct_types[(target - TY_STRUCT_BASE) as usize];
             let indexes = self.indexes(target);
-            let has_indexes = indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE;
+            let has_indexes = indexes.iter().any(|index| index.node != NONE);
             let signatures = self.object_signatures(target);
             let has_signatures = signatures != NO_SIGNATURES;
             if t_st.prop_count == 0 && !has_indexes && !has_signatures {
@@ -5271,13 +5273,13 @@ impl<'a> Checker<'a> {
         self.lookup_indexed_type(object, key, 0).ok().flatten()
     }
 
-    fn satisfies_index_signatures(&mut self, want: [IndexSignature; 2], source: u32) -> bool {
+    fn satisfies_index_signatures(&mut self, want: IndexSignatures, source: u32) -> bool {
         let got = self.indexes(source);
         for (kind, &target_index) in want.iter().enumerate() {
             if target_index.node == NONE {
                 continue;
             }
-            let explicit = if got[kind].node != NONE { got[kind] } else { got[STRING_INDEX] };
+            let explicit = Self::index_for_kind(got, kind);
             if explicit.node != NONE {
                 if !self.is_assignable(target_index.ty, explicit.ty) {
                     return false;
@@ -5319,20 +5321,17 @@ impl<'a> Checker<'a> {
                 return false;
             }
             let obj = self.struct_types[(projected - TY_STRUCT_BASE) as usize];
-            if obj.type_sym_id != NONE && self.bound.symbols[obj.type_sym_id as usize].flags & SYMBOL_INTERFACE != 0 {
+            if obj.type_sym_id != NONE && self.bound.symbols[obj.type_sym_id as usize].flags & (SYMBOL_INTERFACE | SYMBOL_CLASS) != 0 {
                 return false;
             }
             let mut j = 0u32;
             while j < obj.prop_count {
                 let property = self.props[(obj.prop_start + j) as usize];
                 let mut storage = [0; 16];
-                let ObjectKey::Text(name) = self.property_key(property, &mut storage) else {
-                    j += 1;
-                    continue;
-                };
-                if kind == STRING_INDEX || is_numeric_property_name(name) {
+                let key = self.property_key(property, &mut storage);
+                if Self::index_accepts_property(kind, key) {
                     let mut ty = property.ty;
-                    if property.is_optional() && !is_numeric_property_name(name) {
+                    if property.is_optional() && !key.text().is_some_and(is_numeric_property_name) {
                         let (_, present) = self.partition_guard(ty, TY_UNDEFINED, false, false);
                         ty = present;
                     }
@@ -6691,9 +6690,9 @@ impl<'a> Checker<'a> {
             let index = self.index_for_name(indexes, name);
             return Ok((index.node != NONE).then_some(index.ty));
         }
-        if key == TY_NUMBER || key == TY_STRING {
-            let kind = if key == TY_NUMBER && indexes[NUMBER_INDEX].node != NONE { NUMBER_INDEX } else { STRING_INDEX };
-            return Ok((indexes[kind].node != NONE).then_some(indexes[kind].ty));
+        if let Some(kind) = Self::index_kind(key) {
+            let index = Self::index_for_kind(indexes, kind);
+            return Ok((index.node != NONE).then_some(index.ty));
         }
         Ok(None)
     }
@@ -6788,6 +6787,9 @@ impl<'a> Checker<'a> {
         }
         if indexes[NUMBER_INDEX].node != NONE || indexes[STRING_INDEX].node != NONE {
             self.push_union_arm(TY_NUMBER);
+        }
+        if indexes[SYMBOL_INDEX].node != NONE {
+            self.push_union_arm(TY_SYMBOL);
         }
         let first = slot.prop_start as usize;
         for i in first..first + slot.prop_count as usize {
@@ -7129,7 +7131,7 @@ impl<'a> Checker<'a> {
     fn resolve_index_signature(
         &mut self,
         member: u32,
-        indexes: &mut [IndexSignature; 2],
+        indexes: &mut IndexSignatures,
         emit_diags: bool,
     ) -> Result<(), CheckError> {
         let param = self.member_name(member);
@@ -7137,18 +7139,28 @@ impl<'a> Checker<'a> {
         let key = self.resolve_type_node(self.ast.node(name).next_sibling)?;
         let value = self.resolve_type_node(self.ast.node(param).next_sibling)?;
         self.observe_parameter_type(param, key);
-        let kind = match key {
-            TY_STRING => STRING_INDEX,
-            TY_NUMBER => NUMBER_INDEX,
-            TY_ERROR => return Ok(()),
-            _ => return Err(CheckError { pos: self.ast.node(name).data, reason: "index signature key type" }),
-        };
-        let previous = indexes[kind];
-        if previous.node == NONE {
-            indexes[kind] = IndexSignature { ty: value, node: member, readonly: param != self.ast.node(member).first_child };
-        } else if emit_diags {
-            self.error_at(self.ast.first_token_start(previous.node), DIAG_DUPLICATE_INDEX);
-            self.error_at(self.ast.first_token_start(member), DIAG_DUPLICATE_INDEX);
+        if key == TY_ERROR {
+            return Ok(());
+        }
+        let error = CheckError { pos: self.ast.node(name).data, reason: "index signature key type" };
+        let mut domains = 0u8;
+        if let Some((start, end)) = self.union_range(key) {
+            for &arm in &self.type_list[start..end] {
+                domains |= 1 << Self::index_kind(arm).ok_or(error)?;
+            }
+        } else {
+            domains = 1 << Self::index_kind(key).ok_or(error)?;
+        }
+        for (kind, index) in indexes.iter_mut().enumerate() {
+            if domains & (1 << kind) == 0 {
+                continue;
+            }
+            if index.node == NONE {
+                *index = IndexSignature { ty: value, node: member, readonly: param != self.ast.node(member).first_child };
+            } else if emit_diags {
+                self.error_at(self.ast.first_token_start(index.node), DIAG_DUPLICATE_INDEX);
+                self.error_at(self.ast.first_token_start(member), DIAG_DUPLICATE_INDEX);
+            }
         }
         Ok(())
     }
@@ -7156,13 +7168,13 @@ impl<'a> Checker<'a> {
     fn validate_index_members(
         &mut self,
         ty: u32,
-        inherited: [IndexSignature; 2],
+        inherited: IndexSignatures,
         declaration_start: Option<usize>,
     ) {
         let indexes = self.indexes(ty);
         let number = indexes[NUMBER_INDEX];
         let string = indexes[STRING_INDEX];
-        if number.node == NONE && string.node == NONE {
+        if indexes.iter().all(|index| index.node == NONE) {
             return;
         }
         if number.node != NONE && string.node != NONE {
@@ -7184,13 +7196,10 @@ impl<'a> Checker<'a> {
             let base_prop = declaration_start
                 .map(|first| self.prop_decl_scratch[first + i as usize] == NONE).unwrap_or(false);
             let mut storage = [0; 16];
-            let ObjectKey::Text(name) = self.property_key(prop, &mut storage) else {
-                i += 1;
-                continue;
-            };
+            let key = self.property_key(prop, &mut storage);
             for (kind, &index) in indexes.iter().enumerate() {
                 if index.node == NONE || (base_prop && index.node == inherited[kind].node)
-                    || (kind == NUMBER_INDEX && !is_numeric_property_name(name))
+                    || !Self::index_accepts_property(kind, key)
                 {
                     continue;
                 }
@@ -7849,7 +7858,7 @@ impl<'a> Checker<'a> {
         scratch_start: usize,
         decl_scratch_start: usize,
         scratch_map: &mut Vec<u32>,
-        indexes: &mut [IndexSignature; 2],
+        indexes: &mut IndexSignatures,
         signatures: &mut ObjectSignatures,
         heritage_name_pos: u32,
         emit_diags: bool,
@@ -8012,7 +8021,7 @@ impl<'a> Checker<'a> {
         scratch_start: usize,
         decl_scratch_start: usize,
         emit_diags: bool,
-    ) -> Result<([IndexSignature; 2], [IndexSignature; 2], ObjectSignatures), CheckError> {
+    ) -> Result<(IndexSignatures, IndexSignatures, ObjectSignatures), CheckError> {
         if self.struct_depth >= MAX_STRUCT_DEPTH {
             let tdecl = self.bound.symbols[sym_id as usize].type_decl;
             let pos = if tdecl != NONE {
@@ -8057,7 +8066,7 @@ impl<'a> Checker<'a> {
         let mut base_signatures = NO_SIGNATURES;
         let mut mixed_constructors = false;
         let mut base_conflicts = Vec::new();
-        let mut index_conflicts = [Vec::new(), Vec::new()];
+        let mut index_conflicts = [Vec::new(), Vec::new(), Vec::new()];
         // Phase 1: resolve heritage bases (with cycle detection via `resolving_iface_bases`).
         if has_heritage {
             let frame_idx = self.resolving_iface_bases.len();
@@ -8437,7 +8446,7 @@ impl<'a> Checker<'a> {
         let value = self.alloc_struct_slot(STRUCT_OBJECT, symbol);
         self.finalize_object_props(value, props);
         if has_number && !const_enum {
-            self.store_indexes(value, [NO_INDEX, IndexSignature { ty: TY_STRING, node: decl, readonly: false }]);
+            self.store_indexes(value, [NO_INDEX, IndexSignature { ty: TY_STRING, node: decl, readonly: false }, NO_INDEX]);
         }
         self.current_scope = scope;
         let ty = self.finish_union(types);
@@ -10472,7 +10481,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let indexes = self.indexes(actual);
-                let matching = if indexes[kind].node != NONE { indexes[kind] } else { indexes[STRING_INDEX] };
+                let matching = Self::index_for_kind(indexes, kind);
                 let candidate = if matching.node != NONE {
                     Some(matching.ty)
                 } else if self.is_struct_object(actual) {
@@ -10483,7 +10492,7 @@ impl<'a> Checker<'a> {
                         let property = self.props[(obj.prop_start + j) as usize];
                         let mut storage = [0; 16];
                         let key = self.property_key(property, &mut storage);
-                        if key.text().is_some_and(|name| kind == STRING_INDEX || is_numeric_property_name(name)) {
+                        if Self::index_accepts_property(kind, key) {
                             self.push_union_arm(property.ty);
                         }
                         j += 1;
@@ -11509,7 +11518,7 @@ impl<'a> Checker<'a> {
         };
         let target_count = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_count as usize;
         let indexes = self.indexes(target_obj);
-        let indexed = indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE;
+        let indexed = indexes.iter().any(|index| index.node != NONE);
         if target_count == 0 && !indexed && self.object_signatures(target_obj) == NO_SIGNATURES {
             // Empty object target `{}` accepts any object literal without excess property errors.
             let actual = self.check_object_literal(obj_id, TY_UNRESOLVED)?;
@@ -12174,8 +12183,7 @@ impl<'a> Checker<'a> {
                 if self.is_struct_object(arm) {
                     let descriptor = &self.struct_types[(arm - TY_STRUCT_BASE) as usize];
                     let indexes = self.indexes(arm);
-                    if descriptor.prop_count == 0 && indexes[STRING_INDEX].node == NONE
-                        && indexes[NUMBER_INDEX].node == NONE
+                    if descriptor.prop_count == 0 && indexes.iter().all(|index| index.node == NONE)
                     {
                         compatible = true;
                         break;
@@ -12435,12 +12443,46 @@ impl<'a> Checker<'a> {
             .map(|(_, prop)| prop.is_readonly()).unwrap_or(false)
     }
 
-    fn index_for_name(&self, indexes: [IndexSignature; 2], name: &[u8]) -> IndexSignature {
-        if indexes[NUMBER_INDEX].node != NONE && is_numeric_property_name(name) {
-            indexes[NUMBER_INDEX]
-        } else {
-            indexes[STRING_INDEX]
+    fn index_kind(key: u32) -> Option<usize> {
+        match key {
+            TY_STRING => Some(STRING_INDEX),
+            TY_NUMBER => Some(NUMBER_INDEX),
+            TY_SYMBOL => Some(SYMBOL_INDEX),
+            _ => None,
         }
+    }
+
+    fn index_accepts_property(kind: usize, key: ObjectKey<'_>) -> bool {
+        match key {
+            ObjectKey::Text(name) => kind == STRING_INDEX || kind == NUMBER_INDEX && is_numeric_property_name(name),
+            ObjectKey::UniqueSymbol(_) => kind == SYMBOL_INDEX,
+        }
+    }
+
+    fn index_for_kind(indexes: IndexSignatures, kind: usize) -> IndexSignature {
+        if kind == NUMBER_INDEX && indexes[NUMBER_INDEX].node == NONE { indexes[STRING_INDEX] } else { indexes[kind] }
+    }
+
+    fn index_for_name(&self, indexes: IndexSignatures, name: &[u8]) -> IndexSignature {
+        let kind = if is_numeric_property_name(name) { NUMBER_INDEX } else { STRING_INDEX };
+        Self::index_for_kind(indexes, kind)
+    }
+
+    fn uniform_index_write(&self, base: u32, start: usize, end: usize) -> Option<usize> {
+        let indexes = self.indexes(self.effective_constraint(base));
+        let first = Self::index_kind(self.type_list[start])?;
+        let expected = Self::index_for_kind(indexes, first);
+        if expected.node == NONE {
+            return None;
+        }
+        for &arm in &self.type_list[start + 1..end] {
+            let kind = Self::index_kind(arm)?;
+            let other = Self::index_for_kind(indexes, kind);
+            if other.node == NONE || other.ty != expected.ty || other.readonly != expected.readonly {
+                return None;
+            }
+        }
+        Some(first)
     }
 
     fn read_index_kind(&mut self, ty: u32, kind: usize) -> Option<(u32, bool)> {
@@ -12658,6 +12700,9 @@ impl<'a> Checker<'a> {
         if self.is_unique_symbol(index) {
             return self.read_symbol_access(base, index, change);
         }
+        if self.effective_constraint(index) == TY_SYMBOL {
+            return self.read_index_access(base, SYMBOL_INDEX, change);
+        }
         if let Some(key) = self.string_literal_bytes(index) {
             return self.read_element_name(base, key, change);
         }
@@ -12779,8 +12824,17 @@ impl<'a> Checker<'a> {
             self.error_at(idx_pos, DIAG_CANNOT_USE_AS_INDEX);
             return Ok(TY_ERROR);
         }
-        if writing && self.union_range(idx_ty).is_some() {
-            return Err(CheckError { pos: idx_pos, reason: "assignment through a union index" });
+        if writing {
+            if let Some((start, end)) = self.union_range(idx_ty) {
+                let kind = self.uniform_index_write(base_ty, start, end)
+                    .ok_or(CheckError { pos: idx_pos, reason: "assignment through a union index" })?;
+                let change = self.access_change(mode, base_id, base_pos, idx_pos);
+                return self.read_index_access(base_ty, kind, change)
+                    .ok_or(CheckError { pos: idx_pos, reason: "unresolved union index write" });
+            }
+        }
+        if mode != AccessMode::Read && self.literal_base(idx_ty) == TY_SYMBOL && self.union_range(base_ty).is_some() {
+            return Err(CheckError { pos: idx_pos, reason: "symbol index change through a union receiver" });
         }
         let change = self.access_change(mode, base_id, base_pos, idx_pos);
         if let Some(ty) = self.read_known_element(base_ty, idx_ty, inner_idx, change) {
@@ -12791,6 +12845,10 @@ impl<'a> Checker<'a> {
                 }
             }
             return Ok(ty);
+        }
+        if self.effective_constraint(idx_ty) == TY_SYMBOL {
+            self.error_at(idx_pos, DIAG_CANNOT_USE_AS_INDEX);
+            return Ok(TY_ERROR);
         }
         if self.has_tuple_arm(base_ty) {
             if modifying {

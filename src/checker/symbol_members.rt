@@ -166,7 +166,26 @@ impl<'a> Checker<'a> {
     pub(super) fn read_symbol_access(&mut self, base: u32, symbol: u32, change: Option<AccessChange>) -> Option<u32> {
         let key = ObjectKey::UniqueSymbol(symbol);
         let hash = symbol_key_hash(symbol);
-        let ty = self.read_property_key(base, key, hash)?;
+        let Some(ty) = self.read_property_key(base, key, hash) else {
+            if change.is_none() {
+                if let Some((start, end)) = self.union_range(self.effective_constraint(base)) {
+                    let scratch = self.union_scratch.len();
+                    for i in start..end {
+                        let arm = self.type_list[i];
+                        if matches!(arm, TY_NULL | TY_UNDEFINED) {
+                            continue;
+                        }
+                        let Some(value) = self.read_symbol_access(arm, symbol, None) else {
+                            self.union_scratch.truncate(scratch);
+                            return None;
+                        };
+                        self.push_union_arm(value);
+                    }
+                    return Some(self.finish_union(scratch));
+                }
+            }
+            return self.read_index_access(base, SYMBOL_INDEX, change);
+        };
         if let Some(change) = change {
             let readonly = self.has_readonly_symbol_property(base, key, hash);
             match change {

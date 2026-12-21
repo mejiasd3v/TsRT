@@ -319,8 +319,8 @@ impl<'a> Checker<'a> {
         if source_slot.prop_count as usize > MAX_MAPPED_PROPERTIES {
             return Err(CheckError { pos, reason: "mapped property limit" });
         }
-        let [string, mut number] = self.indexes(source);
-        if string.node != NONE || number.node == NONE {
+        let [string, mut number, symbol] = self.indexes(source);
+        if string.node != NONE || symbol.node != NONE || number.node == NONE {
             return Err(CheckError { pos, reason: "array key map requires a numeric index signature only" });
         }
         let optional_value = self.union_of(value, TY_UNDEFINED);
@@ -341,7 +341,7 @@ impl<'a> Checker<'a> {
         }
         self.struct_types[(target - TY_STRUCT_BASE) as usize].kind = STRUCT_OBJECT;
         self.finalize_object_props(target, scratch);
-        self.store_indexes(target, [NO_INDEX, number]);
+        self.store_indexes(target, [NO_INDEX, number, NO_INDEX]);
         Ok(())
     }
 
