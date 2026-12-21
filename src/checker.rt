@@ -1602,6 +1602,7 @@ enum TypeRelation {
     Assignment,
     OverloadSubtype,
     PredicateSubtype,
+    StoredSubtype,
 }
 
 #[derive(Clone, Copy)]
@@ -5759,7 +5760,9 @@ impl<'a> Checker<'a> {
                             break;
                         }
                     }
-                    None if !optional => {
+                    // A stored fallback must have even the optional members
+                    // of the type that would subsume it, including nested ones.
+                    None if !optional || self.relation == TypeRelation::StoredSubtype => {
                         ok = false;
                         break;
                     }
@@ -5874,6 +5877,11 @@ impl<'a> Checker<'a> {
                     }
                     continue;
                 }
+            }
+            // Subtype reduction cannot infer a missing index from the
+            // properties of a stored object, even if assignment would.
+            if self.relation == TypeRelation::StoredSubtype {
+                return false;
             }
             if target_index.ty == TY_ANY && kind == STRING_INDEX
                 && (self.is_struct_object(source) || self.is_struct_array(source)

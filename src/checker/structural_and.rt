@@ -257,6 +257,40 @@ impl<'a> Checker<'a> {
             }
             return Some(self.join_inferred(primary, right));
         }
+        // Fresh literals need contextual checks against the resulting union.
+        let rhs = self.ast.node(unwrap_parens(self.ast, right_id));
+        if rhs.kind == Kind::Identifier as u16 || matches!(rhs.kind,
+            NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION | NODE_CALL_EXPRESSION)
+        {
+            // Only true survives the comparison. Overlapping Boolean
+            // shapes need different union reduction or equality narrowing.
+            if left == TY_BOOLEAN && self.is_logical_object(right)
+                && !self.is_assignable(right, TY_TRUE) && !self.is_assignable_to_boxed(BOX_BOOLEAN, right)
+            {
+                let comparison = self.ast.node(unwrap_parens(self.ast, left_id));
+                if comparison.kind == NODE_BINARY_EXPRESSION {
+                    let op = self.ast.node(comparison.first_child).next_sibling;
+                    if matches!(op_category(self.ast.node(op).kind), 1 | 2) {
+                        return Some(self.union_of(TY_TRUE, right));
+                    }
+                }
+            }
+            // The relation checks each arm and resolves deferred intersections.
+            // Class pairs also require a derivation check before reduction.
+            if self.is_struct_object(primary)
+                && self.bound.symbols.get(self.struct_types[(primary - TY_STRUCT_BASE) as usize].type_sym_id as usize)
+                    .is_some_and(|symbol| symbol.flags & SYMBOL_CLASS == 0)
+                && self.union_range(right).is_some_and(|(start, end)| self.type_list[start..end].iter().all(|&arm| {
+                    self.is_struct_object(arm) || self.intersection(arm).is_some() || self.has_generic_interface_ref(arm)
+                }))
+            {
+                let previous = self.relation;
+                self.relation = TypeRelation::StoredSubtype;
+                let subtype = self.is_assignable(primary, right);
+                self.relation = previous;
+                return subtype.then_some(primary);
+            }
+        }
         if !matches!(right, TY_NUMBER | TY_BOOLEAN) {
             return None;
         }

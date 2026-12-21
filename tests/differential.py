@@ -105,6 +105,16 @@ def main():
                 "function read(this: { a: { x: string | number } }) { try { if (text(this.a.x)) {} } finally {} }",
                 "declare function text(x: unknown): x is string; declare const x: unknown, y: unknown; "
                 "if (text(x) && text(y)) { const s: string = y; }",
+                "interface Base { sub: { x: number; note?: string }; } declare const a: Base | undefined; "
+                "declare const b: { sub: { x: number } } | { sub: { x: number; n: number } }; "
+                "const note = (a || b).sub.note;",
+                "class A { x = 1; } class B { x = 1; y = 2; } class C { x = 1; z = 3; } "
+                "declare const a: A | undefined, bc: B | C; const r = a || bc; "
+                'if ("y" in r) { const yy: number = r.y; }',
+                "interface V { valueOf(): boolean; } declare const n: number, v: V; "
+                "const r = n > 0 || v; if (r === true) { const t: true = r; }",
+                "interface P { [k: string]: number; a: number; } declare const p: P | undefined; "
+                "declare const u: { a: number; b: number } | { a: number; c: number }; const s: string = (p || u).b;",
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)
