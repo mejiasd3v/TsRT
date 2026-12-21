@@ -1696,7 +1696,6 @@ impl<'a> Parser<'a> {
         let name = if self.token == Kind::OpenBracketToken {
             self.parse_computed_member_name("computed type member name")
         } else if self.token == Kind::StringLiteral {
-            self.require_type_semantics(self.token_start(), "string-named type member");
             self.parse_literal()
         } else {
             self.parse_property_name("expected property signature")
@@ -4099,9 +4098,7 @@ impl<'a> Parser<'a> {
             return self.parse_object_method(method_kind, pos, start, first, last);
         }
         let name_node = self.nodes[name as usize];
-        if name_node.kind == Kind::StringLiteral as u16 {
-            self.require_type_semantics(name_node.data, "quoted object property");
-        } else if name_node.kind == NODE_COMPUTED_PROPERTY_NAME {
+        if name_node.kind == NODE_COMPUTED_PROPERTY_NAME {
             self.require_type_semantics(name_node.data, "computed object property");
         }
         if self.parse_optional(Kind::ColonToken) {
