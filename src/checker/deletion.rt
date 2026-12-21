@@ -89,21 +89,6 @@ impl<'a> Checker<'a> {
         Ok(TY_BOOLEAN)
     }
 
-    pub(super) fn deletes_string_index(&self, base: u32, index: u32, origin: u32) -> bool {
-        let base = self.effective_constraint(base);
-        let string = self.literal_base(base) == TY_STRING || self.boxed_family(base) == Some(BOX_STRING);
-        if !string {
-            return false;
-        }
-        if self.literal_base(index) == TY_NUMBER || matches!(index, TY_ANY | TY_NEVER) {
-            return true;
-        }
-        if origin != NONE && is_string_literal_expression(self.ast.node(origin).kind) {
-            return is_numeric_string_literal(self.node_bytes(origin));
-        }
-        self.string_literal_bytes(index).is_some_and(is_numeric_property_name)
-    }
-
     pub(super) fn check_delete_property(&mut self, ty: u32, pos: u32, readonly: bool) {
         if readonly {
             self.error_at(pos, DELETE_READONLY_PROPERTY);

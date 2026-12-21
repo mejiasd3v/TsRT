@@ -358,6 +358,7 @@ const UNDEFINED_VALUE_NAME: &[u8] = b"undefined";
 #[derive(Clone, Copy)]
 pub struct CheckOptions {
     pub target_year: u16,
+    pub implicit_string_index: bool,
     pub use_unknown_in_catch_variables: bool,
     pub strict_null_checks: bool,
     pub strict_function_types: bool,
@@ -376,6 +377,7 @@ impl CheckOptions {
     pub fn compiler() -> CheckOptions {
         CheckOptions {
             target_year: 2026,
+            implicit_string_index: true,
             use_unknown_in_catch_variables: true,
             strict_null_checks: true,
             strict_function_types: true,
@@ -394,6 +396,7 @@ impl CheckOptions {
     pub fn check_cli() -> CheckOptions {
         CheckOptions {
             target_year: 2026,
+            implicit_string_index: true,
             use_unknown_in_catch_variables: true,
             strict_null_checks: true,
             strict_function_types: true,
@@ -462,6 +465,7 @@ struct IndexSignature {
 }
 
 const NO_INDEX: IndexSignature = IndexSignature { ty: TY_UNRESOLVED, node: NONE, readonly: false };
+const BUILTIN_STRING_INDEX: u32 = NONE - 1;
 const STRING_INDEX: usize = 0;
 const NUMBER_INDEX: usize = 1;
 const NO_INDEXES: [IndexSignature; 2] = [NO_INDEX; 2];
@@ -4374,10 +4378,33 @@ impl<'a> Checker<'a> {
     }
 
     fn indexes(&self, ty: u32) -> [IndexSignature; 2] {
+        if ty == NONE {
+            return NO_INDEXES;
+        }
         if self.is_struct_object(ty) {
             return self.object_indexes.get((ty - TY_STRUCT_BASE) as usize).copied().unwrap_or(NO_INDEXES);
         }
-        NO_INDEXES
+        let family = self.boxed_family(ty).or_else(|| match self.literal_base(ty) {
+            TY_STRING => Some(BOX_STRING),
+            TY_NUMBER => Some(BOX_NUMBER),
+            TY_BOOLEAN => Some(BOX_BOOLEAN),
+            _ => None,
+        });
+        let Some(family) = family else {
+            return NO_INDEXES;
+        };
+        let symbol = self.box_symbols[family];
+        let mut indexes = NO_INDEXES;
+        if symbol != NONE {
+            let object = self.type_sym_types[symbol as usize];
+            if self.is_struct_object(object) {
+                indexes = self.object_indexes.get((object - TY_STRUCT_BASE) as usize).copied().unwrap_or(NO_INDEXES);
+            }
+        }
+        if self.opts.implicit_string_index && family == BOX_STRING && indexes[NUMBER_INDEX].node == NONE {
+            indexes[NUMBER_INDEX] = IndexSignature { ty: TY_STRING, node: BUILTIN_STRING_INDEX, readonly: true };
+        }
+        indexes
     }
 
     fn store_indexes(&mut self, ty: u32, indexes: [IndexSignature; 2]) {
@@ -6521,12 +6548,13 @@ impl<'a> Checker<'a> {
             if let Some(elem) = self.read_array_element(object) {
                 return Ok(Some(elem));
             }
-            if self.literal_base(object) == TY_STRING {
-                return Ok(Some(TY_STRING));
-            }
         }
         let indexes = self.indexes(object);
         if key == TY_ANY {
+            if self.boxed_family(object).is_some() || matches!(self.literal_base(object), TY_STRING | TY_NUMBER | TY_BOOLEAN) {
+                let index = if indexes[STRING_INDEX].node != NONE { indexes[STRING_INDEX] } else { indexes[NUMBER_INDEX] };
+                return Ok((index.node != NONE).then_some(index.ty));
+            }
             return Ok((indexes[STRING_INDEX].node != NONE || indexes[NUMBER_INDEX].node != NONE
                 || self.read_array_element(object).is_some()).then_some(TY_ANY));
         }
@@ -6606,7 +6634,12 @@ impl<'a> Checker<'a> {
                 let symbol = self.box_symbols[family];
                 if symbol != NONE {
                     let object = self.resolve_type_symbol(symbol)?;
-                    return self.keyof_type(object, pos, depth + 1);
+                    let keys = self.keyof_type(object, pos, depth + 1)?;
+                    return Ok(if family == BOX_STRING && self.opts.implicit_string_index {
+                        self.union_of(keys, TY_NUMBER)
+                    } else {
+                        keys
+                    });
                 }
             }
             return Err(CheckError { pos, reason: "keyof outside a declared structural object type" });
@@ -7715,9 +7748,6 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if mn.kind == NODE_INDEX_SIGNATURE {
-                if family.is_some() {
-                    return Err(CheckError { pos: mn.data, reason: "index signature on boxed interface" });
-                }
                 saw_prop = true;
                 self.resolve_index_signature(member, indexes, emit_diags)?;
                 member = mn.next_sibling;
@@ -12255,6 +12285,9 @@ impl<'a> Checker<'a> {
             }
             return Some((self.finish_union(scratch), readonly));
         }
+        if kind == NUMBER_INDEX && self.is_struct_array(ty) {
+            return Some((self.array_elem_type(ty), self.readonly_sequence(ty)));
+        }
         let index = self.indexes(ty)[kind];
         if index.node != NONE {
             return Some((index.ty, index.readonly));
@@ -12272,12 +12305,14 @@ impl<'a> Checker<'a> {
         };
         if let Some(change) = change {
             let pos = change.base_position();
-            if matches!(change, AccessChange::Assign { .. }) && self.type_parameter_constraint(base) != TY_UNRESOLVED {
-                self.error_at(pos, DIAG_GENERIC_INDEX_WRITE);
-                return Some(TY_ERROR);
-            }
             if readonly {
                 self.error_at(pos, DIAG_READONLY_INDEX);
+                return Some(TY_ERROR);
+            }
+            if matches!(change, AccessChange::Assign { .. }) && self.type_parameter_constraint(base) != TY_UNRESOLVED
+                && !self.is_struct_array(self.effective_constraint(base))
+            {
+                self.error_at(pos, DIAG_GENERIC_INDEX_WRITE);
                 return Some(TY_ERROR);
             }
         }
@@ -12314,7 +12349,7 @@ impl<'a> Checker<'a> {
                 return Some(element);
             }
         }
-        if self.object_indexes.is_empty() {
+        if self.object_indexes.is_empty() && !is_numeric_property_name(key) {
             return None;
         }
         let kind = if is_numeric_property_name(key) { NUMBER_INDEX } else { STRING_INDEX };
@@ -12401,12 +12436,6 @@ impl<'a> Checker<'a> {
     fn read_known_element(
         &mut self, base: u32, index: u32, origin: u32, change: Option<AccessChange>,
     ) -> Option<u32> {
-        if let Some(change @ (AccessChange::DeleteProperty(_) | AccessChange::DeleteIndex(_))) = change {
-            if self.deletes_string_index(base, index, origin) {
-                self.error_at(change.base_position(), DIAG_READONLY_INDEX);
-                return Some(TY_ERROR);
-            }
-        }
         if let Some((start, end)) = self.union_range(index) {
             let scratch = self.union_scratch.len();
             let mut i = start;
@@ -12609,7 +12638,7 @@ impl<'a> Checker<'a> {
             self.error_at(idx_pos, DIAG_CANNOT_USE_AS_INDEX);
             return Ok(TY_ERROR);
         }
-        if !self.object_indexes.is_empty() {
+        if !self.object_indexes.is_empty() || self.literal_base(base_ty) == TY_STRING || self.union_range(base_ty).is_some() {
             let number_index = self.read_index_kind(base_ty, NUMBER_INDEX).is_some();
             let string_index = self.read_index_kind(base_ty, STRING_INDEX).is_some();
             if number_index || string_index {
