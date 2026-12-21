@@ -8,6 +8,18 @@ impl<'a> Checker<'a> {
             && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_GENERIC_INTERFACE_REF
     }
 
+    pub(super) fn member_returns_current_interface(&self, ty: u32, owner: u32) -> bool {
+        if !self.has_generic_interface_refs {
+            return false;
+        }
+        let Some(signature) = self.callable_type(self.method_without_optional(ty)) else {
+            return false;
+        };
+        let result = signature.type_sym_id;
+        self.has_generic_interface_ref(result)
+            && self.struct_types[(result - TY_STRUCT_BASE) as usize].type_sym_id == owner
+    }
+
     pub(super) fn defer_generic_interface_ref(&mut self, symbol: u32, start: usize) -> u32 {
         self.has_generic_interface_refs = true;
         let scratch = self.tuple_scratch.len();

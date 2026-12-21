@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum ObjectKey<'a> {
+    Text(&'a [u8]),
+    UniqueSymbol(u32),
+}
+
+impl<'a> ObjectKey<'a> {
+    pub(super) fn text(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::UniqueSymbol(_) => None,
+        }
+    }
+}
+
+fn symbol_key_hash(symbol: u32) -> u64 {
+    (symbol as u64).wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn symbol_named_property(&mut self, member: u32, name: u32) -> Result<ObjectProp, CheckError> {
+        let node = self.ast.node(name);
+        let expression = node.first_child;
+        let pos = node.data;
+        let key = self.check_expr(expression)?;
+        if !self.is_unique_symbol(key) {
+            return Err(CheckError { pos, reason: "computed type member requires a declared unique symbol" });
+        }
+        let readonly = if name != self.ast.node(member).first_child { READONLY_PROP } else { 0 };
+        Ok(ObjectProp {
+            hash: symbol_key_hash(key),
+            name_start: key,
+            name_end: 0,
+            ty: TY_UNRESOLVED,
+            decl_node: member | readonly | SYMBOL_PROP_NAME,
+        })
+    }
+
+    pub(super) fn property_key<'b>(&self, property: ObjectProp, storage: &'b mut [u8; 16]) -> ObjectKey<'b>
+    where
+        'a: 'b,
+    {
+        if property.decl_node & SYMBOL_PROP_NAME != 0 {
+            return ObjectKey::UniqueSymbol(property.name_start);
+        }
+        ObjectKey::Text(self.property_name(property, storage))
+    }
+
+    pub(super) fn lookup_property_key(&mut self, ty: u32, key: ObjectKey<'_>, hash: u64) -> Option<(u32, bool)> {
+        if let ObjectKey::Text(name) = key {
+            return self.lookup_prop_on_type(ty, name, hash);
+        }
+        let ty = self.effective_constraint(ty);
+        let ty = if self.has_generic_interface_refs { self.interface_reference_for_relation(ty)? } else { ty };
+        let view = self.object_view(ty);
+        if view < TY_STRUCT_BASE {
+            return None;
+        }
+        let (_, property) = self.lookup_key_in_object(view, key, hash)?;
+        Some((property.ty, property.is_optional()))
+    }
+
+    pub(super) fn read_symbol_access(&mut self, base: u32, symbol: u32, change: Option<AccessChange>) -> Option<u32> {
+        let key = ObjectKey::UniqueSymbol(symbol);
+        let hash = symbol_key_hash(symbol);
+        let ty = self.read_property_key(base, key, hash)?;
+        if let Some(change) = change {
+            let readonly = self.has_readonly_symbol_property(base, key, hash);
+            match change {
+                AccessChange::Assign { member, .. } if readonly => {
+                    self.error_at(member, DIAG_READONLY_PROPERTY);
+                    return Some(TY_ERROR);
+                }
+                AccessChange::DeleteProperty(pos) | AccessChange::DeleteIndex(pos) => {
+                    self.check_delete_property(ty, pos, readonly);
+                }
+                _ => {}
+            }
+        }
+        Some(ty)
+    }
+
+    fn has_readonly_symbol_property(&self, base: u32, key: ObjectKey<'_>, hash: u64) -> bool {
+        let base = self.effective_constraint(base);
+        if let Some((start, end)) = self.union_range(base) {
+            return self.type_list[start..end].iter().any(|&arm| self.has_readonly_symbol_property(arm, key, hash));
+        }
+        let view = self.object_view(base);
+        view >= TY_STRUCT_BASE && self.lookup_key_in_object(view, key, hash)
+            .is_some_and(|(_, property)| property.is_readonly())
+    }
+}

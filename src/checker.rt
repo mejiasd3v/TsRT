@@ -23,6 +23,8 @@ mod no_infer;
 mod unique_symbols;
 mod tuple_packs;
 mod tuple_rest_signatures;
+mod symbol_members;
+use symbol_members::ObjectKey;
 mod readonly_sequences;
 mod unused;
 
@@ -193,7 +195,8 @@ const READONLY_PROP: u32 = 1 << 30;
 const NORMALIZED_PROP_NAME: u32 = 1 << 29;
 // Synthetic mapped names carry a literal TypeId rather than a source range.
 const MAPPED_PROP_NAME: u32 = 1 << 28;
-const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME | MAPPED_PROP_NAME;
+const SYMBOL_PROP_NAME: u32 = 1 << 27;
+const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME | MAPPED_PROP_NAME | SYMBOL_PROP_NAME;
 const MAX_SAFE_INTEGER: u64 = 9007199254740991;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
@@ -1789,7 +1792,7 @@ struct Checker<'a> {
     signature_sets: Vec<ObjectSignatures>,
     interface_member: bool,
     has_receiver_methods: bool,
-    receiver_override_checks: Vec<(u32, u32, u32)>,
+    deferred_override_checks: Vec<(u32, u32, u32)>,
     prop_slots: Vec<u32>,
     prop_scratch: Vec<ObjectProp>,
     prop_decl_scratch: Vec<u32>,
@@ -1925,7 +1928,7 @@ impl<'a> Checker<'a> {
             signature_sets: Vec::new(),
             interface_member: false,
             has_receiver_methods: false,
-            receiver_override_checks: Vec::new(),
+            deferred_override_checks: Vec::new(),
             prop_slots: Vec::new(),
             prop_scratch: Vec::new(),
             prop_decl_scratch: Vec::new(),
@@ -3205,11 +3208,11 @@ impl<'a> Checker<'a> {
             for j in first..first + object.prop_count as usize {
                 let property = self.props[j];
                 let mut storage = [0; 16];
-                let name = self.property_name(property, &mut storage);
-                if slot.type_sym_id != NONE && self.lookup_prop_on_type(slot.type_sym_id, name, property.hash).is_some() {
+                let name = self.property_key(property, &mut storage);
+                if slot.type_sym_id != NONE && self.lookup_property_key(slot.type_sym_id, name, property.hash).is_some() {
                     return Err(CheckError { pos, reason: "intersection property overlapping primitive member" });
                 }
-                if let Some(index) = self.find_prop_in_scratch(scratch, self.prop_scratch.len(), name, property.hash) {
+                if let Some(index) = self.find_key_in_scratch(scratch, self.prop_scratch.len(), name, property.hash) {
                     let old = self.prop_scratch[index];
                     let ty = self.intersect_property_types(old.ty, property.ty, pos)?;
                     let common = old.decl_node & property.decl_node & (OPTIONAL_PROP | READONLY_PROP);
@@ -3757,8 +3760,8 @@ impl<'a> Checker<'a> {
         for i in 0..object.prop_count {
             let property = self.props[(object.prop_start + i) as usize];
             let mut storage = [0; 16];
-            let name = self.property_name(property, &mut storage);
-            let other = self.lookup_prop_on_type(source, name, property.hash);
+            let name = self.property_key(property, &mut storage);
+            let other = self.lookup_property_key(source, name, property.hash);
             if let Some((ty, _)) = other {
                 compared = self.comparison_types_overlap(property.ty, ty, pos);
                 if !matches!(compared, Ok(true)) {
@@ -4061,6 +4064,14 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn declared_property(&mut self, member: u32, name: u32) -> Result<ObjectProp, CheckError> {
+        if self.ast.node(name).kind == parser::NODE_COMPUTED_PROPERTY_NAME {
+            self.symbol_named_property(member, name)
+        } else {
+            self.named_property(member, name)
+        }
+    }
+
     fn named_property(&self, member: u32, name_id: u32) -> Result<ObjectProp, CheckError> {
         let node = self.ast.node(name_id);
         let raw = self.node_bytes(name_id);
@@ -4098,7 +4109,18 @@ impl<'a> Checker<'a> {
 
     #[inline]
     fn property_matches(&self, prop: ObjectProp, name: &[u8], hash: u64) -> bool {
+        self.property_key_matches(prop, ObjectKey::Text(name), hash)
+    }
+
+    #[inline]
+    fn property_key_matches(&self, prop: ObjectProp, key: ObjectKey<'_>, hash: u64) -> bool {
         if prop.hash != hash {
+            return false;
+        }
+        let ObjectKey::Text(name) = key else {
+            return matches!(key, ObjectKey::UniqueSymbol(ty) if prop.decl_node & SYMBOL_PROP_NAME != 0 && prop.name_start == ty);
+        };
+        if prop.decl_node & SYMBOL_PROP_NAME != 0 {
             return false;
         }
         if prop.decl_node & (NORMALIZED_PROP_NAME | MAPPED_PROP_NAME) == 0 {
@@ -4115,9 +4137,13 @@ impl<'a> Checker<'a> {
         name: &[u8],
         hash: u64,
     ) -> Option<usize> {
+        self.find_key_in_scratch(start, end, ObjectKey::Text(name), hash)
+    }
+
+    fn find_key_in_scratch(&self, start: usize, end: usize, key: ObjectKey<'_>, hash: u64) -> Option<usize> {
         let mut i = start;
         while i < end {
-            if self.property_matches(self.prop_scratch[i], name, hash) {
+            if self.property_key_matches(self.prop_scratch[i], key, hash) {
                 return Some(i);
             }
             i += 1;
@@ -4302,11 +4328,13 @@ impl<'a> Checker<'a> {
     /// `(local_prop_index, property)`. O(1) above `LINEAR_PROP_THRESHOLD`.
     #[inline]
     fn lookup_object_prop_with_hash(
-        &self,
-        obj_ty: u32,
-        name: &[u8],
-        hash: u64,
+        &self, obj_ty: u32, name: &[u8], hash: u64,
     ) -> Option<(u32, ObjectProp)> {
+        self.lookup_key_in_object(obj_ty, ObjectKey::Text(name), hash)
+    }
+
+    #[inline]
+    fn lookup_key_in_object(&self, obj_ty: u32, key: ObjectKey<'_>, hash: u64) -> Option<(u32, ObjectProp)> {
         let st = self.struct_types[(obj_ty - TY_STRUCT_BASE) as usize];
         if st.kind != STRUCT_OBJECT {
             return None;
@@ -4320,7 +4348,7 @@ impl<'a> Checker<'a> {
             let mut j = 0usize;
             while j < count {
                 let p = self.props[start + j];
-                if self.property_matches(p, name, hash) {
+                if self.property_key_matches(p, key, hash) {
                     return Some((j as u32, p));
                 }
                 j += 1;
@@ -4336,7 +4364,7 @@ impl<'a> Checker<'a> {
                 return None;
             }
             let p = self.props[start + local_idx as usize];
-            if self.property_matches(p, name, hash) {
+            if self.property_key_matches(p, key, hash) {
                 return Some((local_idx, p));
             }
             slot = (slot + 1) & mask;
@@ -4498,8 +4526,8 @@ impl<'a> Checker<'a> {
         while j < count {
             let p = self.props[start + j];
             let mut storage = [0; 16];
-            let name = self.property_name(p, &mut storage);
-            if !p.is_optional() && self.lookup_prop_on_type(source_ty, name, p.hash).is_none() {
+            let name = self.property_key(p, &mut storage);
+            if !p.is_optional() && self.lookup_property_key(source_ty, name, p.hash).is_none() {
                 missing += 1;
             }
             j += 1;
@@ -4523,8 +4551,8 @@ impl<'a> Checker<'a> {
         while i < end {
             let p = self.props[i];
             let mut storage = [0; 16];
-            let name = self.property_name(p, &mut storage);
-            if !p.is_optional() || self.lookup_prop_on_type(source, name, p.hash).is_some() {
+            let name = self.property_key(p, &mut storage);
+            if !p.is_optional() || self.lookup_property_key(source, name, p.hash).is_some() {
                 return false;
             }
             i += 1;
@@ -4665,8 +4693,8 @@ impl<'a> Checker<'a> {
         while j < count {
             let p = self.props[start + j];
             let mut storage = [0; 16];
-            let name = self.property_name(p, &mut storage);
-            match self.lookup_object_prop_with_hash(b, name, p.hash) {
+            let name = self.property_key(p, &mut storage);
+            match self.lookup_key_in_object(b, name, p.hash) {
                 Some((_, bp)) => {
                     if p.is_optional() != bp.is_optional() || p.is_readonly() != bp.is_readonly()
                         || !self.types_structurally_equal(p.ty, bp.ty)
@@ -4981,8 +5009,8 @@ impl<'a> Checker<'a> {
                 let optional = tp.is_optional();
                 has_required |= !optional;
                 let mut storage = [0; 16];
-                let name = self.property_name(tp, &mut storage);
-                match self.lookup_prop_on_type(source, name, tp.hash) {
+                let name = self.property_key(tp, &mut storage);
+                match self.lookup_property_key(source, name, tp.hash) {
                     Some((sp_ty, sp_optional)) => {
                         has_match = true;
                         let (want, got) = if self.has_receiver_methods {
@@ -5138,7 +5166,10 @@ impl<'a> Checker<'a> {
             while j < obj.prop_count {
                 let property = self.props[(obj.prop_start + j) as usize];
                 let mut storage = [0; 16];
-                let name = self.property_name(property, &mut storage);
+                let ObjectKey::Text(name) = self.property_key(property, &mut storage) else {
+                    j += 1;
+                    continue;
+                };
                 if kind == STRING_INDEX || is_numeric_property_name(name) {
                     let mut ty = property.ty;
                     if property.is_optional() && !is_numeric_property_name(name) {
@@ -6193,17 +6224,19 @@ impl<'a> Checker<'a> {
             hash = (hash ^ b.argument).wrapping_mul(0x01000193);
             i += 1;
         }
+        let incomplete_interface = (self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE) != 0
+            && (self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED) == 0;
+        if incomplete_interface && self.interface_member && template != TY_ERROR {
+            // An identity reference in a member still needs to accept later
+            // substitutions without traversing its unfinished interface.
+            return Ok(self.defer_generic_interface_ref(symbol, start));
+        }
         let result = if identity || template == TY_ERROR {
             template
         } else if let Some(ty) = self.lookup_instance(symbol, start, hash) {
             ty
         } else {
-            if (self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE) != 0
-                && (self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED) == 0
-            {
-                if self.interface_member {
-                    return Ok(self.defer_generic_interface_ref(symbol, start));
-                }
+            if incomplete_interface {
                 return Err(CheckError { pos, reason: "recursive generic interface specialization" });
             }
             let result = self.substitute_type(template, start, pos, depth)?;
@@ -6351,6 +6384,9 @@ impl<'a> Checker<'a> {
         }
         if self.is_struct_object(object) && self.struct_types[(object - TY_STRUCT_BASE) as usize].table_offset == NONE {
             return Err(None);
+        }
+        if self.is_unique_symbol(key) {
+            return Ok(self.read_symbol_access(object, key, None));
         }
         let key = self.enum_member_type(key).map_or(key, |member| member.prop_start);
         let mut storage = [0; 17];
@@ -6505,7 +6541,7 @@ impl<'a> Checker<'a> {
         let first = slot.prop_start as usize;
         for i in first..first + slot.prop_count as usize {
             let property = self.props[i];
-            if property.decl_node & MAPPED_PROP_NAME != 0 {
+            if property.decl_node & (MAPPED_PROP_NAME | SYMBOL_PROP_NAME) != 0 {
                 self.push_union_arm(property.name_start);
                 continue;
             }
@@ -6892,7 +6928,10 @@ impl<'a> Checker<'a> {
             let base_prop = declaration_start
                 .map(|first| self.prop_decl_scratch[first + i as usize] == NONE).unwrap_or(false);
             let mut storage = [0; 16];
-            let name = self.property_name(prop, &mut storage);
+            let ObjectKey::Text(name) = self.property_key(prop, &mut storage) else {
+                i += 1;
+                continue;
+            };
             for (kind, &index) in indexes.iter().enumerate() {
                 if index.node == NONE || (base_prop && index.node == inherited[kind].node)
                     || (kind == NUMBER_INDEX && !is_numeric_property_name(name))
@@ -7173,9 +7212,9 @@ impl<'a> Checker<'a> {
             }
             let name_id = self.member_name(member);
             let name = self.ast.node(name_id);
-            let mut property = self.named_property(member, name_id)?;
+            let mut property = self.declared_property(member, name_id)?;
             let mut storage = [0; 16];
-            let bytes = self.property_name(property, &mut storage);
+            let bytes = self.property_key(property, &mut storage);
             let (annotation, optional) = self.property_annotation(name_id);
             property.ty = if node.kind == NODE_PROPERTY_SIGNATURE && self.unique_annotation(annotation) {
                 self.unique_property_type(property, member, optional, true)
@@ -7183,7 +7222,7 @@ impl<'a> Checker<'a> {
                 self.resolve_member_type(node.kind, annotation, optional, false)?
             };
             property.decl_node |= optional;
-            if let Some(i) = self.find_prop_in_scratch(scratch, self.prop_scratch.len(), bytes, property.hash) {
+            if let Some(i) = self.find_key_in_scratch(scratch, self.prop_scratch.len(), bytes, property.hash) {
                 let prev_id = self.prop_scratch[i].node_id();
                 let prev = self.ast.node(prev_id);
                 if prev.kind == NODE_METHOD_SIGNATURE && node.kind == NODE_METHOD_SIGNATURE {
@@ -7263,9 +7302,9 @@ impl<'a> Checker<'a> {
         while j < count {
             let p = self.props[start + j];
             let mut storage = [0; 16];
-            let pname_bytes = self.property_name(p, &mut storage);
+            let pname_bytes = self.property_key(p, &mut storage);
             if let Some(previous) =
-                self.find_prop_in_scratch(scratch_start, self.prop_scratch.len(), pname_bytes, p.hash)
+                self.find_key_in_scratch(scratch_start, self.prop_scratch.len(), pname_bytes, p.hash)
             {
                 if let Some(conflicts) = conflicts.as_deref_mut() {
                     let old = self.prop_scratch[previous];
@@ -7305,12 +7344,12 @@ impl<'a> Checker<'a> {
         &self,
         scratch_start: usize,
         scratch_map: &[u32],
-        name: &[u8],
+        key: ObjectKey<'_>,
         hash: u64,
     ) -> Option<usize> {
         let end = self.prop_scratch.len();
         if scratch_map.is_empty() {
-            return self.find_prop_in_scratch(scratch_start, end, name, hash);
+            return self.find_key_in_scratch(scratch_start, end, key, hash);
         }
         let mask = scratch_map.len() - 1;
         let mut slot = (hash as usize) & mask;
@@ -7320,7 +7359,7 @@ impl<'a> Checker<'a> {
                 return None;
             }
             let p = self.prop_scratch[scratch_start + local_idx as usize];
-            if self.property_matches(p, name, hash) {
+            if self.property_key_matches(p, key, hash) {
                 return Some(scratch_start + local_idx as usize);
             }
             slot = (slot + 1) & mask;
@@ -7604,9 +7643,9 @@ impl<'a> Checker<'a> {
             let pname_id = self.member_name(member);
             let (ptype_id, optional) = self.property_annotation(pname_id);
             let pnn = *self.ast.node(pname_id);
-            let mut property = self.named_property(member, pname_id)?;
+            let mut property = self.declared_property(member, pname_id)?;
             let mut storage = [0; 16];
-            let pname_bytes = self.property_name(property, &mut storage);
+            let pname_bytes = self.property_key(property, &mut storage);
             let phash = property.hash;
             let explicit_unique = mn.kind == NODE_PROPERTY_SIGNATURE && self.unique_annotation(ptype_id);
             let mut pty = if explicit_unique {
@@ -7633,7 +7672,7 @@ impl<'a> Checker<'a> {
                     return Err(CheckError { pos: pnn.data, reason: "polymorphic this on boxed interface" });
                 }
                 if emit_diags && optional != 0 && mn.kind == NODE_METHOD_SIGNATURE
-                    && Self::boxed_method_signature(family, pname_bytes).is_some()
+                    && pname_bytes.text().is_some_and(|name| Self::boxed_method_signature(family, name).is_some())
                 {
                     self.error_at(pnn.data, DIAG_OVERLOAD_OPTIONALITY);
                 }
@@ -7667,11 +7706,12 @@ impl<'a> Checker<'a> {
                     if emit_diags {
                         if !prev_prop.is_optional() && optional != 0 {
                             self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
-                        } else if self.has_receiver_methods && self.member_returns_receiver(pty)
-                            && !self.member_returns_receiver(prev_prop.ty)
+                        } else if (self.has_receiver_methods && self.member_returns_receiver(pty)
+                            && !self.member_returns_receiver(prev_prop.ty))
+                            || self.member_returns_current_interface(pty, owner)
                         {
-                            // The receiver needs its inherited and own properties before comparison.
-                            self.receiver_override_checks.push((prev_prop.ty, pty, heritage_name_pos));
+                            // The derived interface needs its complete property table before comparison.
+                            self.deferred_override_checks.push((prev_prop.ty, pty, heritage_name_pos));
                         } else if !self.is_assignable(prev_prop.ty, pty) {
                             self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
                         }
@@ -8255,7 +8295,7 @@ impl<'a> Checker<'a> {
             self.prepare_type_parameters(first, count)?;
             let scratch_start = self.prop_scratch.len();
             let decl_scratch_start = self.prop_decl_scratch.len();
-            let override_start = self.receiver_override_checks.len();
+            let override_start = self.deferred_override_checks.len();
             let previous_floor = self.interface_alias_floor;
             self.interface_alias_floor = self.resolving_types.len();
             let res = self.collect_interface_props_from_ast(
@@ -8270,7 +8310,7 @@ impl<'a> Checker<'a> {
                 Err(e) => {
                     self.prop_scratch.truncate(scratch_start);
                     self.prop_decl_scratch.truncate(decl_scratch_start);
-                    self.receiver_override_checks.truncate(override_start);
+                    self.deferred_override_checks.truncate(override_start);
                     self.current_scope = save_scope;
                     return Err(e);
                 }
@@ -8280,15 +8320,15 @@ impl<'a> Checker<'a> {
             self.store_object_signatures(obj_ty, signatures);
             self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_FINALIZED;
             let mut i = override_start;
-            while i < self.receiver_override_checks.len() {
-                let (want, raw, pos) = self.receiver_override_checks[i];
+            while i < self.deferred_override_checks.len() {
+                let (want, raw, pos) = self.deferred_override_checks[i];
                 let got = self.member_with_receiver(raw, obj_ty);
                 if !self.is_assignable(want, got) {
                     self.error_at(pos, DIAG_INCORRECTLY_EXTENDS);
                 }
                 i += 1;
             }
-            self.receiver_override_checks.truncate(override_start);
+            self.deferred_override_checks.truncate(override_start);
             self.validate_index_members(obj_ty, inherited, Some(decl_scratch_start));
             self.prop_decl_scratch.truncate(decl_scratch_start);
             self.current_scope = save_scope;
@@ -10055,8 +10095,8 @@ impl<'a> Checker<'a> {
             while i < slot.prop_count {
                 let p = self.props[(slot.prop_start + i) as usize];
                 let mut storage = [0; 16];
-                let name = self.property_name(p, &mut storage);
-                if let Some(ty) = self.read_property(actual, name, p.hash) {
+                let name = self.property_key(p, &mut storage);
+                if let Some(ty) = self.read_property_key(actual, name, p.hash) {
                     self.infer_type_argument(p.ty, ty, start, depth + 1, merge);
                 }
                 i += 1;
@@ -10079,8 +10119,8 @@ impl<'a> Checker<'a> {
                     while j < obj.prop_count {
                         let property = self.props[(obj.prop_start + j) as usize];
                         let mut storage = [0; 16];
-                        let name = self.property_name(property, &mut storage);
-                        if kind == STRING_INDEX || is_numeric_property_name(name) {
+                        let key = self.property_key(property, &mut storage);
+                        if key.text().is_some_and(|name| kind == STRING_INDEX || is_numeric_property_name(name)) {
                             self.push_union_arm(property.ty);
                         }
                         j += 1;
@@ -11124,8 +11164,9 @@ impl<'a> Checker<'a> {
             if self.matched_buf[matched_start + j] == 0 {
                 let expected = self.props[prop_start + j];
                 let mut storage = [0; 16];
-                let name = self.property_name(expected, &mut storage);
-                if let Some((inherited, optional)) = self.lookup_boxed_member(BOX_OBJECT, name, expected.hash) {
+                let key = self.property_key(expected, &mut storage);
+                let boxed = key.text().and_then(|name| self.lookup_boxed_member(BOX_OBJECT, name, expected.hash));
+                if let Some((inherited, optional)) = boxed {
                     if (optional && !expected.is_optional()) || !self.is_assignable(expected.ty, inherited) {
                         incompatible_inherited = true;
                     }
@@ -11942,6 +11983,10 @@ impl<'a> Checker<'a> {
     }
 
     fn read_property(&mut self, ty: u32, name: &[u8], hash: u64) -> Option<u32> {
+        self.read_property_key(ty, ObjectKey::Text(name), hash)
+    }
+
+    fn read_property_key(&mut self, ty: u32, key: ObjectKey<'_>, hash: u64) -> Option<u32> {
         if let Some((start, end)) = self.union_range(ty) {
             let scratch = self.union_scratch.len();
             let mut i = start;
@@ -11951,7 +11996,7 @@ impl<'a> Checker<'a> {
                 if arm == TY_NULL || arm == TY_UNDEFINED {
                     continue;
                 }
-                if let Some((prop, _)) = self.lookup_prop_on_type(arm, name, hash) {
+                if let Some((prop, _)) = self.lookup_property_key(arm, key, hash) {
                     let specialized = if self.has_receiver_methods {
                         self.member_with_receiver(prop, arm)
                     } else {
@@ -11968,7 +12013,7 @@ impl<'a> Checker<'a> {
             }
             return Some(self.finish_union(scratch));
         }
-        let (property, _) = self.lookup_prop_on_type(ty, name, hash)?;
+        let (property, _) = self.lookup_property_key(ty, key, hash)?;
         Some(if self.has_receiver_methods { self.member_with_receiver(property, ty) } else { property })
     }
 
@@ -12020,6 +12065,9 @@ impl<'a> Checker<'a> {
         }
         if index == TY_STRING || index == TY_ANY {
             return self.read_index_access(base, STRING_INDEX, change);
+        }
+        if self.is_unique_symbol(index) {
+            return self.read_symbol_access(base, index, change);
         }
         if let Some(key) = self.string_literal_bytes(index) {
             return self.read_element_name(base, key, change);
@@ -13303,14 +13351,14 @@ impl<'a> Checker<'a> {
         for i in first..first + object.prop_count as usize {
             let property = self.props[i];
             let mut storage = [0; 16];
-            let name = self.property_name(property, &mut storage);
+            let name = self.property_key(property, &mut storage);
             let mut child = self.ast.node(pattern).first_child;
             let mut found = false;
             while child != NONE {
                 let parts = self.ast.binding_element_parts(child);
                 let key = if parts.property == NONE { parts.name } else { parts.property };
                 let binding = self.binding_property(child, key)?;
-                if self.property_matches(binding, name, property.hash) {
+                if self.property_key_matches(binding, name, property.hash) {
                     found = true;
                     break;
                 }

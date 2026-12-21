@@ -1690,7 +1690,18 @@ impl<'a> Parser<'a> {
         }
         let readonly = first != NONE;
         let name = if self.token == Kind::OpenBracketToken {
-            self.parse_computed_member_name("computed type member name")
+            let name = self.parse_computed_property_name(false);
+            if name != NONE {
+                let key = self.nodes[name as usize].first_child;
+                let expression = self.nodes[key as usize];
+                let named = expression.kind == Kind::Identifier as u16;
+                let qualified = expression.kind == NODE_PROPERTY_ACCESS_EXPRESSION
+                    && self.nodes[expression.first_child as usize].kind == Kind::Identifier as u16;
+                if !named && !qualified {
+                    self.require_type_semantics(self.nodes[name as usize].data, "computed type member name");
+                }
+            }
+            name
         } else if self.token == Kind::StringLiteral {
             self.parse_literal()
         } else {
