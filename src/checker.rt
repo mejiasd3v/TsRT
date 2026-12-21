@@ -451,7 +451,15 @@ pub struct ObjectProp {
 }
 
 #[derive(Clone, Copy)]
+struct DeferredMemberTypeArgument {
+    node: u32,
+    alias: u32,
+    heritage: bool,
+}
+
+#[derive(Clone, Copy)]
 enum DeferredBaseCheck {
+    Constraint { target: u32, argument: u32, pos: u32 },
     Override { target: u32, source: u32, pos: u32 },
     Overlap { first: ObjectProp, other: ObjectProp, own: Option<ObjectProp>, pos: u32 },
 }
@@ -1937,7 +1945,7 @@ struct Checker<'a> {
     arg_nodes_buf: Vec<CallArgument>,
     resolving_types: Vec<u32>,
     resolving_type_argument: bool,
-    deferred_property_type_argument: Option<(u32, u32)>,
+    deferred_member_type_argument: Option<DeferredMemberTypeArgument>,
     recursive_member_annotation: u32,
     has_recursive_member_unions: bool,
     interface_alias_floor: usize,
@@ -2090,7 +2098,7 @@ impl<'a> Checker<'a> {
             arg_nodes_buf: Vec::new(),
             resolving_types: Vec::new(),
             resolving_type_argument: false,
-            deferred_property_type_argument: None,
+            deferred_member_type_argument: None,
             recursive_member_annotation: NONE,
             has_recursive_member_unions: false,
             interface_alias_floor: 0,
@@ -6283,8 +6291,16 @@ impl<'a> Checker<'a> {
                 let bound = self.type_parameter_constraint(binding.parameter);
                 if bound != TY_UNRESOLVED && i < defaults_start {
                     let bound = self.substitute_type(bound, start, pos, 0)?;
-                    if !self.is_assignable(bound, binding.argument) {
-                        self.error_at(self.ast.first_token_start(written), DIAG_TYPE_ARGUMENT_CONSTRAINT);
+                    let written_pos = self.ast.first_token_start(written);
+                    if self.deferred_member_type_argument.is_some_and(|entry| entry.heritage && entry.node == written) {
+                        if !self.is_struct_object(bound) {
+                            return Err(CheckError { pos: written_pos, reason: "constraint on recursive interface base argument" });
+                        }
+                        self.deferred_base_checks.push(DeferredBaseCheck::Constraint {
+                            target: bound, argument: binding.argument, pos: written_pos,
+                        });
+                    } else if !self.is_assignable(bound, binding.argument) {
+                        self.error_at(written_pos, DIAG_TYPE_ARGUMENT_CONSTRAINT);
                         if self.has_indexed_types {
                             let parameter = self.struct_types[(binding.parameter - TY_STRUCT_BASE) as usize];
                             if self.index_type_parts(parameter.prop_start, STRUCT_KEYOF).is_some() {
@@ -6311,8 +6327,8 @@ impl<'a> Checker<'a> {
             } else {
                 let saved = self.resolving_type_argument;
                 self.resolving_type_argument = true;
-                let result = if let Some((_, alias)) = self.deferred_property_type_argument.filter(|&(node, _)| node == arg) {
-                    Ok(self.defer_generic_interface_ref(alias, self.bindings.len()))
+                let result = if let Some(reference) = self.deferred_member_type_argument.filter(|entry| entry.node == arg) {
+                    Ok(self.defer_generic_interface_ref(reference.alias, self.bindings.len()))
                 } else {
                     self.resolve_type_node(arg)
                 };
@@ -7744,15 +7760,15 @@ impl<'a> Checker<'a> {
         if let Some(ty) = self.defer_recursive_property_type(id) {
             return Ok(ty);
         }
-        let previous_argument = self.deferred_property_type_argument;
+        let previous_argument = self.deferred_member_type_argument;
         let previous_annotation = self.recursive_member_annotation;
-        self.deferred_property_type_argument = self.recursive_property_type_argument(id);
+        self.deferred_member_type_argument = self.recursive_property_type_argument(id);
         if self.interface_member && self.resolving_type_argument && self.interface_alias_floor != 0 {
             self.recursive_member_annotation = id;
         }
         let result = self.resolve_type_node(id);
         self.recursive_member_annotation = previous_annotation;
-        self.deferred_property_type_argument = previous_argument;
+        self.deferred_member_type_argument = previous_argument;
         result
     }
 
@@ -7789,7 +7805,7 @@ impl<'a> Checker<'a> {
         Some(if array { self.get_or_create_array_type(ty) } else { ty })
     }
 
-    fn recursive_property_type_argument(&self, id: u32) -> Option<(u32, u32)> {
+    fn recursive_property_type_argument(&self, id: u32) -> Option<DeferredMemberTypeArgument> {
         if !self.interface_member || !self.resolving_type_argument || self.resolving_types.is_empty() {
             return None;
         }
@@ -7805,7 +7821,8 @@ impl<'a> Checker<'a> {
         }
         let alias = self.recursive_interface_property_alias(argument)?;
         let interface = self.member_annotation_symbol(name_id)?;
-        (self.bound.symbols[interface as usize].flags & SYMBOL_INTERFACE != 0).then_some((argument, alias))
+        (self.bound.symbols[interface as usize].flags & SYMBOL_INTERFACE != 0)
+            .then_some(DeferredMemberTypeArgument { node: argument, alias, heritage: false })
     }
 
     fn recursive_interface_property_alias(&self, id: u32) -> Option<u32> {
@@ -8279,6 +8296,12 @@ impl<'a> Checker<'a> {
     fn check_deferred_bases(&mut self) {
         for check in std::mem::take(&mut self.deferred_base_checks) {
             match check {
+                DeferredBaseCheck::Constraint { target, argument, pos } => {
+                    let actual = self.resolved_property_alias_type(argument);
+                    if !self.is_assignable(target, actual) {
+                        self.error_at(pos, DIAG_TYPE_ARGUMENT_CONSTRAINT);
+                    }
+                }
                 DeferredBaseCheck::Override { target, source, pos } => {
                     if !self.is_assignable(target, source) {
                         self.error_at(pos, DIAG_INCORRECTLY_EXTENDS);
@@ -8418,8 +8441,19 @@ impl<'a> Checker<'a> {
             if self.generic_base_alias_cycle(base_sym_id, guard_start) {
                 return Ok(TY_ERROR);
             }
-            let ty = self.resolve_type_reference(base_sym_id, first_arg, base_name_pos)?;
-            return self.check_interface_base_type(ty, base_name_pos);
+            let saved = self.deferred_member_type_argument;
+            if self.resolving_type_argument && generic && bflags & SYMBOL_INTERFACE != 0
+                && first_arg != NONE && self.ast.node(first_arg).next_sibling == NONE
+            {
+                if let Some(alias) = self.recursive_member_alias(first_arg, self.interface_alias_floor) {
+                    self.deferred_member_type_argument = Some(DeferredMemberTypeArgument {
+                        node: first_arg, alias, heritage: true,
+                    });
+                }
+            }
+            let ty = self.resolve_type_reference(base_sym_id, first_arg, base_name_pos);
+            self.deferred_member_type_argument = saved;
+            return self.check_interface_base_type(ty?, base_name_pos);
         }
         if (bflags & SYMBOL_TYPE_ALIAS) != 0 {
             // Check alias-chain guard to avoid infinite loops on `type A = B; type B = A;`.
