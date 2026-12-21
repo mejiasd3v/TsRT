@@ -7492,18 +7492,19 @@ impl<'a> Checker<'a> {
     }
 
     fn resolve_property_type(&mut self, id: u32, optional: u32) -> Result<u32, CheckError> {
-        let ty = if id == NONE {
-            TY_ANY
-        } else if let Some(ty) = self.defer_recursive_property_type(id) {
-            ty
-        } else {
-            let previous = self.deferred_property_type_argument;
-            self.deferred_property_type_argument = self.recursive_property_type_argument(id);
-            let result = self.resolve_type_node(id);
-            self.deferred_property_type_argument = previous;
-            result?
-        };
+        let ty = if id == NONE { TY_ANY } else { self.resolve_interface_member_annotation(id)? };
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
+    }
+
+    fn resolve_interface_member_annotation(&mut self, id: u32) -> Result<u32, CheckError> {
+        if let Some(ty) = self.defer_recursive_property_type(id) {
+            return Ok(ty);
+        }
+        let previous = self.deferred_property_type_argument;
+        self.deferred_property_type_argument = self.recursive_property_type_argument(id);
+        let result = self.resolve_type_node(id);
+        self.deferred_property_type_argument = previous;
+        result
     }
 
     fn defer_recursive_property_type(&mut self, id: u32) -> Option<u32> {
@@ -7533,7 +7534,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         let alias = self.recursive_interface_property_alias(argument)?;
-        let interface = self.bound.resolve_type(self.bytes, self.current_scope, self.node_bytes(name_id))?;
+        let interface = self.member_annotation_symbol(name_id)?;
         (self.bound.symbols[interface as usize].flags & SYMBOL_INTERFACE != 0).then_some((argument, alias))
     }
 
@@ -7552,7 +7553,7 @@ impl<'a> Checker<'a> {
         if name.kind != Kind::Identifier as u16 || name.next_sibling != NONE {
             return None;
         }
-        let alias = self.bound.resolve_type(self.bytes, self.current_scope, self.node_bytes(annotation.first_child))?;
+        let alias = self.member_annotation_symbol(annotation.first_child)?;
         let info = &self.bound.symbols[alias as usize];
         if info.flags & SYMBOL_TYPE_ALIAS == 0 || !self.resolving_types.contains(&alias)
             || self.type_sym_types[alias as usize] != TY_RESOLVING
@@ -7591,6 +7592,14 @@ impl<'a> Checker<'a> {
         (self.bound.symbols[target as usize].flags & SYMBOL_INTERFACE != 0).then_some(alias)
     }
 
+    fn member_annotation_symbol(&self, name_id: u32) -> Option<u32> {
+        let name = self.node_bytes(name_id);
+        if self.method_params[self.method_param_floor..].iter().any(|&(local, _)| self.node_bytes(local) == name) {
+            return None;
+        }
+        self.bound.resolve_type(self.bytes, self.current_scope, name)
+    }
+
     fn add_parameter(&mut self, declaration: &parser::ParameterParts, arity: &mut DeclaredArity) {
         arity.count += 1;
         arity.defaults |= declaration.initializer != NONE;
@@ -7617,7 +7626,7 @@ impl<'a> Checker<'a> {
     fn declared_parameter_types(&mut self, declaration: &parser::ParameterParts) -> Result<(u32, u32), CheckError> {
         let pos = self.ast.node(declaration.name).data;
         let typed = if declaration.type_node != NONE {
-            self.resolve_type_node(declaration.type_node)?
+            self.resolve_interface_member_annotation(declaration.type_node)?
         } else if declaration.initializer != NONE {
             TY_UNRESOLVED
         } else if declaration.rest != NONE {
@@ -7806,7 +7815,7 @@ impl<'a> Checker<'a> {
             self.has_receiver_methods = true;
             TY_THIS_RETURN
         } else {
-            self.resolve_type_node(cur)?
+            self.resolve_interface_member_annotation(cur)?
         };
         let mut flags = self.signature_flags(&arity, type_params, self.ast.first_token_start(cur))?;
         if has_callback_receiver && (captured_rest.is_some() || tuple_union_rest != NONE) {
@@ -12619,7 +12628,7 @@ impl<'a> Checker<'a> {
         fallback_code: u32,
         capture_members: bool,
     ) -> Result<u32, CheckError> {
-        let target = self.unwrap_no_infer(target);
+        let target = self.resolved_property_alias_type(self.unwrap_no_infer(target));
         let expression = unwrap_parens(self.ast, expr_id);
         let asserted_operand = unwrap_non_null(self.ast, expression);
         let operand_kind = self.ast.node(asserted_operand).kind;
