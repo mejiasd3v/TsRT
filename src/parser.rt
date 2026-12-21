@@ -737,7 +737,7 @@ impl<'a> Parser<'a> {
         (self.scanner.token_flags() & FLAG_PRECEDING_LINE_BREAK) != 0
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn next_token(&mut self) -> Kind {
         let kind = self.scanner.scan();
         if let Some(err) = self.scanner.error() {
