@@ -71,7 +71,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn collect_call_arguments(
-        &mut self, first: u32, spread: u32, arity: CallArity, requires_fixed_spread: bool,
+        &mut self, first: u32, spread: u32, parameters: Option<(CallArity, bool)>,
     ) -> Result<bool, CheckError> {
         let start = self.arg_nodes_buf.len();
         let mut arg = first;
@@ -97,6 +97,9 @@ impl<'a> Checker<'a> {
             }
             return Ok(true);
         }
+        let Some((arity, requires_fixed_spread)) = parameters else {
+            return Err(CheckError { pos: self.ast.node(spread).data, reason: "method overload spread requires a fixed tuple" });
+        };
         let argc = self.arg_nodes_buf.len() - start;
         if requires_fixed_spread && self.is_struct_array(ty) {
             self.arg_nodes_buf.truncate(start);
@@ -161,6 +164,21 @@ impl<'a> Checker<'a> {
         type_arg_count: u32, context: u32, pos: u32, receiver: CallReceiver,
     ) -> Result<u32, CheckError> {
         let target = self.call_target(ty);
+        if let Some(overload) = self.overload_slot(target) {
+            let from = overload.prop_start as usize;
+            let signatures = &self.type_list[from..from + overload.prop_count as usize];
+            if signatures.iter().all(|&method| self.callable_type(method)
+                .is_some_and(|signature| signature.table_mask & METHOD_CALLABLE != 0))
+            {
+                let nodes = self.arg_nodes_buf.len();
+                self.collect_call_arguments(first_arg, spread, None)?;
+                let result = self.check_overload_application(
+                    overload, nodes, first_type_arg, type_arg_count, context, pos, receiver,
+                );
+                self.arg_nodes_buf.truncate(nodes);
+                return result;
+            }
+        }
         let signature = self.callable_type(target).or_else(|| {
             let overload = self.overload_slot(target)?;
             if overload.prop_count != 1 {
@@ -178,7 +196,7 @@ impl<'a> Checker<'a> {
         let generic = sig.table_mask & CALLABLE_TYPE_COUNT_MASK != 0;
         let arity = CallArity::from_signature(sig);
         // A homogeneous array cannot determine a pack's prefix length.
-        if !self.collect_call_arguments(first_arg, spread, arity, sig.kind == STRUCT_PACKED_CALLABLE)? {
+        if !self.collect_call_arguments(first_arg, spread, Some((arity, sig.kind == STRUCT_PACKED_CALLABLE)))? {
             return Ok(if generic { TY_ERROR } else { sig.type_sym_id });
         }
         let required = self.signature_receiver(sig);

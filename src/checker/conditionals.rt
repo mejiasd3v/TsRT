@@ -467,7 +467,16 @@ impl<'a> Checker<'a> {
         if shape.distribute != NONE && shape.check == TY_NEVER {
             return Ok(TY_NEVER);
         }
-        if self.conditionals.suspending != 0 || self.conditional_input_pending(shape.check, shape, false)?
+        // A callable pattern observes the call signature. Generic members on
+        // the input object cannot keep that signature's captures unresolved.
+        let check_input = if self.is_struct_object(shape.check)
+            && (self.callable_type(shape.pattern).is_some() || self.conditional_rest_callable(shape.pattern).is_some())
+        {
+            self.call_target(shape.check)
+        } else {
+            shape.check
+        };
+        if self.conditionals.suspending != 0 || self.conditional_input_pending(check_input, shape, false)?
             || self.conditional_input_pending(shape.pattern, shape, true)?
         {
             if bindings != self.bindings.len() {

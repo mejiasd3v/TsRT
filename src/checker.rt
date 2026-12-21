@@ -3258,6 +3258,59 @@ impl<'a> Checker<'a> {
         ty
     }
 
+    fn merge_method_overloads(&mut self, prior: ObjectProp, added: ObjectProp, keep_group: bool) -> u32 {
+        let old = self.method_without_optional(prior.ty);
+        let new = self.method_without_optional(added.ty);
+        let merged = self.merge_overloads(old, new, keep_group);
+        let merged = self.order_method_overload_literals(old, new, merged);
+        if prior.is_optional() && added.is_optional() {
+            self.union_of(merged, TY_UNDEFINED)
+        } else {
+            merged
+        }
+    }
+
+    fn order_method_overload_literals(&mut self, old: u32, new: u32, merged: u32) -> u32 {
+        let prior = self.overload_slot(old);
+        let order = prior.filter(|slot| slot.type_sym_id != NONE)
+            .and_then(|slot| self.overload_slot(slot.type_sym_id));
+        let new_literal = self.callable_type(new).is_some_and(|sig| self.signature_has_literal_parameter(sig));
+        if order.is_none() && !new_literal {
+            return merged;
+        }
+        let scratch = self.callable_scratch.len();
+        if let Some(slot) = order.or(prior) {
+            let from = slot.prop_start as usize;
+            for i in from..from + slot.prop_count as usize {
+                let ty = self.type_list[i];
+                if self.callable_type(ty).is_some_and(|sig| self.signature_has_literal_parameter(sig)) {
+                    self.callable_scratch.push(ty);
+                }
+            }
+        } else if self.callable_type(old).is_some_and(|sig| self.signature_has_literal_parameter(sig)) {
+            self.callable_scratch.push(old);
+        }
+        if self.callable_scratch.len() == scratch {
+            return merged;
+        }
+        // Literal candidates preserve source order across merged declarations.
+        if new_literal {
+            self.callable_scratch.push(new);
+        }
+        let slot = self.overload_slot(merged).unwrap();
+        let from = slot.prop_start as usize;
+        let end = from + slot.prop_count as usize;
+        for i in from..end {
+            let ty = self.type_list[i];
+            if !self.callable_type(ty).is_some_and(|sig| self.signature_has_literal_parameter(sig)) {
+                self.callable_scratch.push(ty);
+            }
+        }
+        let invocation = self.finish_overloads(scratch, slot.prop_count);
+        self.callable_scratch.extend_from_slice(&self.type_list[from..end]);
+        self.finish_overloads_with_invocation(scratch, slot.table_mask, invocation)
+    }
+
     fn method_without_optional(&self, ty: u32) -> u32 {
         if let Some((start, end)) = self.union_range(ty) {
             if end - start == 2 && self.type_list[start] == TY_UNDEFINED {
@@ -4226,7 +4279,10 @@ impl<'a> Checker<'a> {
                     if !prop.is_optional() && self.ast.node(prop.node_id()).kind == NODE_METHOD_SIGNATURE {
                         if let Some(spec) = Self::boxed_method_signature(family, name) {
                             let builtin = self.lib_signature(spec);
-                            return Some((self.merge_overloads(builtin, prop.ty, false), false));
+                            let methods = self.overload_slot(prop.ty).map_or(prop.ty, |slot| {
+                                if slot.type_sym_id == NONE { prop.ty } else { slot.type_sym_id }
+                            });
+                            return Some((self.merge_overloads(builtin, methods, false), false));
                         }
                     }
                     return Some((prop.ty, prop.is_optional()));
@@ -6849,10 +6905,16 @@ impl<'a> Checker<'a> {
                 let prev_id = self.prop_scratch[i].node_id();
                 let prev = self.ast.node(prev_id);
                 if prev.kind == NODE_METHOD_SIGNATURE && node.kind == NODE_METHOD_SIGNATURE {
-                    return Err(CheckError { pos: name.data, reason: "method overloads" });
+                    let prior = self.prop_scratch[i];
+                    if prior.is_optional() != property.is_optional() {
+                        self.error_at(name.data, DIAG_OVERLOAD_OPTIONALITY);
+                    }
+                    self.prop_scratch[i].ty = self.merge_method_overloads(prior, property, true);
+                    self.prop_scratch[i].decl_node = property.decl_node & !(optional & !prior.decl_node);
+                } else {
+                    self.error_at(self.ast.node(self.member_name(prev_id)).data, DIAG_DUPLICATE_IDENTIFIER);
+                    self.error_at(name.data, DIAG_DUPLICATE_IDENTIFIER);
                 }
-                self.error_at(self.ast.node(self.member_name(prev_id)).data, DIAG_DUPLICATE_IDENTIFIER);
-                self.error_at(name.data, DIAG_DUPLICATE_IDENTIFIER);
             } else {
                 self.prop_scratch.push(property);
             }
@@ -7269,21 +7331,15 @@ impl<'a> Checker<'a> {
                 if prev_iface != NONE && mn.kind == NODE_METHOD_SIGNATURE
                     && self.ast.node(prev_prop.node_id()).kind == NODE_METHOD_SIGNATURE
                 {
-                    if family.is_none() {
-                        return Err(CheckError { pos: pnn.data, reason: "method overloads" });
+                    if self.has_receiver_methods && (self.member_returns_receiver(prev_prop.ty)
+                        || self.member_returns_receiver(pty))
+                    {
+                        return Err(CheckError { pos: pnn.data, reason: "overloads with polymorphic this return" });
                     }
                     if emit_diags && prev_prop.is_optional() != (optional != 0) {
                         self.error_at(pnn.data, DIAG_OVERLOAD_OPTIONALITY);
                     }
-                    let old = self.method_without_optional(prev_prop.ty);
-                    let new = self.method_without_optional(pty);
-                    let merged = self.merge_overloads(old, new, prev_iface == decl_id);
-                    let ty = if prev_prop.is_optional() && optional != 0 {
-                        self.union_of(merged, TY_UNDEFINED)
-                    } else {
-                        merged
-                    };
-                    self.prop_scratch[prev_idx].ty = ty;
+                    self.prop_scratch[prev_idx].ty = self.merge_method_overloads(prev_prop, property, prev_iface == decl_id);
                     self.prop_scratch[prev_idx].decl_node = property.decl_node & !(optional & !prev_prop.decl_node);
                     self.prop_decl_scratch[owner_slot] = decl_id;
                     member = mn.next_sibling;
@@ -9292,7 +9348,7 @@ impl<'a> Checker<'a> {
             if spread != NONE && !valid_type_count {
                 return Err(CheckError { pos: self.ast.node(spread).data, reason: "spread call with mismatched type argument count" });
             }
-            if !self.collect_call_arguments(first_arg, spread, arity, false)? {
+            if !self.collect_call_arguments(first_arg, spread, Some((arity, false)))? {
                 self.direct_self_call = save_direct_self;
                 if generic_count != 0 {
                     return Ok(TY_ERROR);
@@ -10152,7 +10208,12 @@ impl<'a> Checker<'a> {
         let before = self.diagnostics.len();
         let mut i = 0usize;
         while i < supplied {
-            let arg = self.arg_nodes_buf[nodes + i].node;
+            let argument = self.arg_nodes_buf[nodes + i];
+            if argument.ty != TY_UNRESOLVED {
+                i += 1;
+                continue;
+            }
+            let arg = argument.node;
             let inner = unwrap_parens(self.ast, arg);
             if is_callable_expression(self.ast.node(inner).kind) {
                 let context = self.overload_callback_context(overload, supplied, type_arg_count, i, inner)?;
@@ -10226,10 +10287,17 @@ impl<'a> Checker<'a> {
             }
             let parameter = self.contextual_parameter_type(candidate, index);
             let target = self.call_target(self.method_without_optional(parameter));
+            let method = candidate.table_mask & METHOD_CALLABLE != 0;
             let Some(callback) = self.callable_type(target) else {
+                if method && matches!(self.literal_base(parameter), TY_STRING | TY_NUMBER | TY_BOOLEAN | TY_SYMBOL
+                    | TY_NULL | TY_UNDEFINED | TY_VOID | TY_NEVER)
+                {
+                    continue;
+                }
                 return Err(CheckError { pos, reason: "contextual callback in overload resolution" });
             };
-            if callback.table_mask & (CALLABLE_TYPE_COUNT_MASK | REST_PARAMETER) != 0
+            if callback.table_mask & CALLABLE_TYPE_COUNT_MASK != 0
+                || !method && callback.table_mask & REST_PARAMETER != 0
                 || self.signature_receiver(callback) != TY_UNRESOLVED
             {
                 return Err(CheckError { pos, reason: "generic, rest or receiver callback in overload resolution" });
@@ -10239,7 +10307,7 @@ impl<'a> Checker<'a> {
                 let b = callback.prop_start as usize;
                 let count = first.prop_count as usize;
                 if first.prop_count != callback.prop_count
-                    || (first.table_mask ^ callback.table_mask) & OPTIONAL_PARAMETER_MASK != 0
+                    || (first.table_mask ^ callback.table_mask) & (OPTIONAL_PARAMETER_MASK | REST_PARAMETER) != 0
                     || self.type_list[a..a + count] != self.type_list[b..b + count]
                 {
                     return Err(CheckError { pos, reason: "different contextual callback parameters in overload resolution" });
