@@ -1510,7 +1510,16 @@ impl CheckedProgram {
 #[derive(Clone, Copy)]
 struct FlowKey {
     symbol: u32,
+    // For x.a.b, receiver is the name node for a and property is b.
+    // A simple x.b has no receiver component.
+    receiver: u32,
     property: u32,
+}
+
+impl FlowKey {
+    fn root(symbol: u32) -> Self {
+        Self { symbol, receiver: NONE, property: NONE }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2193,10 +2202,7 @@ impl<'a> Checker<'a> {
         let mut i = head;
         while i != NONE && (i as usize) >= floor {
             let fact = self.flow_facts[i as usize];
-            if (i as usize) < ceiling && (fact.key.property == key.property
-                || (fact.key.property != NONE && key.property != NONE
-                    && self.flow_property_name(fact.key.property) == self.flow_property_name(key.property)))
-            {
+            if (i as usize) < ceiling && self.same_flow_key(fact.key, key) {
                 return i;
             }
             i = fact.previous;
@@ -2248,24 +2254,13 @@ impl<'a> Checker<'a> {
                 let symbol = self.bound.lookup_export(self.bytes, namespace, key)?;
                 let flags = self.bound.symbols[symbol as usize].flags;
                 return if flags & SYMBOL_VALUE != 0 && flags & (SYMBOL_FUNCTION | SYMBOL_VALUE_MODULE) == 0 {
-                    Some(FlowKey { symbol, property: NONE })
+                    Some(FlowKey::root(symbol))
                 } else {
                     None
                 };
             }
         }
-        let (base, property) = if n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            (unwrap_non_null(self.ast, n.first_child), self.ast.node(n.first_child).next_sibling)
-        } else if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
-            let index = self.literal_origin(self.ast.node(n.first_child).next_sibling);
-            let key = self.ast.node(index);
-            if !is_string_literal_expression(key.kind) || self.literal_text(index).is_err() {
-                return None;
-            }
-            (unwrap_non_null(self.ast, n.first_child), index)
-        } else {
-            (id, NONE)
-        };
+        let (base, property) = self.flow_access(id).unwrap_or((id, NONE));
         if self.ast.node(base).kind == Kind::ThisKeyword as u16 && self.current_function_receiver().is_some() {
             return Some(FlowKey { property, ..self.receiver_flow_key() });
         }
@@ -2276,7 +2271,47 @@ impl<'a> Checker<'a> {
         if (self.bound.symbols[symbol as usize].flags & SYMBOL_FUNCTION) != 0 {
             return None;
         }
-        Some(FlowKey { symbol, property })
+        Some(FlowKey { symbol, receiver: NONE, property })
+    }
+
+    fn flow_access(&self, id: u32) -> Option<(u32, u32)> {
+        let n = self.ast.node(id);
+        if n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            Some((unwrap_non_null(self.ast, n.first_child), self.ast.node(n.first_child).next_sibling))
+        } else if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+            let index = self.literal_origin(self.ast.node(n.first_child).next_sibling);
+            let key = self.ast.node(index);
+            if !is_string_literal_expression(key.kind) || self.literal_text(index).is_err() {
+                return None;
+            }
+            Some((unwrap_non_null(self.ast, n.first_child), index))
+        } else {
+            None
+        }
+    }
+
+    // Predicates can narrow a second property. Other guards, such as a
+    // discriminant test, still require a direct property of the root.
+    fn reference_key(&self, expr: u32) -> Option<FlowKey> {
+        if let Some(key) = self.flow_key(expr) {
+            return Some(key);
+        }
+        let (base, property) = self.flow_access(unwrap_non_null(self.ast, expr))?;
+        let key = self.flow_key(base)?;
+        (key.property != NONE).then_some(FlowKey { receiver: key.property, property, ..key })
+    }
+
+    fn same_property(&self, a: u32, b: u32) -> bool {
+        a == b || a != NONE && b != NONE && self.flow_property_name(a) == self.flow_property_name(b)
+    }
+
+    fn same_flow_key(&self, a: FlowKey, b: FlowKey) -> bool {
+        a.symbol == b.symbol && self.same_property(a.receiver, b.receiver) && self.same_property(a.property, b.property)
+    }
+
+    fn is_flow_prefix(&self, key: FlowKey, fact: FlowKey) -> bool {
+        key.symbol == fact.symbol && fact.property != NONE && (key.property == NONE
+            || key.receiver == NONE && self.same_property(key.property, fact.receiver))
     }
 
     fn flow_property_name(&self, id: u32) -> Cow<'a, [u8]> {
@@ -2290,7 +2325,7 @@ impl<'a> Checker<'a> {
 
     fn receiver_flow_key(&self) -> FlowKey {
         // This extra flow slot has no bound symbol or assignment target.
-        FlowKey { symbol: self.sym_types.len() as u32, property: NONE }
+        FlowKey::root(self.sym_types.len() as u32)
     }
 
     fn apply_guard(&mut self, guard: Option<Guard>, when_true: bool) {
@@ -2406,8 +2441,15 @@ impl<'a> Checker<'a> {
     }
 
     fn guard_value_type_before(&mut self, key: FlowKey, pos: u32, ceiling: usize) -> Option<u32> {
-        let root = FlowKey { symbol: key.symbol, property: NONE };
-        let fact = self.flow_fact_index_before(root, self.flow_floor, ceiling);
+        if key.property != NONE {
+            let outer = FlowKey { property: key.receiver, receiver: NONE, ..key };
+            let ty = self.guard_value_type_before(outer, pos, ceiling)?;
+            let name = self.flow_property_name(key.property);
+            let prop = self.read_named_access(ty, &name, hash_bytes(&name), None)?;
+            let fact = self.flow_fact_index_before(key, self.flow_floor, ceiling);
+            return Some(if fact == NONE { prop } else { self.flow_facts[fact as usize].ty });
+        }
+        let fact = self.flow_fact_index_before(key, self.flow_floor, ceiling);
         let ty = if fact != NONE {
             self.flow_facts[fact as usize].ty
         } else if key.symbol as usize == self.sym_types.len() {
@@ -2433,13 +2475,7 @@ impl<'a> Checker<'a> {
                 declared
             }
         };
-        if key.property == NONE {
-            return Some(self.resolved_member_union(ty));
-        }
-        let name = self.flow_property_name(key.property);
-        let prop = self.read_named_access(ty, &name, hash_bytes(&name), None)?;
-        let fact = self.flow_fact_index_before(key, self.flow_floor, ceiling);
-        Some(if fact == NONE { prop } else { self.flow_facts[fact as usize].ty })
+        Some(self.resolved_member_union(ty))
     }
 
     fn partition_typeof_guard(&mut self, ty: u32, target: u32, pos: u32) -> Result<(u32, u32), CheckError> {
@@ -2490,7 +2526,7 @@ impl<'a> Checker<'a> {
                 let access = self.ast.node(unwrap_non_null(self.ast, expr));
                 let receiver = self.ast.node(unwrap_parens(self.ast, access.first_child));
                 let asserts_receiver = receiver.kind == NODE_NON_NULL_EXPRESSION;
-                let base = FlowKey { symbol: key.symbol, property: NONE };
+                let base = FlowKey::root(key.symbol);
                 let root_ty = self.guard_value_type(base, pos)?;
                 if let Some((start, end)) = self.union_range(root_ty) {
                     let name = self.node_bytes(key.property);
@@ -2694,20 +2730,22 @@ impl<'a> Checker<'a> {
     fn combine_predicate_conditions(
         &mut self, id: u32, left: Option<Guard>, right: Option<Guard>, and: bool, checkpoint: usize,
     ) -> Result<Guard, CheckError> {
-        let same_key = |a: FlowKey, b: FlowKey| a.symbol == b.symbol && (a.property == b.property
-            || a.property != NONE && b.property != NONE && self.flow_property_name(a.property) == self.flow_property_name(b.property));
         let guard = left.filter(|g| g.predicate).or(right.filter(|g| g.predicate)).unwrap();
         let pos = self.ast.first_token_start(id);
-        if left.is_some_and(|g| g.predicate && !same_key(g.key, guard.key))
-            || right.is_some_and(|g| g.predicate && !same_key(g.key, guard.key))
+        if left.is_some_and(|g| g.predicate && !self.same_flow_key(g.key, guard.key))
+            || right.is_some_and(|g| g.predicate && !self.same_flow_key(g.key, guard.key))
         {
             return Err(CheckError { pos, reason: "compound condition has predicates for different arguments" });
         }
         if self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment && fact.key.symbol == guard.key.symbol) {
             return Err(CheckError { pos, reason: "assignment to predicate argument in compound condition" });
         }
-        let left = left.filter(|g| same_key(g.key, guard.key));
-        let right = right.filter(|g| same_key(g.key, guard.key));
+        // A single Guard cannot carry both an optional receiver and its leaf.
+        if guard.key.receiver != NONE && [left, right].into_iter().flatten().any(|g| self.is_flow_prefix(g.key, guard.key)) {
+            return Err(CheckError { pos, reason: "compound predicate also narrows its receiver" });
+        }
+        let left = left.filter(|g| self.same_flow_key(g.key, guard.key));
+        let right = right.filter(|g| self.same_flow_key(g.key, guard.key));
         let Some(incoming) = self.guard_value_type_before(guard.key, pos, checkpoint) else { return Ok(guard); };
         let left = left.unwrap_or(Guard {
             key: guard.key, when_true: incoming, when_false: incoming, predicate: true,
@@ -2735,7 +2773,7 @@ impl<'a> Checker<'a> {
         let key = if expr.kind == Kind::ThisKeyword as u16 && self.class_receiver(pos).is_ok() {
             Some(self.receiver_flow_key())
         } else {
-            self.flow_key(argument.node)
+            self.reference_key(argument.node)
         };
         let Some(key) = key else {
             // An assertion breaks the reference chain. The argument still
@@ -2755,6 +2793,17 @@ impl<'a> Checker<'a> {
             }
             return Ok(None);
         };
+        if key.receiver != NONE {
+            // Stripping a non-null assertion can make a later write appear
+            // to reset a different reference than the predicate narrowed.
+            let access = self.ast.node(unwrap_non_null(self.ast, argument.node));
+            let receiver = self.ast.node(unwrap_parens(self.ast, access.first_child));
+            if receiver.kind == NODE_NON_NULL_EXPRESSION
+                || self.ast.node(unwrap_parens(self.ast, receiver.first_child)).kind == NODE_NON_NULL_EXPRESSION
+            {
+                return Err(CheckError { pos, reason: "non-null receiver in nested predicate" });
+            }
+        }
         let Some(ty) = self.guard_value_type(key, pos) else { return Ok(None); };
         let target = argument.asserted;
         if matches!(ty, TY_ERROR | TY_UNRESOLVED) || matches!(target, TY_ERROR | TY_UNRESOLVED) {
@@ -10441,7 +10490,7 @@ impl<'a> Checker<'a> {
         if needs_assigned
             && (((ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) == 0) || used_before_decl)
         {
-            let key = FlowKey { symbol: sym_id, property: NONE };
+            let key = FlowKey::root(sym_id);
             let fact = self.flow_fact_index(key, self.flow_floor);
             if fact != NONE && !self.includes_type(self.flow_facts[fact as usize].ty, TY_UNDEFINED) {
                 return false;
@@ -10522,7 +10571,7 @@ impl<'a> Checker<'a> {
             // After TS2454, TypeScript uses the declared type for the rest of the expression.
             return Ok(declared);
         }
-        let key = FlowKey { symbol: sym_id, property: NONE };
+        let key = FlowKey::root(sym_id);
         let fallback = if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
             TY_UNDEFINED
         } else {
@@ -10674,7 +10723,7 @@ impl<'a> Checker<'a> {
         } else {
             declared
         };
-        Ok(Some(self.flow_type(FlowKey { symbol, property: NONE }, fallback)))
+        Ok(Some(self.flow_type(FlowKey::root(symbol), fallback)))
     }
 
     fn check_one_parameter_initializer(&mut self, index: usize) -> Result<(), CheckError> {
@@ -13934,7 +13983,7 @@ impl<'a> Checker<'a> {
                     return Ok(TY_ERROR);
                 }
                 let declared = self.resolve_variable_symbol(symbol)?;
-                let key = FlowKey { symbol, property: NONE };
+                let key = FlowKey::root(symbol);
                 return Ok(if writing { declared } else { self.flow_type(key, declared) });
             }
         }
@@ -14028,7 +14077,7 @@ impl<'a> Checker<'a> {
         if let Some(ty) = self.read_named_access(obj_ty, prop_bytes, hash, change) {
             self.guard_pending_class_method(ty, prop_node.data)?;
             if mode == AccessMode::Read && !self.flow_heads.is_empty() {
-                if let Some(key) = self.flow_key(access_id) {
+                if let Some(key) = self.reference_key(access_id) {
                     return Ok(self.flow_type(key, ty));
                 }
             }
@@ -14493,7 +14542,7 @@ impl<'a> Checker<'a> {
         if let Some(ty) = known {
             self.guard_pending_class_method(ty, idx_pos)?;
             if !writing && !self.flow_heads.is_empty() {
-                if let Some(key) = self.flow_key(access_id) {
+                if let Some(key) = self.reference_key(access_id) {
                     return Ok(self.flow_type(key, ty));
                 }
             }
@@ -14791,7 +14840,7 @@ impl<'a> Checker<'a> {
                     self.error_at(node.data, DIAG_ASSIGN_CONST);
                     TY_ERROR
                 } else {
-                    flow = Some(FlowKey { symbol, property: NONE });
+                    flow = Some(FlowKey::root(symbol));
                     self.resolve_variable_symbol(symbol)?
                 }
             } else {
@@ -14799,11 +14848,11 @@ impl<'a> Checker<'a> {
             }
         } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             let ty = self.check_property_access_mode(lhs, AccessMode::assignment(modifying), None)?;
-            flow = self.flow_key(lhs);
+            flow = self.reference_key(lhs);
             ty
         } else if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
             let ty = self.check_element_access_mode(lhs, AccessMode::assignment(modifying), Some(&mut element_receiver))?;
-            flow = self.flow_key(lhs);
+            flow = self.reference_key(lhs);
             ty
         } else {
             return Err(CheckError { pos, reason: "assignment target" });
@@ -15896,7 +15945,7 @@ impl<'a> Checker<'a> {
         if actual != TY_UNRESOLVED {
             let flow = self.assigned_flow_type(declared, actual);
             if flow != declared {
-                let key = FlowKey { symbol, property: NONE };
+                let key = FlowKey::root(symbol);
                 if self.binding_read_ahead {
                     self.deferred_binding_flow.push((self.active_binding, key, flow));
                 }
@@ -16152,7 +16201,7 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos, reason: "forward inference of an evolving nullish variable" });
             }
             self.sym_flags_ext[symbol as usize] |= EXT_NO_TYPE_ANN;
-            self.record_flow(FlowKey { symbol, property: NONE }, ty);
+            self.record_flow(FlowKey::root(symbol), ty);
             return Ok(TY_ANY);
         }
         self.widen_inferred(ty, pos, DIAG_IMPLICIT_ANY_VAR)
@@ -16348,7 +16397,7 @@ impl<'a> Checker<'a> {
                         self.sym_flags_ext[sym_id as usize] &= !EXT_UNINIT;
                         if self.diagnostics.len() == before && self.types_structurally_equal(want, existing) {
                             let ty = self.assigned_flow_type(existing, actual);
-                            self.record_assignment_flow(FlowKey { symbol: sym_id, property: NONE }, ty);
+                            self.record_assignment_flow(FlowKey::root(sym_id), ty);
                         }
                     }
                     want
@@ -16390,13 +16439,17 @@ impl<'a> Checker<'a> {
     }
 
     fn record_assignment_flow(&mut self, key: FlowKey, ty: u32) {
-        if key.property == NONE && self.has_property_flow {
+        if self.has_property_flow && key.receiver == NONE && self.has_active_flow(key.symbol) {
             let mut i = self.flow_heads[key.symbol as usize];
             while i != NONE && (i as usize) >= self.flow_floor {
                 let fact = self.flow_facts[i as usize];
-                if fact.key.property != NONE && self.flow_fact_index(fact.key, self.flow_floor) == i {
+                if self.is_flow_prefix(key, fact.key) && self.flow_fact_index(fact.key, self.flow_floor) == i {
+                    let base = if key.property == NONE && fact.key.receiver != NONE {
+                        let name = self.flow_property_name(fact.key.receiver);
+                        self.read_property(ty, &name, hash_bytes(&name)).unwrap_or(TY_ERROR)
+                    } else { ty };
                     let name = self.flow_property_name(fact.key.property);
-                    let declared = self.read_property(ty, &name, hash_bytes(&name)).unwrap_or(TY_ERROR);
+                    let declared = self.read_property(base, &name, hash_bytes(&name)).unwrap_or(TY_ERROR);
                     self.record_flow_fact(fact.key, declared, true);
                 }
                 i = fact.previous;
@@ -16471,7 +16524,7 @@ impl<'a> Checker<'a> {
         if self.diagnostics.len() == before {
             let ty = self.assigned_flow_type(want, got);
             if ty != want {
-                self.record_flow(FlowKey { symbol, property: NONE }, ty);
+                self.record_flow(FlowKey::root(symbol), ty);
             }
         }
         Ok(())
@@ -16716,11 +16769,7 @@ impl<'a> Checker<'a> {
                     let mut fact = self.flow_facts[j];
                     if fact.assignment && self.flow_fact_index(fact.key, start) == j as u32
                         && !self.flow_joins[joins_start..join_end].iter().any(|then_fact| {
-                            then_fact.key.symbol == fact.key.symbol
-                                && (then_fact.key.property == fact.key.property
-                                    || (then_fact.key.property != NONE && fact.key.property != NONE
-                                        && self.flow_property_name(then_fact.key.property)
-                                            == self.flow_property_name(fact.key.property)))
+                            self.same_flow_key(then_fact.key, fact.key)
                         })
                     {
                         let incoming = self.guard_value_type_before(fact.key, pos, start).unwrap_or(TY_ERROR);
@@ -16915,10 +16964,7 @@ impl<'a> Checker<'a> {
             let mut fact = self.flow_facts[i];
             if self.flow_fact_index(fact.key, flow_start) != i as u32
                 || exits[exit_start..previous_end].iter().any(|exit| {
-                    exit.key.symbol == fact.key.symbol
-                        && (exit.key.property == fact.key.property
-                            || exit.key.property != NONE && fact.key.property != NONE
-                                && self.flow_property_name(exit.key.property) == self.flow_property_name(fact.key.property))
+                    self.same_flow_key(exit.key, fact.key)
                 })
             {
                 continue;
@@ -17112,10 +17158,11 @@ impl<'a> Checker<'a> {
             if frame.fn_id != self.current_fn_id {
                 break;
             }
-            let symbol = &self.bound.symbols[key.symbol as usize];
-            if symbol.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
-                && (frame.body_start..frame.body_end).contains(&symbol.name_start)
-            {
+            // The synthetic `this` flow slot has no bound symbol.
+            if self.bound.symbols.get(key.symbol as usize).is_some_and(|symbol| {
+                symbol.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
+                    && (frame.body_start..frame.body_end).contains(&symbol.name_start)
+            }) {
                 continue;
             }
             // A checked assignment to a subset of the full declared union
@@ -17142,11 +17189,13 @@ impl<'a> Checker<'a> {
                     self.loop_frames[i].write_only_enums.push(key.symbol);
                 }
             }
-            if key.property == NONE && self.has_property_flow {
+            if key.receiver == NONE && self.has_property_flow && self.has_active_flow(key.symbol) {
                 let mut fact = self.flow_heads[key.symbol as usize];
                 while fact != NONE && (fact as usize) >= self.flow_floor {
                     let flow = self.flow_facts[fact as usize];
-                    if flow.key.property != NONE {
+                    // A fact first established in this iteration is discarded
+                    // on the back edge. An entry fact must survive the write.
+                    if (fact as usize) < entry && self.is_flow_prefix(key, flow.key) {
                         return Err(CheckError { pos, reason: "loop assignment resets property flow" });
                     }
                     fact = flow.previous;
@@ -17328,7 +17377,7 @@ impl<'a> Checker<'a> {
             if self.ast.node(list).flags == parser::NODE_FLAG_VAR {
                 self.sym_flags_ext[symbol as usize] |= EXT_UNINIT;
             }
-            self.record_assignment_flow(FlowKey { symbol, property: NONE }, ty);
+            self.record_assignment_flow(FlowKey::root(symbol), ty);
         } else {
             let pos = self.ast.first_token_start(lhs);
             let (want, _, flow) = self.assignment_target(lhs, false)?;
@@ -17413,11 +17462,18 @@ impl<'a> Checker<'a> {
             guard = self.condition_guard(condition)?;
         }
         let mut frame = self.loop_frames.pop().unwrap();
-        self.rewind_flow(if iteration { after_initializer } else { start });
+        if iteration && list == NONE {
+            // An existing target is assigned only if the iterator produces a
+            // value. Join that write (and any property resets) with zero trips.
+            self.reachable = reaches_back_edge || frame.breaks;
+            self.join_branch_facts(id, after_initializer, self.flow_joins.len(), true);
+        } else {
+            self.rewind_flow(after_initializer);
+        }
         // Even unreachable code after an infinite loop is type checked.
         // It sees the declared enum, not the member assigned before entry.
         for symbol in frame.write_only_enums {
-            self.record_flow(FlowKey { symbol, property: NONE }, self.sym_types[symbol as usize]);
+            self.record_flow(FlowKey::root(symbol), self.sym_types[symbol as usize]);
         }
         let condition_exit = condition_kind != Kind::TrueKeyword as u16 && (!is_do || reaches_back_edge);
         self.reachable = was_reachable && (iteration || condition_exit || frame.breaks);
@@ -17563,7 +17619,7 @@ impl<'a> Checker<'a> {
             {
                 return None;
             }
-            let ty = self.flow_type(FlowKey { symbol: sym, property: NONE }, self.sym_types[sym as usize]);
+            let ty = self.flow_type(FlowKey::root(sym), self.sym_types[sym as usize]);
             if matches!(ty, TY_TRUE | TY_FALSE)
                 || ty >= TY_STRUCT_BASE && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_LITERAL
             {
@@ -17778,7 +17834,7 @@ impl<'a> Checker<'a> {
                 if param.sym_id != NONE && param.default_flow != TY_UNRESOLVED
                     && param.default_flow != self.sym_types[param.sym_id as usize]
                 {
-                    self.record_flow(FlowKey { symbol: param.sym_id, property: NONE }, param.default_flow);
+                    self.record_flow(FlowKey::root(param.sym_id), param.default_flow);
                 }
                 i += 1;
             }

@@ -186,13 +186,8 @@ impl<'a> Checker<'a> {
         let left_guard = left_guard.filter(|&guard| !assigned(guard));
         let right_guard = right_guard.filter(|&guard| !assigned(guard));
         let pos = self.ast.first_token_start(id);
-        let same_target = |left: FlowKey, right: FlowKey| {
-            left.symbol == right.symbol && (left.property == right.property
-                || left.property != NONE && right.property != NONE
-                    && self.flow_property_name(left.property) == self.flow_property_name(right.property))
-        };
         if let (Some(left), Some(right)) = (left_guard, right_guard) {
-            if same_target(left.key, right.key) {
+            if self.same_flow_key(left.key, right.key) {
                 let (when_true, when_false) = if and {
                     (right.when_true, self.union_of(left.when_false, right.when_false))
                 } else {

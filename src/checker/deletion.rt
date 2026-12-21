@@ -68,7 +68,7 @@ impl<'a> Checker<'a> {
             NODE_PROPERTY_ACCESS_EXPRESSION => {
                 let ty = self.check_property_access_mode(access, AccessMode::Delete, None)?;
                 if operand == access && self.opts.strict_null_checks && self.includes_type(ty, TY_UNDEFINED) {
-                    if let Some(key) = self.flow_key(access) {
+                    if let Some(key) = self.reference_key(access) {
                         self.check_loop_write(key, TY_UNDEFINED, pos)?;
                         self.record_assignment_flow(key, TY_UNDEFINED);
                     }

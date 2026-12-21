@@ -90,7 +90,9 @@ impl<'a> Checker<'a> {
     }
 
     fn local_to_exception_region(&self, symbol: u32, region: u32) -> bool {
-        let scope = self.bound.symbols[symbol as usize].scope_id;
+        // A function receiver can have a flow fact but no local declaration.
+        let Some(binding) = self.bound.symbols.get(symbol as usize) else { return false; };
+        let scope = binding.scope_id;
         let owner = self.ast.node(self.bound.scopes[scope as usize].node_id);
         let boundary = self.ast.node(region);
         owner.pos >= boundary.pos && owner.end <= boundary.end

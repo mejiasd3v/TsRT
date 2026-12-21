@@ -96,6 +96,13 @@ def main():
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { e |= E.B; break; }",
                 "declare function ready(): boolean; const one = 1; const value: false | 1 = ready() && one;",
                 "declare function ready(): boolean; declare const c: boolean; const k = c ? 1 : 2; const v: false | 1 | 2 = ready() && k;",
+                "declare function text(x: unknown): x is string; declare function next(): boolean; "
+                "declare let b: { a: { x: string | number } }; declare const other: { x: string | number }; "
+                "if (text(b.a.x)) while (next()) { const stale: string = b.a.x; b.a = other; }",
+                "declare function text(x: unknown): x is string; declare let b: { a?: { x: string | number } }; "
+                "if (b.a && text(b.a.x)) { const s: string = b.a.x; }",
+                "declare function text(x: unknown): x is string; "
+                "function read(this: { a: { x: string | number } }) { try { if (text(this.a.x)) {} } finally {} }",
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)
