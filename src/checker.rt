@@ -6917,6 +6917,12 @@ impl<'a> Checker<'a> {
     }
 
     fn deferred_indexed_access(&mut self, object: u32, key: u32, pos: u32, depth: u32) -> Result<u32, CheckError> {
+        if key == TY_NUMBER && self.is_type_parameter(object) {
+            let constraint = self.effective_constraint(object);
+            if self.lookup_indexed_type(constraint, key, depth + 1).is_ok_and(|value| value.is_some()) {
+                return Ok(self.deferred_index_type(STRUCT_INDEXED_ACCESS, object, key, pos, 0));
+            }
+        }
         let property_keys = self.keyof_type(object, pos, depth + 1)?;
         let flags = if self.is_assignable(property_keys, key) {
             0
@@ -10824,6 +10830,23 @@ impl<'a> Checker<'a> {
         if params.arena { self.type_list[slot] } else { self.params[slot].ty }
     }
 
+    fn prefers_tuple_argument(&self, pattern: u32) -> bool {
+        if self.has_tuple_arm(pattern) {
+            return true;
+        }
+        let bound = self.type_parameter_constraint(pattern);
+        let Some((first, end)) = self.union_range(bound) else {
+            return false;
+        };
+        if end - first != 2 {
+            return false;
+        }
+        let left = self.type_list[first];
+        let right = self.type_list[first + 1];
+        let empty_tuple = |ty| self.tuple_range(ty).is_some_and(|(start, end)| start == end);
+        self.is_struct_array(left) && empty_tuple(right) || self.is_struct_array(right) && empty_tuple(left)
+    }
+
     fn preserve_inferred_literal(&self, pattern: u32, ret: u32, value: u32) -> bool {
         let parameter = if self.is_type_parameter(pattern) {
             pattern
@@ -11000,7 +11023,7 @@ impl<'a> Checker<'a> {
                     i += 1;
                     continue;
                 }
-                let value = if k == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(pattern) {
+                let value = if k == NODE_ARRAY_LITERAL_EXPRESSION && self.prefers_tuple_argument(pattern) {
                     self.check_tuple_literal(inner, TY_UNRESOLVED, self.ast.first_token_start(arg), DIAG_ARG_NOT_ASSIGNABLE)?
                 } else {
                     self.check_expr(arg)?

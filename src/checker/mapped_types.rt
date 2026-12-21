@@ -26,6 +26,7 @@ enum MappedValue {
     Type(u32),
     Key,
     Indexed(u32),
+    IndexedTransform { object: u32, alias: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +104,28 @@ impl<'a> Checker<'a> {
         false
     }
 
+    fn mapped_transform_parts(&self, value: u32, key_name: &[u8]) -> Option<(u32, u32)> {
+        let value = self.ast.node(value);
+        if value.kind != parser::NODE_TYPE_REFERENCE {
+            return None;
+        }
+        let name = value.first_child;
+        let name_node = self.ast.node(name);
+        if name_node.kind != Kind::Identifier as u16 || name_node.next_sibling == NONE {
+            return None;
+        }
+        let argument = self.ast.node(name_node.next_sibling);
+        if argument.kind != NODE_INDEXED_ACCESS_TYPE || argument.next_sibling != NONE {
+            return None;
+        }
+        let object = argument.first_child;
+        let key = self.ast.node(object).next_sibling;
+        if !self.mapped_is_key_name(key, key_name) || self.mapped_mentions_key(object, key_name) {
+            return None;
+        }
+        Some((name, object))
+    }
+
     pub(super) fn resolve_mapped_type(&mut self, node: u32) -> Result<u32, CheckError> {
         let start = *self.ast.node(node);
         let pos = self.ast.first_token_start(node);
@@ -122,12 +145,13 @@ impl<'a> Checker<'a> {
         let keys_node = self.ast.node(name).next_sibling;
         let key_name = self.node_bytes(name);
         let key_pos = self.ast.first_token_start(keys_node);
+        let transform = self.mapped_transform_parts(value, key_name);
         self.struct_depth += 1;
         let result = (|| {
             let domain = self.ast.node(keys_node);
             let (keys, source) = if domain.kind == NODE_TYPE_OPERATOR && domain.flags == Kind::KeyOfKeyword as u16 {
                 let source = self.resolve_type_node(domain.first_child)?;
-                let keys = if self.is_struct_array(source) {
+                let keys = if self.is_struct_array(source) || transform.is_some() && self.tuple_range(source).is_some() {
                     TY_UNRESOLVED
                 } else {
                     self.check_mapped_source(source, pos)?;
@@ -148,6 +172,19 @@ impl<'a> Checker<'a> {
                 && !self.mapped_mentions_key(value_node.first_child, key_name)
             {
                 MappedValue::Indexed(self.resolve_type_node(value_node.first_child)?)
+            } else if let Some((name, object)) = transform {
+                let alias = self.bound.resolve_type(self.bytes, self.current_scope, self.node_bytes(name))
+                    .filter(|&symbol| self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_ALIAS != 0)
+                    .ok_or(CheckError { pos, reason: "mapped index transform requires a declared type alias" })?;
+                let declaration = self.bound.symbols[alias as usize].type_decl;
+                let parameter = self.ast.node(declaration_head(self.ast, declaration)).next_sibling;
+                let node = self.ast.node(parameter);
+                if node.kind != NODE_TYPE_PARAMETER || node.flags != 0
+                    || node.next_sibling != NONE && self.ast.node(node.next_sibling).kind == NODE_TYPE_PARAMETER
+                {
+                    return Err(CheckError { pos, reason: "mapped index transform requires one unconstrained type parameter" });
+                }
+                MappedValue::IndexedTransform { object: self.resolve_type_node(object)?, alias }
             } else if self.mapped_mentions_key(value, key_name) {
                 return Err(CheckError { pos, reason: "mapped key in a compound value type" });
             } else {
@@ -182,28 +219,115 @@ impl<'a> Checker<'a> {
         &mut self, mut mapped: MappedType, start: usize, pos: u32, depth: u32,
     ) -> Result<u32, CheckError> {
         mapped.source = self.substitute_type(mapped.source, start, pos, depth + 1)?;
-        if mapped.keys != TY_UNRESOLVED || !self.is_struct_array(mapped.source) {
-            self.check_mapped_source(mapped.source, pos)?;
-        }
-        mapped.keys = self.substitute_type(mapped.keys, start, pos, depth + 1)?;
         mapped.value = match mapped.value {
             MappedValue::Type(value) => MappedValue::Type(self.substitute_type(value, start, pos, depth + 1)?),
             MappedValue::Indexed(object) => MappedValue::Indexed(self.substitute_type(object, start, pos, depth + 1)?),
+            MappedValue::IndexedTransform { object, alias } => MappedValue::IndexedTransform {
+                object: self.substitute_type(object, start, pos, depth + 1)?, alias,
+            },
             MappedValue::Key => MappedValue::Key,
         };
+        if self.mapped_transforms_sequence(mapped) {
+            mapped.keys = TY_UNRESOLVED;
+        } else {
+            if mapped.keys != TY_UNRESOLVED || !self.is_struct_array(mapped.source) {
+                self.check_mapped_source(mapped.source, pos)?;
+            }
+            mapped.keys = self.substitute_type(mapped.keys, start, pos, depth + 1)?;
+        }
         self.finish_mapped_type(mapped, pos)
+    }
+
+    fn mapped_transforms_sequence(&self, mapped: MappedType) -> bool {
+        if !matches!(mapped.value, MappedValue::IndexedTransform { object, .. } if object == mapped.source) {
+            return false;
+        }
+        let sequence = |source| self.is_struct_array(source) || self.tuple_range(source).is_some();
+        if let Some((first, end)) = self.union_range(mapped.source) {
+            self.type_list[first..end].iter().copied().all(sequence)
+        } else {
+            sequence(mapped.source)
+        }
+    }
+
+    fn transform_mapped_index(&mut self, alias: u32, value: u32, pos: u32) -> Result<u32, CheckError> {
+        if value == TY_ERROR {
+            return Ok(value);
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "mapped index transformation depth exceeded" });
+        }
+        let declaration = self.bound.symbols[alias as usize].type_decl;
+        let parameter = self.ast.node(declaration_head(self.ast, declaration)).next_sibling;
+        let parameter = self.resolve_type_symbol(self.bound.decl_symbols[parameter as usize])?;
+        let template = self.resolve_type_symbol(alias)?;
+        let start = self.bindings.len();
+        self.bindings.push(TypeBinding { parameter, argument: value });
+        self.struct_depth += 1;
+        let result = self.instantiate_bound_type_reference(alias, template, start, pos, 0);
+        self.struct_depth -= 1;
+        self.bindings.truncate(start);
+        result
+    }
+
+    fn finish_mapped_sequence(&mut self, mapped: MappedType, pos: u32) -> Result<u32, CheckError> {
+        let MappedValue::IndexedTransform { alias, .. } = mapped.value else { unreachable!() };
+        if matches!(mapped.optional, Modifier::Add) {
+            return Err(CheckError { pos, reason: "optional elements in a mapped sequence" });
+        }
+        if let Some((first, end)) = self.union_range(mapped.source) {
+            if end - first > MAX_MAPPED_PROPERTIES {
+                return Err(CheckError { pos, reason: "mapped sequence union limit" });
+            }
+            let scratch = self.union_scratch.len();
+            for i in first..end {
+                let source = self.type_list[i];
+                let part = MappedType { source, value: MappedValue::IndexedTransform { object: source, alias }, ..mapped };
+                match self.finish_mapped_sequence(part, pos) {
+                    Ok(ty) => self.push_union_arm(ty),
+                    Err(error) => {
+                        self.union_scratch.truncate(scratch);
+                        return Err(error);
+                    }
+                }
+            }
+            return Ok(self.finish_union(scratch));
+        }
+        let readonly = mapped.readonly.applies(self.readonly_sequence(mapped.source));
+        if let Some((first, end)) = self.tuple_range(mapped.source) {
+            if end - first > MAX_MAPPED_PROPERTIES {
+                return Err(CheckError { pos, reason: "mapped tuple element limit" });
+            }
+            let scratch = self.tuple_scratch.len();
+            for i in first..end {
+                let value = self.transform_mapped_index(alias, self.type_list[i], pos);
+                match value {
+                    Ok(ty) => self.tuple_scratch.push(ty),
+                    Err(error) => {
+                        self.tuple_scratch.truncate(scratch);
+                        return Err(error);
+                    }
+                }
+            }
+            return Ok(self.finish_tuple_with_readonly(scratch, readonly));
+        }
+        let element = self.transform_mapped_index(alias, self.array_elem_type(mapped.source), pos)?;
+        Ok(if readonly { self.intern_array_type(element, READONLY_ARRAY_FLAG) } else { self.get_or_create_array_type(element) })
     }
 
     fn finish_mapped_type(&mut self, mapped: MappedType, pos: u32) -> Result<u32, CheckError> {
         if mapped.keys == TY_ERROR || mapped.source == TY_ERROR {
             return Ok(TY_ERROR);
         }
+        if self.mapped_transforms_sequence(mapped) {
+            return self.finish_mapped_sequence(mapped, pos);
+        }
         if mapped.keys == TY_UNRESOLVED && self.is_struct_array(mapped.source) {
             return self.finish_array_key_map(mapped, pos);
         }
         self.check_mapped_source(mapped.source, pos)?;
         if self.mapped_type_pending(mapped.keys) || self.mapped_type_pending(mapped.source)
-            || matches!(mapped.value, MappedValue::Indexed(object) if self.mapped_type_pending(object))
+            || matches!(mapped.value, MappedValue::Indexed(object) | MappedValue::IndexedTransform { object, .. } if self.mapped_type_pending(object))
         {
             return Ok(self.defer_mapped_type(mapped));
         }
@@ -242,6 +366,10 @@ impl<'a> Checker<'a> {
                     MappedValue::Type(ty) => ty,
                     MappedValue::Key => key,
                     MappedValue::Indexed(object) => self.indexed_type_set(object, key, pos, mapped.key_pos, 0)?,
+                    MappedValue::IndexedTransform { object, alias } => {
+                        let indexed = self.indexed_type_set(object, key, pos, mapped.key_pos, 0)?;
+                        self.transform_mapped_index(alias, indexed, pos)?
+                    }
                 };
                 if optional {
                     value = self.union_of(value, TY_UNDEFINED);
