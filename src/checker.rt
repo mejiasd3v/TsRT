@@ -1957,6 +1957,7 @@ struct Checker<'a> {
     iface_base_floor: usize,
     alias_chain_guard: Vec<u32>,
     coinductive_pairs: Vec<(u32, u32)>,
+    inference_pairs: Vec<(u32, u32, bool)>,
     struct_depth: u32,
     functions: Vec<FnInfo>,
     has_classes: bool,
@@ -1985,6 +1986,7 @@ struct Checker<'a> {
     current_fn_ret_expected: u32,
     current_fn_inferred_ret: u32,
     current_fn_saw_return: bool,
+    current_fn_predicate: Option<TypePredicate>,
     current_fn_saw_void_return: bool,
     flow_heads: Vec<u32>,
     flow_facts: Vec<FlowFact>,
@@ -2112,6 +2114,7 @@ impl<'a> Checker<'a> {
             iface_base_floor: 0,
             alias_chain_guard: Vec::new(),
             coinductive_pairs: Vec::new(),
+            inference_pairs: Vec::new(),
             struct_depth: 0,
             functions: Vec::with_capacity(fn_cap),
             has_classes,
@@ -2142,6 +2145,7 @@ impl<'a> Checker<'a> {
             current_fn_ret_expected: TY_UNRESOLVED,
             current_fn_inferred_ret: TY_UNRESOLVED,
             current_fn_saw_return: false,
+            current_fn_predicate: None,
             current_fn_saw_void_return: false,
             flow_heads: Vec::new(),
             flow_facts: Vec::new(),
@@ -2446,7 +2450,7 @@ impl<'a> Checker<'a> {
         Ok(self.partition_guard(ty, target, false, true))
     }
 
-    fn comparison_guard(&mut self, expr: u32, value: u32, loose: bool) -> Option<Result<Guard, CheckError>> {
+    fn comparison_guard(&mut self, expr: u32, value: u32, loose: bool, literal: Option<u32>) -> Option<Result<Guard, CheckError>> {
         let left = self.ast.node(unwrap_parens(self.ast, expr));
         let value = unwrap_parens(self.ast, value);
         let kind = self.ast.node(value).kind;
@@ -2474,13 +2478,13 @@ impl<'a> Checker<'a> {
         {
             TY_UNDEFINED
         } else if !loose && !typeof_test &&
-            (is_string_literal_expression(kind) || kind == Kind::NumericLiteral as u16
+            (literal.is_some() || is_string_literal_expression(kind) || kind == Kind::NumericLiteral as u16
                 || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16)
         {
             let key = self.flow_key(expr)?;
             let pos = self.ast.first_token_start(expr);
             let ty = self.guard_value_type(key, pos)?;
-            let value_ty = self.intern_literal(value).ok()?;
+            let value_ty = if let Some(ty) = literal { ty } else { self.intern_literal(value).ok()? };
             if key.property != NONE {
                 let access = self.ast.node(unwrap_non_null(self.ast, expr));
                 let receiver = self.ast.node(unwrap_parens(self.ast, access.first_child));
@@ -2651,10 +2655,10 @@ impl<'a> Checker<'a> {
         let right = op_node.next_sibling;
         let loose = op_node.kind == Kind::EqualsEqualsToken as u16
             || op_node.kind == Kind::ExclamationEqualsToken as u16;
-        let g = if let Some(g) = self.comparison_guard(left, right, loose) {
+        let g = if let Some(g) = self.comparison_guard(left, right, loose, None) {
             g
         } else {
-            self.comparison_guard(right, left, loose)?
+            self.comparison_guard(right, left, loose, None)?
         };
         Some(g.map(|guard| {
             if op_node.kind == Kind::ExclamationEqualsToken as u16
@@ -11452,6 +11456,9 @@ impl<'a> Checker<'a> {
     }
 
     fn infer_type_argument(&mut self, pattern: u32, actual: u32, start: usize, depth: u32, merge: bool) {
+        if depth == 0 {
+            self.inference_pairs.clear();
+        }
         if pattern < TY_STRUCT_BASE || actual == TY_ERROR || depth >= MAX_STRUCT_DEPTH {
             return;
         }
@@ -11663,6 +11670,13 @@ impl<'a> Checker<'a> {
             return;
         }
         if self.is_struct_object(pattern) {
+            // Cyclic object graphs can reach the same pair through many
+            // properties. Collect its evidence once per argument, leaving
+            // the enclosing walk free to infer from the other properties.
+            if self.inference_pairs.contains(&(pattern, actual, merge)) {
+                return;
+            }
+            self.inference_pairs.push((pattern, actual, merge));
             let slot = self.struct_types[(pattern - TY_STRUCT_BASE) as usize];
             let mut i = 0u32;
             while i < slot.prop_count {
@@ -11871,6 +11885,41 @@ impl<'a> Checker<'a> {
         self.check_callable_expression(id, want)
     }
 
+    // Strict function types prefer the earlier value if the callback can
+    // accept it. Otherwise a wider annotation can supply the common type.
+    fn infer_overload_callback_inputs(&mut self, id: u32, pattern: u32, actual: u32, start: usize) {
+        let (Some(want), Some(got)) = (self.callable_type(pattern), self.callable_type(actual)) else { return; };
+        let (_, first) = callable_expression_head(self.ast, id);
+        let (mut child, _) = self.skip_type_parameters(first);
+        if self.explicit_receiver_parameter(child) {
+            child = self.ast.node(child).next_sibling;
+        }
+        let mut i = 0usize;
+        while self.ast.node(child).kind == NODE_PARAMETER {
+            let ty = self.contextual_parameter_type(want, i);
+            if self.ast.parameter_parts(child).type_node != NONE {
+                if let Some(binding) = self.matching_binding(ty, start) {
+                    let input = self.contextual_parameter_type(got, i);
+                    let value = self.bindings[binding].argument;
+                    // For a predicate U extends T, the chosen T must also
+                    // admit the type established by the predicate.
+                    let predicate = self.signature_predicate(want).zip(self.signature_predicate(got));
+                    let conflicts = predicate.is_some_and(|(a, b)| a.parameter == i as u32 && b.parameter == a.parameter
+                        && self.type_parameter_constraint(a.asserted) == ty && !self.is_assignable(value, b.asserted));
+                    if input != TY_UNRESOLVED && value != TY_UNRESOLVED && input != value {
+                        let accepts_value = self.is_assignable(input, value);
+                        let prefer_input = if self.opts.strict_function_types { !accepts_value } else { accepts_value };
+                        if conflicts || prefer_input {
+                            self.bindings[binding].argument = input;
+                        }
+                    }
+                }
+            }
+            child = self.ast.node(child).next_sibling;
+            i += 1;
+        }
+    }
+
     fn check_generic_application(
         &mut self,
         params: CallParams,
@@ -11931,7 +11980,14 @@ impl<'a> Checker<'a> {
                 let pattern = self.call_parameter_type(params, i);
                 if value_arg.ty != TY_UNRESOLVED {
                     self.args_buf.push((value_arg.ty, value_arg.ty));
-                    self.infer_type_argument(pattern, value_arg.ty, start, 0, true);
+                    let inner = unwrap_parens(self.ast, arg);
+                    let callback = is_callable_expression(self.ast.node(inner).kind);
+                    // Don't widen a literal element type with a callback's
+                    // annotation before comparing the two candidates.
+                    self.infer_type_argument(pattern, value_arg.ty, start, 0, !callback);
+                    if callback {
+                        self.infer_overload_callback_inputs(inner, pattern, value_arg.ty, start);
+                    }
                     i += 1;
                     continue;
                 }
@@ -12219,6 +12275,7 @@ impl<'a> Checker<'a> {
         let mut minimum = usize::MAX;
         let mut maximum = 0usize;
         let mut matching_arity = 0usize;
+        let mut infer_inputs = false;
         let mut only_candidate = from;
         let mut i = from;
         while i < end {
@@ -12229,6 +12286,7 @@ impl<'a> Checker<'a> {
                     maximum = maximum.max(arity.limit());
                     if arity.accepts(supplied) {
                         matching_arity += 1;
+                        infer_inputs |= type_arg_count == 0 && sig.table_mask & CALLABLE_TYPE_COUNT_MASK != 0;
                         only_candidate = i;
                     }
                 }
@@ -12253,21 +12311,30 @@ impl<'a> Checker<'a> {
         // Check arguments in their original context once so trying one signature
         // cannot discard diagnostics from lazy declarations or nested calls.
         let before = self.diagnostics.len();
+        let mut inputs = Vec::new();
+        let mut inferred_callback = false;
         let mut i = 0usize;
         while i < supplied {
             let argument = self.arg_nodes_buf[nodes + i];
             if argument.ty != TY_UNRESOLVED {
+                if infer_inputs {
+                    inputs.push((i, argument.ty));
+                }
                 i += 1;
                 continue;
             }
             let arg = argument.node;
             let inner = unwrap_parens(self.ast, arg);
             if is_callable_expression(self.ast.node(inner).kind) {
-                let context = self.overload_callback_context(overload, supplied, type_arg_count, i, inner)?;
+                let context = self.overload_callback_context(overload, supplied, type_arg_count, i, inner, &inputs)?;
+                inferred_callback |= !inputs.is_empty() && context != TY_UNRESOLVED;
                 let checked = self.check_callable_expression(inner, context)?;
                 self.arg_nodes_buf[nodes + i].ty = checked;
             } else {
-                self.check_expr(arg)?;
+                let actual = self.check_expr(arg)?;
+                if infer_inputs && i + 1 < supplied {
+                    inputs.push((i, actual));
+                }
             }
             i += 1;
         }
@@ -12278,9 +12345,13 @@ impl<'a> Checker<'a> {
             type_arg = self.ast.node(type_arg).next_sibling;
             i += 1;
         }
-        if self.diagnostics.len() != before {
+        if self.diagnostics.len() != before && !inferred_callback {
             return Ok(TY_ERROR);
         }
+        // Keep errors in the callback body. A usable return type can still
+        // diagnose an incompatible assignment at the call site.
+        let before = self.diagnostics.len();
+        let mut recovery = TY_ERROR;
         let mut failure_pos = pos;
         for relation in [TypeRelation::OverloadSubtype, TypeRelation::Assignment] {
             for prioritize_literals in [true, false] {
@@ -12303,6 +12374,11 @@ impl<'a> Checker<'a> {
                     if self.diagnostics.len() == before {
                         return Ok(ret);
                     }
+                    // With equal arity the first generic candidate supplies
+                    // the recovery type, the last supplies the diagnostic.
+                    if inferred_callback && recovery == TY_ERROR {
+                        recovery = ret;
+                    }
                     failure_pos = self.diagnostics[before].pos;
                     self.diagnostics.truncate(before);
                     self.rewind_flow(checkpoint);
@@ -12310,7 +12386,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.error_at(failure_pos, DIAG_NO_MATCHING_OVERLOAD);
-        Ok(TY_ERROR)
+        Ok(recovery)
     }
 
     fn signature_has_literal_parameter(&self, signature: StructType) -> bool {
@@ -12321,6 +12397,7 @@ impl<'a> Checker<'a> {
 
     fn overload_callback_context(
         &mut self, overload: StructType, supplied: usize, type_args: u32, index: usize, expression: u32,
+        inputs: &[(usize, u32)],
     ) -> Result<u32, CheckError> {
         let start = overload.prop_start as usize;
         let pos = self.ast.first_token_start(expression);
@@ -12332,7 +12409,23 @@ impl<'a> Checker<'a> {
             if !arity.accepts(supplied) || !self.callable_accepts_type_argument_count(candidate, type_args) {
                 continue;
             }
-            let parameter = self.contextual_parameter_type(candidate, index);
+            let mut parameter = self.contextual_parameter_type(candidate, index);
+            let count = candidate.table_mask & CALLABLE_TYPE_COUNT_MASK;
+            if count != 0 && !inputs.is_empty() {
+                // T in each overload has a distinct identity. Compare callback
+                // inputs only after inferring each candidate's own T.
+                let bindings = self.bindings.len();
+                for j in 0..count {
+                    let parameter = self.type_list[(candidate.prop_start + j) as usize];
+                    self.bindings.push(TypeBinding { parameter, argument: TY_UNRESOLVED });
+                }
+                for &(j, actual) in inputs {
+                    let pattern = self.contextual_parameter_type(candidate, j);
+                    self.infer_type_argument(pattern, actual, bindings, 0, true);
+                }
+                parameter = self.substitute_type(parameter, bindings, pos, 0)?;
+                self.bindings.truncate(bindings);
+            }
             let target = self.call_target(self.method_without_optional(parameter));
             let method = candidate.table_mask & METHOD_CALLABLE != 0;
             let Some(callback) = self.callable_type(target) else {
@@ -16389,9 +16482,13 @@ impl<'a> Checker<'a> {
         };
         self.direct_self_call = save_direct_self;
         if !self.current_fn_saw_return {
+            if context == TY_BOOLEAN && val_ty == TY_BOOLEAN {
+                self.current_fn_predicate = self.inferred_callback_predicate(self.current_fn_id as usize, expr_id);
+            }
             self.current_fn_inferred_ret = val_ty;
             self.current_fn_saw_return = true;
         } else {
+            self.current_fn_predicate = None;
             self.current_fn_inferred_ret = self.join_inferred(self.current_fn_inferred_ret, val_ty);
         }
         Ok(())
@@ -17355,6 +17452,142 @@ impl<'a> Checker<'a> {
         })
     }
 
+    // Follow preceding const declarations in their own lexical scopes.
+    // Keep an alias of a parameter distinct from the parameter itself.
+    fn predicate_literal(&mut self, id: u32) -> Option<u32> {
+        let mut value = id;
+        let mut scope = self.current_scope;
+        while self.ast.node(value).kind == Kind::Identifier as u16 {
+            let sym = self.bound.resolve(self.bytes, scope, self.node_bytes(value))?;
+            let symbol = &self.bound.symbols[sym as usize];
+            if self.sym_flags_ext[sym as usize] & EXT_IS_CONST == 0 || symbol.value_decl == NONE
+                || self.ast.node(symbol.value_decl).end > self.ast.node(value).pos
+            {
+                return None;
+            }
+            let ty = self.flow_type(FlowKey { symbol: sym, property: NONE }, self.sym_types[sym as usize]);
+            if matches!(ty, TY_TRUE | TY_FALSE)
+                || ty >= TY_STRUCT_BASE && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_LITERAL
+            {
+                return Some(ty);
+            }
+            scope = symbol.scope_id;
+            value = self.unannotated_const_initializer(sym)?;
+        }
+        let k = self.ast.node(value).kind;
+        if k == NODE_PREFIX_UNARY_EXPRESSION || value != id && (is_string_literal_expression(k)
+            || k == Kind::NumericLiteral as u16 || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16)
+        {
+            return self.intern_literal(value).ok();
+        }
+        None
+    }
+
+    // Predicate inference must see writes even in a class method that will
+    // be checked later. Resolve each target in its own scope so that a
+    // shadowing parameter does not invalidate the outer predicate.
+    fn callback_writes_parameter(&self, function: &FnInfo, symbol: u32) -> bool {
+        let mut pending = vec![(function.body_id, function.scope_id)];
+        while let Some((id, parent)) = pending.pop() {
+            let node = self.ast.node(id);
+            let local = self.node_scope[id as usize];
+            let scope = if local == NONE { parent } else { local };
+            let writes = match node.kind {
+                NODE_BINARY_EXPRESSION => {
+                    let op = self.ast.node(self.ast.node(node.first_child).next_sibling).kind;
+                    op >= Kind::EqualsToken as u16 && op <= Kind::CaretEqualsToken as u16
+                }
+                NODE_PREFIX_UNARY_EXPRESSION | NODE_POSTFIX_UNARY_EXPRESSION => parser::is_update_operator(node.flags),
+                NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT => true,
+                _ => false,
+            };
+            if writes {
+                let targets_parameter = |target| {
+                    let target = unwrap_non_null(self.ast, target);
+                    self.ast.node(target).kind == Kind::Identifier as u16
+                        && self.bound.resolve(self.bytes, scope, self.node_bytes(target)) == Some(symbol)
+                };
+                let lhs = unwrap_parens(self.ast, node.first_child);
+                if targets_parameter(lhs) {
+                    return true;
+                }
+                if self.ast.node(lhs).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                    let mut member = self.ast.node(lhs).first_child;
+                    while member != NONE {
+                        let entry = self.ast.node(member);
+                        let target = match entry.kind {
+                            NODE_SHORTHAND_PROPERTY_ASSIGNMENT => entry.first_child,
+                            NODE_PROPERTY_ASSIGNMENT => self.ast.node(entry.first_child).next_sibling,
+                            _ => return true,
+                        };
+                        if targets_parameter(target) {
+                            return true;
+                        }
+                        member = entry.next_sibling;
+                    }
+                }
+            }
+            let mut child = node.first_child;
+            while child != NONE {
+                pending.push((child, scope));
+                child = self.ast.node(child).next_sibling;
+            }
+        }
+        false
+    }
+
+    fn inferred_callback_predicate(&mut self, fn_id: usize, expression: u32) -> Option<TypePredicate> {
+        let mut id = unwrap_parens(self.ast, expression);
+        let mut negated = false;
+        while self.ast.node(id).kind == NODE_PREFIX_UNARY_EXPRESSION && self.ast.node(id).flags == Kind::ExclamationToken as u16 {
+            id = unwrap_parens(self.ast, self.ast.node(id).first_child);
+            negated = !negated;
+        }
+        let body = *self.ast.node(id);
+        if body.kind != NODE_BINARY_EXPRESSION {
+            return None;
+        }
+        let op = *self.ast.node(self.ast.node(body.first_child).next_sibling);
+        if op.kind != Kind::EqualsEqualsEqualsToken as u16 && op.kind != Kind::ExclamationEqualsEqualsToken as u16 {
+            return None;
+        }
+        negated ^= op.kind == Kind::ExclamationEqualsEqualsToken as u16;
+        let left = unwrap_parens(self.ast, body.first_child);
+        let right = unwrap_parens(self.ast, op.next_sibling);
+        let left_literal = self.predicate_literal(left);
+        let right_literal = self.predicate_literal(right);
+        let comparison = |this: &mut Self| {
+            this.comparison_guard(left, right, false, right_literal)
+                .or_else(|| this.comparison_guard(right, left, false, left_literal))
+        };
+        let guard = comparison(self)?.ok()?;
+        let asserted = if negated { guard.when_false } else { guard.when_true };
+        if guard.key.property != NONE || matches!(asserted, TY_NEVER | TY_ANY | TY_ERROR) {
+            return None;
+        }
+        let f = &self.functions[fn_id];
+        let params = &self.params[f.param_start as usize..(f.param_start + f.param_count) as usize];
+        let index = params.iter().position(|p| p.sym_id == guard.key.symbol)?;
+        let param = params[index];
+        if param.ty == asserted || self.literal_base(param.ty) == TY_BOOLEAN || self.ast.parameter_parts(param.node_id).rest != NONE {
+            return None;
+        }
+        // A predicate narrows in both directions. The positive type must
+        // make the same comparison's negative branch impossible.
+        let checkpoint = self.flow_facts.len();
+        self.record_flow(guard.key, asserted);
+        let narrowed = comparison(self);
+        self.rewind_flow(checkpoint);
+        let narrowed = narrowed?.ok()?;
+        let other = if negated { narrowed.when_true } else { narrowed.when_false };
+        if other != TY_NEVER || self.ast.node(self.functions[fn_id].body_id).kind == NODE_BLOCK
+            && self.callback_writes_parameter(&self.functions[fn_id], param.sym_id)
+        {
+            return None;
+        }
+        Some(TypePredicate { parameter: index as u32, asserted })
+    }
+
     fn check_function(&mut self, fn_id: usize) -> Result<(), CheckError> {
         if self.functions[fn_id].body_checked {
             return Ok(());
@@ -17412,6 +17645,7 @@ impl<'a> Checker<'a> {
         let save_expected = self.current_fn_ret_expected;
         let save_inferred = self.current_fn_inferred_ret;
         let save_saw_ret = self.current_fn_saw_return;
+        let save_predicate = self.current_fn_predicate.take();
         let save_saw_void = self.current_fn_saw_void_return;
         let save_in_fn = self.in_fn_body;
         let save_flow_floor = self.flow_floor;
@@ -17480,6 +17714,16 @@ impl<'a> Checker<'a> {
         let inferred_ty = self.current_fn_inferred_ret;
         let falls_through = self.reachable;
 
+        if is_inferred && inferred_ty == TY_BOOLEAN && !has_defaults && !falls_through && !saw_void
+            && self.functions[fn_id].contextual_return == TY_BOOLEAN && is_callable_expression(self.ast.node(self.functions[fn_id].node_id).kind)
+        {
+            self.functions[fn_id].predicate = if body_node.kind == NODE_BLOCK {
+                self.current_fn_predicate
+            } else {
+                self.inferred_callback_predicate(fn_id, body_id)
+            };
+        }
+        self.current_fn_predicate = save_predicate;
         self.rewind_flow(self.flow_floor);
         self.flow_floor = save_flow_floor;
         self.reachable = save_reachable;

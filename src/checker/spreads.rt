@@ -160,7 +160,12 @@ impl<'a> Checker<'a> {
     ) -> Result<(), CheckError> {
         let pos = self.ast.first_token_start(arg.node);
         if arg.ty != TY_UNRESOLVED {
-            self.check_assignable(pos, want, arg.ty, DIAG_ARG_NOT_ASSIGNABLE);
+            let inner = unwrap_parens(self.ast, arg.node);
+            if self.ast.node(inner).kind == parser::NODE_ARROW_FUNCTION {
+                self.check_callable_assignment(inner, pos, want, arg.ty, DIAG_ARG_NOT_ASSIGNABLE);
+            } else {
+                self.check_assignable(pos, want, arg.ty, DIAG_ARG_NOT_ASSIGNABLE);
+            }
         } else {
             self.check_expr_assignable_to(arg.node, want, pos, DIAG_ARG_NOT_ASSIGNABLE)?;
         }

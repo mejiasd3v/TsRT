@@ -481,6 +481,22 @@ function bounds<T, U extends T, V extends void>(t: T, u: U, v: V) {
         "source.ts(14,11): error TS2322",
     ]
 
+    put(source, """\
+declare function find<T, S extends T>(array: ReadonlyArray<T>, f: (item: T) => item is S): S | undefined;
+declare function find<T>(array: ReadonlyArray<T>, f: (item: T) => boolean): T | undefined;
+declare const items: ReadonlyArray<number>;
+const first: 1 | undefined = find(items, x => x === 1);
+const value: number = find(items, x => x > 0);
+const wrong: string = find(items, x => x > 0);
+const bad = find(items, x => x + 1);
+declare const small: ReadonlyArray<1 | 2>;
+const exact: 1 | 2 | undefined = find(small, (x: number) => true);
+const guard: string | undefined = find(items, (x: unknown) => typeof x === "string");
+""")
+    failures = ["source.ts(6,7): error TS2322", "source.ts(7,30): error TS2769"]
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == [*failures, "source.ts(9,7): error TS2322"]
+    assert DIAGNOSTIC.findall(check("base.json", 2)) == ["source.ts(5,7): error TS2322", *failures]
+
 
 def check_unused_options(compiler, oracles, directory):
     put(directory / "base.json", '{"compilerOptions":{"noLib":true,"strict":true,'
