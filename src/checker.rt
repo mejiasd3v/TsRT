@@ -155,6 +155,7 @@ const STRUCT_CONDITIONAL_REST_CALLABLE: u8 = 18;
 const STRUCT_TUPLE_PACK: u8 = 19;
 const STRUCT_PACKED_CALLABLE: u8 = 20;
 const STRUCT_MAPPED: u8 = 21;
+const STRUCT_NON_PRIMITIVE: u8 = 23;
 
 fn is_callable_type_kind(kind: u8) -> bool {
     matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
@@ -947,7 +948,7 @@ impl CheckedProgram {
             let idx = (ty - TY_STRUCT_BASE) as usize;
             if idx < self.struct_types.len() {
                 return match self.struct_types[idx].kind {
-                    STRUCT_OBJECT | STRUCT_CLASS_VALUE => TAG_OBJECT,
+                    STRUCT_OBJECT | STRUCT_CLASS_VALUE | STRUCT_NON_PRIMITIVE => TAG_OBJECT,
                     STRUCT_ARRAY => TAG_ARRAY,
                     STRUCT_UNION => TAG_UNION,
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
@@ -1777,6 +1778,7 @@ struct Checker<'a> {
     method_param_floor: usize,
     relation_params: Vec<(u32, u32)>,
     boxed_types: [u32; 4],
+    non_primitive: u32,
     box_symbols: [u32; 4],
     has_box_augmentations: bool,
     lib_signatures: [u32; LIB_SIGNATURE_COUNT],
@@ -1908,6 +1910,7 @@ impl<'a> Checker<'a> {
             method_param_floor: 0,
             relation_params: Vec::new(),
             boxed_types: [TY_UNRESOLVED; 4],
+            non_primitive: TY_UNRESOLVED,
             box_symbols: [NONE; 4],
             has_box_augmentations: false,
             lib_signatures: [TY_UNRESOLVED; LIB_SIGNATURE_COUNT],
@@ -2183,6 +2186,9 @@ impl<'a> Checker<'a> {
         if self.is_type_parameter(arm) || self.guard_arm_matches(arm, target, loose, typeof_test) {
             return arm;
         }
+        if typeof_test && target == TY_NULL && arm == self.non_primitive {
+            return arm;
+        }
         if typeof_test && (target == TY_STRING || target == TY_NUMBER || target == TY_BOOLEAN)
             && (self.is_struct_object(arm) || self.boxed_family(arm) == Some(BOX_OBJECT))
             && self.is_assignable(arm, target)
@@ -2229,7 +2235,16 @@ impl<'a> Checker<'a> {
         Some(if fact == NONE { prop } else { self.flow_facts[fact as usize].ty })
     }
 
-    fn comparison_guard(&mut self, expr: u32, value: u32, loose: bool) -> Option<Guard> {
+    fn partition_typeof_guard(&mut self, ty: u32, target: u32, pos: u32) -> Result<(u32, u32), CheckError> {
+        if target == TY_FUNCTION && self.non_primitive != TY_UNRESOLVED
+            && self.includes_type(ty, self.non_primitive)
+        {
+            return Err(CheckError { pos, reason: "narrowing object to Function" });
+        }
+        Ok(self.partition_guard(ty, target, false, true))
+    }
+
+    fn comparison_guard(&mut self, expr: u32, value: u32, loose: bool) -> Option<Result<Guard, CheckError>> {
         let left = self.ast.node(unwrap_parens(self.ast, expr));
         let value = unwrap_parens(self.ast, value);
         let kind = self.ast.node(value).kind;
@@ -2289,7 +2304,7 @@ impl<'a> Checker<'a> {
                     }
                     let no = self.finish_union(scratch);
                     if yes != root_ty || no != root_ty {
-                        return Some(Guard { key: base, when_true: yes, when_false: no, predicate: false });
+                        return Some(Ok(Guard { key: base, when_true: yes, when_false: no, predicate: false }));
                     }
                 }
             }
@@ -2305,7 +2320,7 @@ impl<'a> Checker<'a> {
             } else if ty == TY_ANY {
                 yes = TY_ANY;
             }
-            return Some(Guard { key, when_true: yes, when_false: no, predicate: false });
+            return Some(Ok(Guard { key, when_true: yes, when_false: no, predicate: false }));
         } else {
             return None;
         };
@@ -2314,8 +2329,12 @@ impl<'a> Checker<'a> {
         if !typeof_test && is_nullish(target) && !self.opts.strict_null_checks {
             return None;
         }
-        let (when_true, when_false) = self.partition_guard(ty, target, loose, typeof_test);
-        Some(Guard { key, when_true, when_false, predicate: false })
+        let narrowed = if typeof_test {
+            self.partition_typeof_guard(ty, target, self.ast.first_token_start(expr))
+        } else {
+            Ok(self.partition_guard(ty, target, loose, false))
+        };
+        Some(narrowed.map(|(when_true, when_false)| Guard { key, when_true, when_false, predicate: false }))
     }
 
     fn condition_guard(&mut self, id: u32) -> Result<Option<Guard>, CheckError> {
@@ -2349,7 +2368,10 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        Ok(self.value_condition_guard(id, n))
+        match self.value_condition_guard(id, n) {
+            Some(guard) => guard.map(Some),
+            None => Ok(None),
+        }
     }
 
     fn predicate_boolean_equality(&mut self, expr: u32, value: u32, op: u16) -> Result<Option<Guard>, CheckError> {
@@ -2368,7 +2390,7 @@ impl<'a> Checker<'a> {
         }))
     }
 
-    fn value_condition_guard(&mut self, id: u32, n: parser::Node) -> Option<Guard> {
+    fn value_condition_guard(&mut self, id: u32, n: parser::Node) -> Option<Result<Guard, CheckError>> {
         if n.kind != NODE_BINARY_EXPRESSION {
             if !matches!(n.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
                 && n.kind != Kind::Identifier as u16
@@ -2393,7 +2415,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let when_false = self.finish_union(scratch);
-            return if when_true != ty || when_false != ty { Some(Guard { key, when_true, when_false, predicate: false }) } else { None };
+            return if when_true != ty || when_false != ty { Some(Ok(Guard { key, when_true, when_false, predicate: false })) } else { None };
         }
         let left = n.first_child;
         let op = self.ast.node(left).next_sibling;
@@ -2409,12 +2431,15 @@ impl<'a> Checker<'a> {
         } else {
             self.comparison_guard(right, left, loose)?
         };
-        if op_node.kind == Kind::ExclamationEqualsToken as u16
-            || op_node.kind == Kind::ExclamationEqualsEqualsToken as u16
-        {
-            return Some(Guard { when_true: g.when_false, when_false: g.when_true, ..g });
-        }
-        Some(g)
+        Some(g.map(|guard| {
+            if op_node.kind == Kind::ExclamationEqualsToken as u16
+                || op_node.kind == Kind::ExclamationEqualsEqualsToken as u16
+            {
+                Guard { when_true: guard.when_false, when_false: guard.when_true, ..guard }
+            } else {
+                guard
+            }
+        }))
     }
 
     fn combine_predicate_conditions(
@@ -2988,6 +3013,13 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos, reason: "intersection type limit" });
         }
         let parts = &self.intersection_scratch[start..end];
+        let require_object = self.non_primitive != TY_UNRESOLVED && parts.contains(&self.non_primitive);
+        if require_object && parts.len() == 2 {
+            let other = if parts[0] == self.non_primitive { parts[1] } else { parts[0] };
+            if self.definite_nonprimitive_constituent(other) {
+                return Ok(other);
+            }
+        }
         if !self.signature_sets.is_empty() && parts.iter().any(|&part| self.object_signatures(part) != NO_SIGNATURES) {
             return Err(CheckError { pos, reason: "intersection containing call or construct signatures" });
         }
@@ -2999,6 +3031,9 @@ impl<'a> Checker<'a> {
         }
         if parts.contains(&TY_ANY) {
             return Ok(TY_ANY);
+        }
+        if require_object && parts.iter().any(|&part| is_nullish(part)) {
+            return Ok(TY_NEVER);
         }
         if !self.opts.strict_null_checks && parts.iter().any(|&part| is_nullish(part)) {
             if parts.iter().any(|&part| {
@@ -3038,6 +3073,9 @@ impl<'a> Checker<'a> {
             }
         }
         if primitive != NONE {
+            if require_object {
+                return Ok(TY_NEVER);
+            }
             self.intersection_scratch[count] = primitive;
             count += 1;
         }
@@ -3056,7 +3094,8 @@ impl<'a> Checker<'a> {
         if primitive == TY_VOID || (start..count - usize::from(primitive != NONE)).any(|i| {
             let part = self.intersection_scratch[i];
             arrays += usize::from(self.is_struct_array(part));
-            !self.is_struct_object(part) && !self.is_type_parameter(part) && !self.is_struct_array(part)
+            part != self.non_primitive && !self.is_struct_object(part)
+                && !self.is_type_parameter(part) && !self.is_struct_array(part)
         }) {
             return Err(CheckError { pos, reason: "unsupported intersection constituent" });
         }
@@ -4264,6 +4303,9 @@ impl<'a> Checker<'a> {
             if st.kind == STRUCT_BOXED {
                 return self.lookup_boxed_member(st.prop_start as usize, name, hash);
             }
+            if st.kind == STRUCT_NON_PRIMITIVE {
+                return self.lookup_boxed_member(BOX_OBJECT, name, hash);
+            }
             if st.kind == STRUCT_TUPLE && name == b"length" {
                 return Some((st.table_mask, false));
             }
@@ -4701,6 +4743,9 @@ impl<'a> Checker<'a> {
                 return assignable;
             }
             return false;
+        }
+        if target == self.non_primitive && target != TY_UNRESOLVED {
+            return self.is_for_in_object(source);
         }
         if source == TY_EMPTY_ARRAY && self.is_struct_array(target) {
             return true;
@@ -6260,7 +6305,9 @@ impl<'a> Checker<'a> {
         if ty == TY_ERROR {
             return Ok(ty);
         }
-        if ty == TY_UNKNOWN || ty == TY_NULL || ty == TY_UNDEFINED || ty == TY_VOID {
+        if matches!(ty, TY_UNKNOWN | TY_NULL | TY_UNDEFINED | TY_VOID)
+            || self.non_primitive != TY_UNRESOLVED && ty == self.non_primitive
+        {
             return Ok(TY_NEVER);
         }
         if self.is_type_parameter(ty) || self.index_type_parts(ty, STRUCT_INDEXED_ACCESS).is_some() {
@@ -6364,6 +6411,12 @@ impl<'a> Checker<'a> {
         }
         if k == Kind::BooleanKeyword as u16 {
             return Ok(TY_BOOLEAN);
+        }
+        if k == Kind::ObjectKeyword as u16 {
+            if self.non_primitive == TY_UNRESOLVED {
+                self.non_primitive = self.alloc_struct_slot(STRUCT_NON_PRIMITIVE, NONE);
+            }
+            return Ok(self.non_primitive);
         }
         if k == Kind::SymbolKeyword as u16 {
             return Ok(TY_SYMBOL);
@@ -13953,8 +14006,8 @@ impl<'a> Checker<'a> {
                     if target == TY_UNKNOWN {
                         return Err(CheckError { pos: node.data, reason: "bigint switch narrowing" });
                     }
-                    unmatched = self.partition_guard(unmatched, target, false, true).1;
-                    self.partition_guard(operand, target, false, true).0
+                    unmatched = self.partition_typeof_guard(unmatched, target, node.data)?.1;
+                    self.partition_typeof_guard(operand, target, node.data)?.0
                 } else {
                     unmatched = self.switch_partition(unmatched, label).1;
                     self.switch_partition(discriminant, label).0
@@ -14062,6 +14115,18 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn definite_nonprimitive_constituent(&self, ty: u32) -> bool {
+        if matches!(ty, TY_EMPTY_ARRAY | TY_FUNCTION) {
+            return true;
+        }
+        if ty < TY_STRUCT_BASE {
+            return false;
+        }
+        let kind = self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind;
+        matches!(kind, STRUCT_ARRAY | STRUCT_TUPLE | STRUCT_BOXED | STRUCT_OVERLOAD | STRUCT_CLASS_VALUE)
+            || is_callable_type_kind(kind) || self.object_signatures(ty) != NO_SIGNATURES
+    }
+
     fn is_for_in_object(&self, ty: u32) -> bool {
         if let Some((start, end)) = self.union_range(ty) {
             return self.type_list[start..end].iter().all(|&arm| self.is_for_in_object(arm));
@@ -14071,7 +14136,7 @@ impl<'a> Checker<'a> {
             || matches!(ty, TY_ANY | TY_ERROR | TY_EMPTY_ARRAY | TY_FUNCTION)
             || ty >= TY_STRUCT_BASE && {
                 let kind = self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind;
-                is_callable_type_kind(kind) || kind == STRUCT_OVERLOAD
+                is_callable_type_kind(kind) || matches!(kind, STRUCT_OVERLOAD | STRUCT_CLASS_VALUE | STRUCT_NON_PRIMITIVE)
             }
     }
 
