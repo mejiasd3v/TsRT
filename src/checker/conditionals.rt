@@ -41,6 +41,7 @@ pub(super) struct Conditionals {
     pub(super) references: Vec<(u32, u32)>,
     pub(super) resolving: u32,
     pub(super) recursive_branches: Vec<(usize, usize)>,
+    index_constraints: Vec<(u32, u32)>,
     recursive_references: Vec<u32>,
     recursive_application_pos: Option<u32>,
     evaluating: u32,
@@ -54,6 +55,20 @@ pub(super) struct Conditionals {
 }
 
 impl<'a> Checker<'a> {
+    pub(super) fn conditionally_proven_index(&mut self, keys: u32, parameter: u32) -> bool {
+        for i in (0..self.conditionals.index_constraints.len()).rev() {
+            let (checked, constraint) = self.conditionals.index_constraints[i];
+            if parameter == checked && self.is_assignable(keys, constraint) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn conditional_substitution_suspended(&self) -> bool {
+        self.conditionals.suspending != 0
+    }
+
     fn conditional_type(&self, ty: u32) -> Option<ConditionalType> {
         let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
         if slot.kind == STRUCT_CONDITIONAL {
@@ -390,12 +405,24 @@ impl<'a> Checker<'a> {
         self.conditionals.active_infers.truncate(active);
         let infer_end = self.conditionals.inferred.len();
         let before_true = self.diagnostics.len();
+        let mut pattern_syntax = self.ast.node(pattern_node);
+        while pattern_syntax.kind == NODE_PARENTHESIZED_TYPE {
+            pattern_syntax = self.ast.node(pattern_syntax.first_child);
+        }
+        let refines_key = self.is_type_parameter(check) && (self.index_type_parts(pattern, STRUCT_KEYOF).is_some()
+            || pattern_syntax.kind == NODE_TYPE_OPERATOR && pattern_syntax.flags == Kind::KeyOfKeyword as u16);
+        if refines_key {
+            self.conditionals.index_constraints.push((check, pattern));
+        }
         self.conditionals.recursive_branches.push((infer_start, infer_end));
         let when_true = self.resolve_type_node(yes_node);
         self.conditionals.recursive_branches.pop();
+        if refines_key {
+            self.conditionals.index_constraints.pop();
+        }
         self.method_params.truncate(names);
         let when_true = when_true?;
-        if self.is_type_parameter(check) && self.diagnostics[before_true..].iter()
+        if !refines_key && self.is_type_parameter(check) && self.diagnostics[before_true..].iter()
             .any(|diagnostic| diagnostic.code == DIAG_TYPE_CANNOT_INDEX)
         {
             return Err(CheckError { pos, reason: "conditional branch requires a refined type parameter constraint" });

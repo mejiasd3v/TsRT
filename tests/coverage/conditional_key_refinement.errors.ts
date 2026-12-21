@@ -1,0 +1,10 @@
+type Lookup<T extends object, P extends PropertyKey> = P extends keyof T ? T[P] : "missing";
+type InvalidFalse<T, P> = P extends keyof T ? T[P] : T[P];
+type InvalidIndependent<T, P, Other> = P extends keyof T ? T[Other] : never;
+type InvalidTarget<A, B, P> = P extends keyof A ? B[P] : never;
+const wrongTrue: Lookup<{ key: number }, "key"> = "missing";
+const wrongFalse: Lookup<{ key: number }, "other"> = 0;
+const wrongUnion: Lookup<{ key: number }, "key" | "absent"> = false;
+declare function reflected<T extends object, P extends PropertyKey>(target: T, propertyKey: P, receiver?: unknown): P extends keyof T ? T[P] : any;
+const wrongProjected: string = reflected({ amount: 2 }, "amount");
+reflected({ amount: 2 }, false);

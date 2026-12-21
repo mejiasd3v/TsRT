@@ -1,0 +1,14 @@
+type Lookup<T extends object, P extends PropertyKey> = P extends keyof T ? T[P] : "missing";
+type Concrete<P> = P extends keyof { flag: boolean } ? { flag: boolean }[P] : false;
+type Nested<T, P, Q> = P extends keyof T ? Q extends keyof T ? T[Q] : T[P] : null;
+const direct: Lookup<{ key: number }, "key"> = 42;
+const missing: Lookup<{ key: number }, "other"> = "missing";
+const first: Lookup<{ key: number }, "key" | "absent"> = 42;
+const second: Lookup<{ key: number }, "key" | "absent"> = "missing";
+const concrete: Concrete<"flag"> = true;
+const nested: Nested<{ first: number; second: string }, "first", "second"> = "value";
+const outer: Nested<{ first: number; second: string }, "first", "third"> = 2;
+const unmatched: Nested<{ first: number; second: string }, "third", "second"> = null;
+declare function reflected<T extends object, P extends PropertyKey>(target: T, propertyKey: P, receiver?: unknown): P extends keyof T ? T[P] : any;
+const projected: number = reflected({ amount: 2 }, "amount");
+const fallback: string = reflected({ amount: 2 }, "absent");

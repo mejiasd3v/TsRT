@@ -160,6 +160,7 @@ const STRUCT_INTERSECTION: u8 = 9;
 const STRUCT_ENUM_MEMBER: u8 = 10;
 const STRUCT_KEYOF: u8 = 11;
 const STRUCT_INDEXED_ACCESS: u8 = 12;
+const REFINED_INDEX_ACCESS: u32 = 1;
 const STRUCT_CLASS_VALUE: u8 = 13;
 const STRUCT_CALLABLE_RECEIVER: u8 = 14;
 const STRUCT_CONDITIONAL: u8 = 15;
@@ -2853,14 +2854,14 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn deferred_index_type(&mut self, kind: u8, object: u32, key: u32, pos: u32) -> u32 {
+    fn deferred_index_type(&mut self, kind: u8, object: u32, key: u32, pos: u32, flags: u32) -> u32 {
         let scratch = self.tuple_scratch.len();
         self.tuple_scratch.push(object);
         if kind == STRUCT_INDEXED_ACCESS {
             self.tuple_scratch.push(key);
         }
-        let hash = (object ^ u32::from(kind)).wrapping_mul(0x9E3779B1) ^ key;
-        let result = self.intern_type_list(kind, scratch, self.tuple_scratch.len(), hash, 0, pos);
+        let hash = (object ^ u32::from(kind)).wrapping_mul(0x9E3779B1) ^ key ^ flags;
+        let result = self.intern_type_list(kind, scratch, self.tuple_scratch.len(), hash, flags, pos);
         self.tuple_scratch.truncate(scratch);
         self.has_indexed_types = true;
         result
@@ -6125,8 +6126,15 @@ impl<'a> Checker<'a> {
                 return if actual_object == object { Ok(ty) } else { self.keyof_type(actual_object, pos, depth + 1) };
             }
             let actual_key = self.substitute_type(key, start, pos, depth + 1)?;
-            return if actual_object == object && actual_key == key { Ok(ty) }
-                else { self.indexed_type_set(actual_object, actual_key, pos, pos, depth + 1) };
+            if slot.table_mask == REFINED_INDEX_ACCESS && self.conditional_substitution_suspended() {
+                return Ok(self.deferred_index_type(slot.kind, actual_object, actual_key, pos, REFINED_INDEX_ACCESS));
+            }
+            if actual_object == object && actual_key == key && (slot.table_mask != REFINED_INDEX_ACCESS
+                || self.is_type_parameter(actual_object) || self.is_type_parameter(actual_key))
+            {
+                return Ok(ty);
+            }
+            return self.indexed_type_set(actual_object, actual_key, pos, pos, depth + 1);
         }
         if slot.kind == STRUCT_ARRAY {
             let elem = self.substitute_type(slot.prop_start, start, pos, depth + 1)?;
@@ -6571,14 +6579,18 @@ impl<'a> Checker<'a> {
 
     fn deferred_indexed_access(&mut self, object: u32, key: u32, pos: u32, depth: u32) -> Result<u32, CheckError> {
         let property_keys = self.keyof_type(object, pos, depth + 1)?;
-        if self.is_assignable(property_keys, key) {
-            if object == TY_ANY {
-                return Ok(TY_ANY);
-            }
-            return Ok(self.deferred_index_type(STRUCT_INDEXED_ACCESS, object, key, pos));
+        let flags = if self.is_assignable(property_keys, key) {
+            0
+        } else if self.conditionally_proven_index(property_keys, key) {
+            REFINED_INDEX_ACCESS
+        } else {
+            self.error_at(pos, DIAG_TYPE_CANNOT_INDEX);
+            return Ok(TY_ERROR);
+        };
+        if object == TY_ANY {
+            return Ok(TY_ANY);
         }
-        self.error_at(pos, DIAG_TYPE_CANNOT_INDEX);
-        Ok(TY_ERROR)
+        Ok(self.deferred_index_type(STRUCT_INDEXED_ACCESS, object, key, pos, flags))
     }
 
     fn keyof_type(&mut self, ty: u32, pos: u32, depth: u32) -> Result<u32, CheckError> {
@@ -6598,7 +6610,7 @@ impl<'a> Checker<'a> {
             return Ok(TY_NEVER);
         }
         if self.is_type_parameter(ty) || self.index_type_parts(ty, STRUCT_INDEXED_ACCESS).is_some() {
-            return Ok(self.deferred_index_type(STRUCT_KEYOF, ty, TY_UNRESOLVED, pos));
+            return Ok(self.deferred_index_type(STRUCT_KEYOF, ty, TY_UNRESOLVED, pos, 0));
         }
         if let Some((start, end)) = self.union_range(ty) {
             let mut keys = self.keyof_type(self.type_list[start], pos, depth + 1)?;
