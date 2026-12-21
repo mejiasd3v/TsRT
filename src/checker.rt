@@ -2389,7 +2389,7 @@ impl<'a> Checker<'a> {
             }
         };
         if key.property == NONE {
-            return Some(ty);
+            return Some(self.resolved_property_alias_type(ty));
         }
         let name = self.flow_property_name(key.property);
         let prop = self.read_named_access(ty, name, hash_bytes(name), None)?;
@@ -7485,6 +7485,17 @@ impl<'a> Checker<'a> {
         }
         let declaration = declaration_head(self.ast, info.type_decl);
         let rhs = self.ast.node(self.ast.node(declaration).next_sibling);
+        if rhs.kind == NODE_UNION_TYPE {
+            let mut arm = rhs.first_child;
+            while arm != NONE {
+                let child = self.ast.node(arm);
+                if child.kind != parser::NODE_TYPE_REFERENCE {
+                    return None;
+                }
+                arm = child.next_sibling;
+            }
+            return Some(alias);
+        }
         if rhs.kind != parser::NODE_TYPE_REFERENCE || rhs.first_child == NONE {
             return None;
         }
@@ -13142,6 +13153,7 @@ impl<'a> Checker<'a> {
     }
 
     fn read_property_key(&mut self, ty: u32, key: ObjectKey<'_>, hash: u64) -> Option<u32> {
+        let ty = self.resolved_property_alias_type(ty);
         if let Some((start, end)) = self.union_range(ty) {
             let scratch = self.union_scratch.len();
             let mut i = start;
@@ -13151,13 +13163,22 @@ impl<'a> Checker<'a> {
                 if arm == TY_NULL || arm == TY_UNDEFINED {
                     continue;
                 }
+                let target = self.resolved_property_alias_type(arm);
+                if target != arm {
+                    if let Some(property) = self.read_property_key(target, key, hash) {
+                        self.push_union_arm(property);
+                        continue;
+                    }
+                    self.union_scratch.truncate(scratch);
+                    return None;
+                }
                 if let Some((prop, _)) = self.lookup_property_key(arm, key, hash) {
                     let specialized = if self.has_receiver_methods {
                         self.member_with_receiver(prop, arm)
                     } else {
                         prop
                     };
-                    self.push_union_arm(specialized);
+                    self.push_union_arm(self.resolved_property_alias_type(specialized));
                 } else {
                     self.union_scratch.truncate(scratch);
                     return None;
@@ -13169,6 +13190,7 @@ impl<'a> Checker<'a> {
             return Some(self.finish_union(scratch));
         }
         let (property, _) = self.lookup_property_key(ty, key, hash)?;
+        let property = self.resolved_property_alias_type(property);
         Some(if self.has_receiver_methods { self.member_with_receiver(property, ty) } else { property })
     }
 
