@@ -449,6 +449,12 @@ pub struct ObjectProp {
     decl_node: u32,
 }
 
+#[derive(Clone, Copy)]
+enum DeferredBaseCheck {
+    Override { target: u32, source: u32, pos: u32 },
+    Overlap { first: ObjectProp, other: ObjectProp, own: Option<ObjectProp>, pos: u32 },
+}
+
 impl ObjectProp {
     #[inline]
     fn is_optional(self) -> bool {
@@ -1884,6 +1890,7 @@ struct Checker<'a> {
     has_callback_receiver_types: bool,
     interface_callback_first: u32,
     deferred_override_checks: Vec<(u32, u32, u32)>,
+    deferred_base_checks: Vec<DeferredBaseCheck>,
     prop_slots: Vec<u32>,
     prop_scratch: Vec<ObjectProp>,
     prop_decl_scratch: Vec<u32>,
@@ -2032,6 +2039,7 @@ impl<'a> Checker<'a> {
             has_callback_receiver_types: false,
             interface_callback_first: NONE,
             deferred_override_checks: Vec::new(),
+            deferred_base_checks: Vec::new(),
             prop_slots: Vec::new(),
             prop_scratch: Vec::new(),
             prop_decl_scratch: Vec::new(),
@@ -7868,7 +7876,7 @@ impl<'a> Checker<'a> {
         &mut self,
         base_obj_ty: u32,
         scratch_start: usize,
-        mut conflicts: Option<&mut Vec<(usize, ObjectProp)>>,
+        mut overlaps: Option<&mut Vec<(usize, ObjectProp, ObjectProp)>>,
     ) {
         let st = self.struct_types[(base_obj_ty - TY_STRUCT_BASE) as usize];
         let start = st.prop_start as usize;
@@ -7881,12 +7889,10 @@ impl<'a> Checker<'a> {
             if let Some(previous) =
                 self.find_key_in_scratch(scratch_start, self.prop_scratch.len(), pname_bytes, p.hash)
             {
-                if let Some(conflicts) = conflicts.as_deref_mut() {
+                if let Some(overlaps) = overlaps.as_deref_mut() {
                     let old = self.prop_scratch[previous];
-                    if old.is_optional() != p.is_optional() || old.is_readonly() != p.is_readonly()
-                        || !self.types_structurally_equal(old.ty, p.ty)
-                    {
-                        conflicts.push((previous, p));
+                    if old.ty != p.ty || old.is_optional() != p.is_optional() || old.is_readonly() != p.is_readonly() {
+                        overlaps.push((previous, old, p));
                     }
                 }
             } else {
@@ -7894,6 +7900,36 @@ impl<'a> Checker<'a> {
                 self.prop_decl_scratch.push(NONE);
             }
             j += 1;
+        }
+    }
+
+    fn check_base_overlap(&mut self, first: ObjectProp, other: ObjectProp, own: Option<ObjectProp>, pos: u32) {
+        if first.is_optional() == other.is_optional() && first.is_readonly() == other.is_readonly()
+            && self.types_structurally_equal(first.ty, other.ty)
+        {
+            return;
+        }
+        if let Some(own) = own {
+            if !other.is_optional() && own.is_optional() || !self.is_assignable(other.ty, own.ty) {
+                self.error_at(pos, DIAG_INCORRECTLY_EXTENDS);
+            }
+        } else {
+            self.error_at(pos, DIAG_CONFLICTING_INTERFACE_BASES);
+        }
+    }
+
+    fn check_deferred_bases(&mut self) {
+        for check in std::mem::take(&mut self.deferred_base_checks) {
+            match check {
+                DeferredBaseCheck::Override { target, source, pos } => {
+                    if !self.is_assignable(target, source) {
+                        self.error_at(pos, DIAG_INCORRECTLY_EXTENDS);
+                    }
+                }
+                DeferredBaseCheck::Overlap { first, other, own, pos } => {
+                    self.check_base_overlap(first, other, own, pos);
+                }
+            }
         }
     }
 
@@ -8172,6 +8208,7 @@ impl<'a> Checker<'a> {
         signatures: &mut ObjectSignatures,
         heritage_name_pos: u32,
         emit_diags: bool,
+        defer_base_checks: bool,
     ) -> Result<(), CheckError> {
         let name_id = declaration_head(self.ast, decl_id);
         let owner = self.bound.decl_symbols[decl_id as usize];
@@ -8284,6 +8321,10 @@ impl<'a> Checker<'a> {
                         {
                             // The derived interface needs its complete property table before comparison.
                             self.deferred_override_checks.push((prev_prop.ty, pty, heritage_name_pos));
+                        } else if defer_base_checks {
+                            self.deferred_base_checks.push(DeferredBaseCheck::Override {
+                                target: prev_prop.ty, source: pty, pos: heritage_name_pos,
+                            });
                         } else if !self.is_assignable(prev_prop.ty, pty) {
                             self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
                         }
@@ -8375,7 +8416,8 @@ impl<'a> Checker<'a> {
         let mut inherited = NO_INDEXES;
         let mut base_signatures = NO_SIGNATURES;
         let mut mixed_constructors = false;
-        let mut base_conflicts = Vec::new();
+        let mut base_overlaps = Vec::new();
+        let mut defer_base_checks = false;
         let mut index_conflicts = [Vec::new(), Vec::new(), Vec::new()];
         // Phase 1: resolve heritage bases (with cycle detection via `resolving_iface_bases`).
         if has_heritage {
@@ -8420,18 +8462,18 @@ impl<'a> Checker<'a> {
                             && (self.bound.symbols[base_owner_sym as usize].flags & SYMBOL_INTERFACE)
                                 != 0
                         {
-                            if heritages.len() > 1 {
-                                return Err(CheckError { pos: base_pos, reason: "recursive multiple interface bases" });
-                            }
                             // Cross-reference: `interface A { x: B; } interface B extends A { y: number; }`.
                             // `A` has an allocated TypeId slot but is not finalized yet; peek its AST
                             // without re-emitting diagnostics or touching `A`'s finalized slot.
+                            let multiple_bases = heritages.len() > 1;
                             let peek_decl_start = self.prop_decl_scratch.len();
+                            let peek_start = if multiple_bases { self.prop_scratch.len() } else { scratch_start };
+                            let declarations = if multiple_bases { peek_decl_start } else { decl_scratch_start };
                             self.struct_depth += 1;
                             let peek_res = self.collect_interface_props_from_ast(
                                 base_owner_sym,
-                                scratch_start,
-                                decl_scratch_start,
+                                peek_start,
+                                declarations,
                                 false,
                             );
                             self.struct_depth -= 1;
@@ -8445,21 +8487,32 @@ impl<'a> Checker<'a> {
                                 }
                             };
                             if signatures != NO_SIGNATURES {
+                                self.sym_flags_ext[sym_id as usize] &= !EXT_IFACE_BASE_RESOLVING;
+                                self.resolving_iface_bases.pop();
+                                self.current_scope = save_scope;
                                 return Err(CheckError { pos: base_pos, reason: "recursive interface signature inheritance" });
                             }
-                            // Mark peeked base properties as inherited (`NONE`) so overrides in
-                            // `sym_id` are checked via TS2430 instead of merged-declaration TS2717.
-                            let mut pk = peek_decl_start;
-                            while pk < self.prop_decl_scratch.len() {
-                                self.prop_decl_scratch[pk] = NONE;
-                                pk += 1;
+                            if multiple_bases {
+                                defer_base_checks = true;
+                                // Collect this base separately so its declarations cannot be
+                                // mistaken for redeclarations of a sibling's inherited properties.
+                                let view = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+                                self.finalize_object_props(view, peek_start);
+                                self.prop_decl_scratch.truncate(peek_decl_start);
+                                self.copy_object_props_as_base(
+                                    view, scratch_start, if emit_diags { Some(&mut base_overlaps) } else { None },
+                                );
+                            } else {
+                                for declaration in &mut self.prop_decl_scratch[peek_decl_start..] {
+                                    *declaration = NONE;
+                                }
                             }
                             indexes
                         } else {
                             self.copy_object_props_as_base(
                                 base_ty,
                                 scratch_start,
-                                if emit_diags && heritages.len() > 1 { Some(&mut base_conflicts) } else { None },
+                                if emit_diags && heritages.len() > 1 { Some(&mut base_overlaps) } else { None },
                             );
                             let inherited_signatures = self.object_signatures(base_ty);
                             mixed_constructors |= base_signatures.construct != NONE && inherited_signatures.construct != NONE
@@ -8527,6 +8580,7 @@ impl<'a> Checker<'a> {
                 &mut declared_signatures,
                 heritage_name_pos,
                 emit_diags,
+                defer_base_checks,
             );
             if let Err(e) = res {
                 self.current_scope = save_scope;
@@ -8535,27 +8589,23 @@ impl<'a> Checker<'a> {
             signatures = self.append_object_signatures(declared_signatures, signatures);
             dj += 1;
         }
-        for (index, previous) in base_conflicts {
+        for (index, first, other) in base_overlaps {
             let owner = self.prop_decl_scratch[decl_scratch_start + index - scratch_start];
-            let property = self.prop_scratch[index];
-            if owner == NONE {
-                self.error_at(heritage_name_pos, DIAG_CONFLICTING_INTERFACE_BASES);
-            } else if (!previous.is_optional() && property.is_optional())
-                || !self.is_assignable(previous.ty, property.ty)
-            {
-                self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+            let own = (owner != NONE).then_some(self.prop_scratch[index]);
+            if defer_base_checks {
+                self.deferred_base_checks.push(DeferredBaseCheck::Overlap { first, other, own, pos: heritage_name_pos });
+            } else {
+                self.check_base_overlap(first, other, own, heritage_name_pos);
             }
         }
         for (kind, (index, base)) in indexes.iter_mut().zip(inherited.iter()).enumerate() {
             if index.node == NONE {
                 *index = *base;
-            } else if emit_diags && base.node != NONE && !self.is_assignable(base.ty, index.ty) {
-                self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
+            } else if emit_diags && base.node != NONE {
+                self.check_inherited_index(base.ty, index.ty, heritage_name_pos, defer_base_checks);
             }
             for other in &index_conflicts[kind] {
-                if !self.is_assignable(*other, index.ty) {
-                    self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
-                }
+                self.check_inherited_index(*other, index.ty, heritage_name_pos, defer_base_checks);
             }
         }
         self.current_scope = save_scope;
@@ -8563,6 +8613,14 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos: heritage_name_pos, reason: "merging abstract and concrete construct signatures" });
         }
         Ok((indexes, inherited, self.append_object_signatures(signatures, base_signatures)))
+    }
+
+    fn check_inherited_index(&mut self, target: u32, source: u32, pos: u32, defer: bool) {
+        if defer {
+            self.deferred_base_checks.push(DeferredBaseCheck::Override { target, source, pos });
+        } else if !self.is_assignable(target, source) {
+            self.error_at(pos, DIAG_INCORRECTLY_EXTENDS);
+        }
     }
 
     fn resolve_type_symbol(&mut self, sym_id: u32) -> Result<u32, CheckError> {
@@ -16495,6 +16553,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.check_function_overloads()?;
+        self.check_deferred_bases();
         if let Some(error) = self.conditionals.relation_error {
             return Err(error);
         }
