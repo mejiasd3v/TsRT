@@ -3269,6 +3269,15 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        if end - start == 2 {
+            let result = match (self.intersection_scratch[start], self.intersection_scratch[start + 1]) {
+                (TY_STRING, other) | (other, TY_STRING) => self.intersect_string_union(other),
+                _ => None,
+            };
+            if let Some(result) = result {
+                return Ok(result);
+            }
+        }
         let parts = &self.intersection_scratch[start..end];
         let require_object = self.non_primitive != TY_UNRESOLVED && parts.contains(&self.non_primitive);
         if require_object && parts.len() == 2 {
@@ -3375,6 +3384,36 @@ impl<'a> Checker<'a> {
             self.struct_types[index].table_mask = view?;
         }
         Ok(ty)
+    }
+
+    fn intersect_string_union(&mut self, ty: u32) -> Option<u32> {
+        let (start, end) = self.union_range(ty)?;
+        if end - start > MAX_INTERSECTION_PARTS {
+            return None;
+        }
+        let scratch = self.union_scratch.len();
+        for index in start..end {
+            let arm = self.type_list[index];
+            // A primitive intersection retains its brand. An enum member retains
+            // its identity because the underlying primitive only classifies it.
+            let primitive = if let Some(member) = self.enum_member_type(arm) {
+                member.table_mask
+            } else {
+                match self.intersection(arm) {
+                    Some(slot) if slot.type_sym_id != NONE => self.literal_base(slot.type_sym_id),
+                    _ => self.literal_base(arm),
+                }
+            };
+            match primitive {
+                TY_STRING => self.push_union_arm(arm),
+                TY_NUMBER | TY_BIGINT | TY_BOOLEAN | TY_SYMBOL | TY_VOID => {}
+                _ => {
+                    self.union_scratch.truncate(scratch);
+                    return None;
+                }
+            }
+        }
+        Some(self.finish_union(scratch))
     }
 
     fn combine_intersection_properties(&mut self, slot: StructType, pos: u32) -> Result<u32, CheckError> {
