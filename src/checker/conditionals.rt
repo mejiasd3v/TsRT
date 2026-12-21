@@ -667,17 +667,31 @@ impl<'a> Checker<'a> {
             self.bindings.push(TypeBinding { parameter, argument: TY_UNRESOLVED });
         }
         if captures != self.bindings.len() {
-            let rest = self.conditional_rest_callable(pattern);
-            let actual = if rest.is_some() || self.callable_type(pattern).is_some() { self.call_target(check) } else { check };
-            if actual != NONE && self.overload_slot(actual).is_some() {
+            let signatures = self.object_signatures(pattern);
+            let constructor = signatures.construct != NONE && signatures.call == NONE
+                && self.struct_types[(pattern - TY_STRUCT_BASE) as usize].prop_count == 0
+                && self.indexes(pattern).iter().all(|index| index.node == NONE);
+            let signature = if constructor { signatures.construct } else { pattern };
+            let rest = self.conditional_rest_callable(signature);
+            let actual = if constructor && check != TY_ANY && check != TY_NEVER {
+                self.construct_target(check)
+            } else if rest.is_some() || self.callable_type(signature).is_some() {
+                self.call_target(check)
+            } else {
+                check
+            };
+            if actual == NONE || constructor && !signatures.abstract_construct && self.is_abstract_construct_target(check) {
+                return self.substitute_type(shape.when_false, bindings, shape.pos, depth + 1);
+            }
+            if self.overload_slot(actual).is_some() {
                 return Err(CheckError { pos: shape.pos, reason: "conditional inference from an overload set" });
             }
             let matching = self.conditionals.matching;
             self.conditionals.matching = Some(shape.pos);
-            let matched = if let Some(signature) = rest {
-                self.infer_fixed_rest(signature, actual, captures, shape.pos)
+            let matched = if let Some(rest) = rest {
+                self.infer_fixed_rest(rest, actual, captures, shape.pos, constructor)
             } else {
-                self.infer_type_argument(pattern, actual, captures, 0, false);
+                self.infer_type_argument(signature, actual, captures, 0, false);
                 Ok(true)
             };
             self.conditionals.matching = matching;
@@ -716,7 +730,9 @@ impl<'a> Checker<'a> {
         self.substitute_type(branch, bindings, shape.pos, depth + 1)
     }
 
-    fn infer_fixed_rest(&mut self, pattern: ConditionalRest, actual: u32, captures: usize, pos: u32) -> Result<bool, CheckError> {
+    fn infer_fixed_rest(
+        &mut self, pattern: ConditionalRest, actual: u32, captures: usize, pos: u32, constructor: bool,
+    ) -> Result<bool, CheckError> {
         let Some(binding) = self.matching_binding(pattern.tuple, captures) else {
             return Err(CheckError { pos, reason: "unresolved tuple pattern outside its conditional capture" });
         };
@@ -730,9 +746,16 @@ impl<'a> Checker<'a> {
         let Some(signature) = self.callable_type(actual) else {
             return Ok(false);
         };
-        self.bindings[binding].argument = self.capture_fixed_parameters(signature, pos).map_err(|_| {
-            CheckError { pos, reason: "conditional capture of an optional, open or generic parameter tuple" }
-        })?;
+        let arity = CallArity::from_signature(signature);
+        self.bindings[binding].argument = if constructor && arity.rest && arity.fixed == 0
+            && signature.kind != STRUCT_PACKED_CALLABLE && signature.table_mask & CALLABLE_TYPE_COUNT_MASK == 0
+        {
+            self.get_or_create_array_type(self.type_list[signature.prop_start as usize])
+        } else {
+            self.capture_fixed_parameters(signature, pos).map_err(|_| {
+                CheckError { pos, reason: "conditional capture of an optional, open or generic parameter tuple" }
+            })?
+        };
         let receiver = self.signature_receiver(signature);
         if pattern.receiver != TY_UNRESOLVED && receiver != TY_UNRESOLVED {
             self.infer_type_argument(pattern.receiver, receiver, captures, 0, false);

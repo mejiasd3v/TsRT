@@ -1331,7 +1331,6 @@ impl<'a> Parser<'a> {
         let mut last = NONE;
         if kind == NODE_CONSTRUCTOR_TYPE {
             if self.token == Kind::AbstractKeyword {
-                self.require_type_semantics(start, "abstract constructor type");
                 let modifier = self.parse_token_node();
                 self.link_child(&mut first, &mut last, modifier);
             }
@@ -2716,7 +2715,9 @@ impl<'a> Parser<'a> {
         if context == ParameterContext::MethodSignature && type_node == NONE {
             return self.set_error(self.token_start(), "expected method parameter type");
         }
-        if rest && !matches!(context, ParameterContext::FunctionType | ParameterContext::MethodSignature | ParameterContext::ObjectSignature) {
+        if rest && !matches!(context, ParameterContext::FunctionType | ParameterContext::MethodSignature
+            | ParameterContext::ObjectSignature | ParameterContext::ConstructSignature)
+        {
             self.guard_inferred_rest_type(type_node);
         }
         self.link_child(&mut first, &mut last, type_node);

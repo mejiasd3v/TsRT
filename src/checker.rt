@@ -4608,7 +4608,8 @@ impl<'a> Checker<'a> {
         if eq && !self.signature_sets.is_empty() {
             let lhs = self.object_signatures(a);
             let rhs = self.object_signatures(b);
-            eq = (lhs.call == rhs.call || lhs.call != NONE && rhs.call != NONE
+            eq = lhs.abstract_construct == rhs.abstract_construct
+                && (lhs.call == rhs.call || lhs.call != NONE && rhs.call != NONE
                 && self.types_structurally_equal(lhs.call, rhs.call))
                 && (lhs.construct == rhs.construct || lhs.construct != NONE && rhs.construct != NONE
                     && self.types_structurally_equal(lhs.construct, rhs.construct));
@@ -7597,6 +7598,7 @@ impl<'a> Checker<'a> {
 
         let mut inherited = NO_INDEXES;
         let mut base_signatures = NO_SIGNATURES;
+        let mut mixed_constructors = false;
         let mut base_conflicts = Vec::new();
         let mut index_conflicts = [Vec::new(), Vec::new()];
         // Phase 1: resolve heritage bases (with cycle detection via `resolving_iface_bases`).
@@ -7684,6 +7686,8 @@ impl<'a> Checker<'a> {
                                 if emit_diags && heritages.len() > 1 { Some(&mut base_conflicts) } else { None },
                             );
                             let inherited_signatures = self.object_signatures(base_ty);
+                            mixed_constructors |= base_signatures.construct != NONE && inherited_signatures.construct != NONE
+                                && base_signatures.abstract_construct != inherited_signatures.abstract_construct;
                             base_signatures = self.append_object_signatures(base_signatures, inherited_signatures);
                             self.indexes(base_ty)
                         };
@@ -7779,6 +7783,9 @@ impl<'a> Checker<'a> {
             }
         }
         self.current_scope = save_scope;
+        if mixed_constructors || base_signatures.abstract_construct && signatures.construct != NONE {
+            return Err(CheckError { pos: heritage_name_pos, reason: "merging abstract and concrete construct signatures" });
+        }
         Ok((indexes, inherited, self.append_object_signatures(signatures, base_signatures)))
     }
 

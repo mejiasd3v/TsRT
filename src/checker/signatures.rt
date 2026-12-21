@@ -3,17 +3,20 @@
 use super::*;
 
 const DIAG_NOT_CONSTRUCTABLE: u32 = 2351;
+const DIAG_ABSTRACT_CONSTRUCTION: u32 = 2511;
 const DIAG_NEW_IMPLICIT_ANY: u32 = 7009;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ObjectSignatures {
     pub call: u32,
     pub construct: u32,
+    pub abstract_construct: bool,
 }
 
 pub(super) const NO_SIGNATURES: ObjectSignatures = ObjectSignatures {
     call: NONE,
     construct: NONE,
+    abstract_construct: false,
 };
 
 impl<'a> Checker<'a> {
@@ -51,6 +54,7 @@ impl<'a> Checker<'a> {
         ObjectSignatures {
             call: self.append_signature(current.call, added.call),
             construct: self.append_signature(current.construct, added.construct),
+            abstract_construct: current.abstract_construct || added.abstract_construct,
         }
     }
 
@@ -70,18 +74,18 @@ impl<'a> Checker<'a> {
 
     pub(super) fn resolve_constructor_type(&mut self, id: u32) -> Result<u32, CheckError> {
         let node = *self.ast.node(id);
-        if self.ast.node(node.first_child).kind == Kind::AbstractKeyword as u16 {
-            return Err(CheckError { pos: node.data, reason: "abstract constructor type" });
-        }
+        let first = *self.ast.node(node.first_child);
+        let abstract_construct = first.kind == Kind::AbstractKeyword as u16;
+        let signature_start = if abstract_construct { first.next_sibling } else { node.first_child };
         if self.struct_depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos: node.data, reason: "type nesting depth exceeded" });
         }
         self.struct_depth += 1;
-        let result = self.resolve_signature_type(node.first_child, 0, false, true);
+        let result = self.resolve_signature_type(signature_start, 0, false, true);
         self.struct_depth -= 1;
         let signature = result?;
         let ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
-        self.store_object_signatures(ty, ObjectSignatures { call: NONE, construct: signature });
+        self.store_object_signatures(ty, ObjectSignatures { call: NONE, construct: signature, abstract_construct });
         Ok(ty)
     }
 
@@ -103,6 +107,10 @@ impl<'a> Checker<'a> {
         self.class_constructor(ty).unwrap_or_else(|| self.object_signatures(ty).construct)
     }
 
+    pub(super) fn is_abstract_construct_target(&self, ty: u32) -> bool {
+        self.object_signatures(self.effective_constraint(ty)).abstract_construct
+    }
+
     pub(super) fn satisfies_object_signatures(&mut self, want: ObjectSignatures, source: u32) -> bool {
         if want.call != NONE && !self.is_assignable(want.call, self.call_target(source)) {
             return false;
@@ -111,7 +119,8 @@ impl<'a> Checker<'a> {
             return true;
         }
         let got = self.construct_target(source);
-        got != NONE && self.is_assignable(want.construct, got)
+        got != NONE && (want.abstract_construct || !self.is_abstract_construct_target(source))
+            && self.is_assignable(want.construct, got)
     }
 
     pub(super) fn object_signatures_comparable(
@@ -234,7 +243,8 @@ impl<'a> Checker<'a> {
             first_arg = self.ast.node(first_arg).next_sibling;
         }
         let target = self.construct_target(ty);
-        if target != NONE {
+        let abstract_construct = target != NONE && self.is_abstract_construct_target(ty);
+        if target != NONE && !abstract_construct {
             return self.check_callable_application(target, first_arg, first_type_arg, type_count, context, node.data,
                 CallReceiver { ty: TY_VOID, pos, call: NONE },
             );
@@ -242,7 +252,9 @@ impl<'a> Checker<'a> {
         if self.union_range(ty).is_some() || self.intersection(ty).is_some() {
             return Err(CheckError { pos, reason: "union or intersection construction target" });
         }
-        if ty != TY_ANY && ty != TY_ERROR {
+        if abstract_construct {
+            self.error_at(node.data, DIAG_ABSTRACT_CONSTRUCTION);
+        } else if ty != TY_ANY && ty != TY_ERROR {
             let code = if self.has_callable_arm(ty) { DIAG_NEW_IMPLICIT_ANY } else { DIAG_NOT_CONSTRUCTABLE };
             self.error_at(if code == DIAG_NEW_IMPLICIT_ANY { node.data } else { pos }, code);
         }
