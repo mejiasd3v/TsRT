@@ -1553,6 +1553,7 @@ struct LoopFrame {
     exits: Vec<FlowFact>,
     continues: bool,
     write_only_enums: Vec<u32>,
+    widened_object: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -11933,6 +11934,9 @@ impl<'a> Checker<'a> {
                     pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
                 }
                 STRUCT_OBJECT => {
+                    if self.closed_interface_for_substitution(ty, slot.type_sym_id) {
+                        continue;
+                    }
                     pending.extend(self.props[start..start + slot.prop_count as usize].iter().map(|property| property.ty));
                     for index in self.indexes(ty) {
                         pending.push(index.ty);
@@ -17189,6 +17193,9 @@ impl<'a> Checker<'a> {
                     self.loop_frames[i].write_only_enums.push(key.symbol);
                 }
             }
+            if key.property == NONE && self.loop_frames[i].widened_object == key.symbol {
+                continue;
+            }
             if key.receiver == NONE && self.has_property_flow && self.has_active_flow(key.symbol) {
                 let mut fact = self.flow_heads[key.symbol as usize];
                 while fact != NONE && (fact as usize) >= self.flow_floor {
@@ -17391,6 +17398,34 @@ impl<'a> Checker<'a> {
         Ok(rhs_flow)
     }
 
+    // A single assignment has one back edge. Its target can refer to a
+    // different object at the next condition test, even when the object
+    // type stays the same. Drop the old instance's property narrowings.
+    fn widen_loop_object(&mut self, body: u32) -> Option<u32> {
+        let mut stmt = self.ast.node(body);
+        if stmt.kind == NODE_BLOCK {
+            if stmt.first_child == NONE { return None; }
+            stmt = self.ast.node(stmt.first_child);
+            if stmt.next_sibling != NONE { return None; }
+        }
+        if stmt.kind != NODE_EXPRESSION_STATEMENT { return None; }
+        let assignment = self.ast.node(unwrap_parens(self.ast, stmt.first_child));
+        if assignment.kind != NODE_BINARY_EXPRESSION { return None; }
+        let lhs = self.ast.node(assignment.first_child);
+        if lhs.kind != Kind::Identifier as u16 || self.ast.node(lhs.next_sibling).kind != Kind::EqualsToken as u16 {
+            return None;
+        }
+        let key = self.flow_key(assignment.first_child)?;
+        let ty = self.sym_types[key.symbol as usize];
+        if !self.is_struct_object(ty) || !self.has_active_flow(key.symbol)
+            || self.guard_value_type(key, lhs.data)? != ty
+        {
+            return None;
+        }
+        self.record_assignment_flow(key, ty);
+        Some(key.symbol)
+    }
+
     fn check_loop_statement(&mut self, id: u32, list: u32, body: u32) -> Result<(), CheckError> {
         let node = *self.ast.node(id);
         let save_scope = self.current_scope;
@@ -17415,6 +17450,11 @@ impl<'a> Checker<'a> {
             _ => (NONE, NONE),
         };
         let iteration = node.kind == NODE_FOR_IN_STATEMENT || node.kind == NODE_FOR_OF_STATEMENT;
+        let widened_object = if self.has_property_flow && node.kind == NODE_WHILE_STATEMENT
+            && self.ast.node(unwrap_parens(self.ast, condition)).kind != Kind::FalseKeyword as u16
+        {
+            self.widen_loop_object(body).unwrap_or(NONE)
+        } else { NONE };
         let after_initializer = if iteration {
             self.check_iteration_header(id, list)?
         } else {
@@ -17435,6 +17475,7 @@ impl<'a> Checker<'a> {
             exits: Vec::new(),
             continues: false,
             write_only_enums: Vec::new(),
+            widened_object,
         });
         let mut condition_kind = Kind::TrueKeyword as u16;
         let mut guard = None;

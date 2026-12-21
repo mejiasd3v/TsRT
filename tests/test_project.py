@@ -452,6 +452,20 @@ const withNone: Match | Choice = on() && choice;
         "source.ts(21,7): error TS2322", "source.ts(25,7): error TS2322",
     ]
 
+    # A closed recursive interface need not be traversed to infer the callback return type.
+    fields = "".join(f"field{i}: {{ value: number }}; " for i in range(260))
+    put(source, "interface Branch { next: Branch; " + fields + "}\n" + """\
+declare const branch: Branch;
+declare function mapNode<T, U>(value: T, f: (node: T) => U): U;
+const n = mapNode(branch, x => x.next.field259.value);
+const wrong: string = n;
+const missing = mapNode(branch, x => x.missing);
+""")
+    for profile in ("base.json", "loose.json"):
+        assert DIAGNOSTIC.findall(check(profile, 2)) == [
+            "source.ts(5,7): error TS2322", "source.ts(6,40): error TS2339",
+        ]
+
     put(libraries / "lib.es5.d.ts", GLOBALS + """\
 interface ReadonlyArray<T> {
     readonly length: number;

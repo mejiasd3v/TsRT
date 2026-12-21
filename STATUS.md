@@ -32,7 +32,9 @@ String guards can produce an object, boolean or number. With `strictNullChecks` 
 
 A boolean call can guard a numeric expression such as `isBits(input) && (input.mask & 8)`. The predicate narrows the right operand. With strict null checks the result can include `false`. Numeric literal widening and general mutable boolean guards remain limited. In `isBits((box as Box).value)` the type assertion prevents the predicate from narrowing `box.value`.
 
-A predicate can narrow a two-property path such as `node.parent.parent`. Dot access and constant string keys refer to the same property. Replacing the root or intermediate object clears the old narrowing. A `for…of` or `for…in` assignment to an existing target accounts for an empty input. A loop body can replace an object when the narrowing starts inside the loop. Resetting a prior narrowing in the body, using a non-null assertion on a nested predicate receiver, and narrowing both the receiver and its property in a compound guard remain unsupported.
+A predicate can narrow a two-property path such as `node.parent.parent`. Dot access and constant string keys refer to the same property. Replacing the root or intermediate object clears the old narrowing. A `for…of` or `for…in` assignment to an existing target accounts for an empty input. Non-null assertions on nested predicate receivers and compound guards that narrow both the receiver and its property remain unsupported.
+
+A loop body can replace an object when the narrowing starts inside the loop. For a `while` body consisting of a single assignment such as `node = node.parent`, the checker also drops earlier property narrowings before testing the condition. This requires the variable to retain its declared object type. More complex loops can still stop when a write changes the type at loop entry.
 
 For a type parameter `T`, a `for…in` variable retains the string keys of `T` through indexing and generic calls. A write through an assertion to `any` requires a simple receiver with no active narrowing. A `while` loop can assign a subset of a variable's full declared union and merge the types from ordinary and labeled breaks with the condition exit.
 
@@ -54,7 +56,9 @@ The checker compares unaugmented library arrays with `T[]` by element type and m
 
 Callables can satisfy the global library `Function` interface. A user-supplied `Function` in a `noLib` project can still give an extra TS2322. Calling a value declared as `Function` can give an extra TS2349.
 
-Both builds passed 215 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. The depth limit for generic callback inputs stops Compiler at `utilities.ts:1285:66`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+When checking a generic callback, TsRT skips the search for free type parameters inside a finalized, non-generic interface declared outside a function. This lets a large recursive interface supply the callback parameter type. The checker still checks member reads and infers the callback return type.
+
+Both builds passed 216 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A compound guard on `node` and `node.typeName` stops Compiler at `utilities.ts:1436:16`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 
