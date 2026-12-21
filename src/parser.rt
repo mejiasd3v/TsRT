@@ -1905,7 +1905,6 @@ impl<'a> Parser<'a> {
                 if !self.parse_semicolon() {
                     return NONE;
                 }
-                self.require_type_semantics(start, "debugger statement");
                 self.alloc_node(NODE_DEBUGGER_STATEMENT, 0, pos, self.node_pos(), NONE, start)
             }
             Kind::ForKeyword => self.parse_for_statement(),
