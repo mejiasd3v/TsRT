@@ -1,0 +1,10 @@
+declare function logDetail(text: string | (() => string)): void;
+logDetail(() => "message");
+logDetail(() => 42);
+declare function mapValue<T>(x: T, fn: string | ((x: T) => string)): string;
+const ok = mapValue(1, x => "one");
+const fail = mapValue(1, x => x);
+const fail2 = mapValue("hi", x => { const y: number = x; return x; });
+type Option = string | ((x: number) => boolean);
+const wrong: Option = (x => "hi");
+const mismatch: Option = x => x;

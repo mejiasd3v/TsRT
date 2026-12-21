@@ -7936,6 +7936,11 @@ impl<'a> Checker<'a> {
     }
 
     fn resolve_interface_member_annotation(&mut self, id: u32, literal: u32) -> Result<u32, CheckError> {
+        if literal != NONE {
+            if let Some(ty) = self.recursive_literal_reference(literal, id)? {
+                return Ok(ty);
+            }
+        }
         if let Some(ty) = self.defer_recursive_property_type(id, literal) {
             return Ok(ty);
         }
@@ -8390,16 +8395,20 @@ impl<'a> Checker<'a> {
         {
             return None;
         }
+        self.direct_literal_arm(body, literal).then_some(alias)
+    }
+
+    fn direct_literal_arm(&self, body: u32, literal: u32) -> bool {
         // Only a property on a direct object arm guards the recursion.
         // For example, { next: X }["next"] does not break an alias cycle.
         let mut arm = self.ast.node(body).first_child;
         while arm != NONE {
             if arm == literal {
-                return Some(alias);
+                return true;
             }
             arm = self.ast.node(arm).next_sibling;
         }
-        None
+        false
     }
 
     fn resolve_type_literal_members(&mut self, id: u32, obj_ty: u32) -> Result<(), CheckError> {
@@ -10778,12 +10787,16 @@ impl<'a> Checker<'a> {
         Ok(self.finish_callable_signature(scratch, flags, ret, receiver, predicate))
     }
 
-    fn nullable_callable_context(&self, ty: u32) -> u32 {
+    // Only the callable arm supplies a context for a function expression.
+    // A logical fallback also needs to account for truthy non-callable values.
+    fn single_callable_context(&self, ty: u32, allow_primitives: bool) -> u32 {
         let ty = self.method_without_optional(ty);
         let Some((start, end)) = self.union_range(ty) else { return ty; };
         let mut candidate = NONE;
         for &arm in &self.type_list[start..end] {
-            if matches!(arm, TY_NULL | TY_UNDEFINED) {
+            if matches!(arm, TY_NULL | TY_UNDEFINED)
+                || allow_primitives && matches!(self.literal_base(arm), TY_STRING | TY_NUMBER | TY_BOOLEAN)
+            {
                 continue;
             }
             if candidate != NONE || self.callable_type(self.call_target(arm)).is_none() {
@@ -10808,7 +10821,7 @@ impl<'a> Checker<'a> {
         &mut self, id: u32, context: u32, object_receiver: Option<(u32, bool)>, contextual_this: u32,
     ) -> Result<u32, CheckError> {
         let pos = self.ast.node(id).data;
-        let context = self.nullable_callable_context(context);
+        let context = self.single_callable_context(context, true);
         if self.callable_cache.is_empty() {
             self.callable_cache.resize(self.ast.nodes.len(), None);
         }
@@ -10937,11 +10950,24 @@ impl<'a> Checker<'a> {
         }
         let end = self.functions.len();
         self.current_scope = previous_scope;
+        // A self-reference in the body can use the completed signature. Keep
+        // the cycle guard when inference or parameter initializers are pending.
+        let declared = if annotation != NONE && object_receiver.is_none() && context == TY_UNRESOLVED
+            && type_count == 0 && self.functions[index].default_state == 0
+        {
+            let ty = self.callable_value(index, ret, false)?;
+            self.callable_cache[id as usize] = Some(CheckedCallable { context, contextual_this, ty });
+            Some(ty)
+        } else {
+            None
+        };
         self.check_function(index)?;
         for nested in index + 1..end {
             self.check_function(nested)?;
         }
-        let ty = if object_receiver.is_some() {
+        let ty = if let Some(ty) = declared {
+            ty
+        } else if object_receiver.is_some() {
             let ret = self.get_return_type_of_fn(index)?;
             self.callable_value(index, ret, true)?
         } else {
@@ -11759,7 +11785,7 @@ impl<'a> Checker<'a> {
     fn check_inferred_callback(&mut self, id: u32, expected: u32, bindings: usize) -> Result<u32, CheckError> {
         let pos = self.ast.node(id).data;
         let want = self.substitute_type(expected, bindings, pos, 0)?;
-        if let Some(signature) = self.callable_type(self.call_target(self.nullable_callable_context(want))) {
+        if let Some(signature) = self.callable_type(self.call_target(self.single_callable_context(want, true))) {
             let (_, first) = callable_expression_head(self.ast, id);
             let (mut child, _) = self.skip_type_parameters(first);
             let mut index = 0usize;
@@ -11843,7 +11869,7 @@ impl<'a> Checker<'a> {
                 }
                 let inner = unwrap_parens(self.ast, arg);
                 let k = self.ast.node(inner).kind;
-                if is_callable_expression(k) && self.callable_type(self.call_target(self.nullable_callable_context(pattern))).is_some() {
+                if is_callable_expression(k) && self.callable_type(self.call_target(self.single_callable_context(pattern, true))).is_some() {
                     // Fixed inputs and the call site's expected result can determine
                     // contextual parameter types before the callback contributes its result.
                     self.args_buf.push((TY_UNRESOLVED, TY_UNRESOLVED));
@@ -11851,7 +11877,13 @@ impl<'a> Checker<'a> {
                     i += 1;
                     continue;
                 }
-                let value = if k == NODE_ARRAY_LITERAL_EXPRESSION && self.prefers_tuple_argument(pattern) {
+                let value = if k == NODE_OBJECT_LITERAL_EXPRESSION && !self.contextual_this_types.is_empty()
+                    && self.object_literal_this_type(pattern, TY_UNRESOLVED, pos)? == TY_ANY
+                    && !self.unresolved_callback_input(pattern, start, pos)?
+                {
+                    // Give nested methods their receiver during inference too.
+                    self.check_object_literal(inner, pattern)?
+                } else if k == NODE_ARRAY_LITERAL_EXPRESSION && self.prefers_tuple_argument(pattern) {
                     self.check_tuple_literal(inner, TY_UNRESOLVED, self.ast.first_token_start(arg), DIAG_ARG_NOT_ASSIGNABLE)?
                 } else {
                     self.check_expr(arg)?
@@ -12564,10 +12596,9 @@ impl<'a> Checker<'a> {
                 } else if expected != TY_UNRESOLVED && is_callable_expression(kind) {
                     self.check_callable_expression(inner, expected)
                 } else if check_union_members && (
-                    kind == NODE_OBJECT_LITERAL_EXPRESSION
-                        && self.union_range(self.resolved_property_alias_type(expected)).is_some()
+                    kind == NODE_OBJECT_LITERAL_EXPRESSION && self.property_is_union(expected)
                     || kind == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(expected)
-                        && self.union_range(self.resolved_property_alias_type(self.array_elem_type(expected))).is_some()
+                        && self.property_is_union(self.array_elem_type(expected))
                 ) {
                     // Preserve nested discriminants for assignment. Assertions only require overlap.
                     let before = self.diagnostics.len();
@@ -13338,7 +13369,7 @@ impl<'a> Checker<'a> {
         }
         if is_callable_expression(ik) {
             let got = self.check_callable_expression(inner_id, target)?;
-            self.check_callable_assignment(inner_id, diag_pos, target, got, fallback_code);
+            self.check_callable_assignment(expr_id, diag_pos, target, got, fallback_code);
             return Ok(got);
         }
         if ik == NODE_OBJECT_LITERAL_EXPRESSION && (self.is_struct_object(target)
@@ -13427,7 +13458,7 @@ impl<'a> Checker<'a> {
         let got = match ik {
             NODE_CALL_EXPRESSION => self.check_call(inner_id, target)?,
             NODE_NEW_EXPRESSION => self.check_new(inner_id, target)?,
-            NODE_CONDITIONAL_EXPRESSION => self.check_conditional_expression(inner_id, target)?,
+            NODE_CONDITIONAL_EXPRESSION => self.check_conditional_expression(inner_id, target, false)?,
             NODE_NON_NULL_EXPRESSION => self.check_non_null_expression(inner_id, target)?,
             _ => self.check_expr_with_context(expr_id, target)?,
         };
@@ -13446,11 +13477,26 @@ impl<'a> Checker<'a> {
             .then_some(arrow.next_sibling)
     }
 
-    fn check_callable_assignment(&mut self, expr: u32, pos: u32, want: u32, got: u32, code: u32) {
+    fn check_callable_assignment(&mut self, original: u32, pos: u32, want: u32, got: u32, code: u32) {
         if self.is_assignable(want, got) {
             return;
         }
+        let expr = unwrap_non_null(self.ast, original);
         if self.ast.node(expr).kind == parser::NODE_ARROW_FUNCTION {
+            // If invoking the arrow would satisfy a primitive arm of the
+            // contextual union, TypeScript points at the arrow itself.
+            if code == DIAG_NOT_ASSIGNABLE && self.union_range(want).is_some()
+                && self.single_callable_context(want, true) != want
+            {
+                if let Some(source) = self.callable_type(got) {
+                    if matches!(self.literal_base(source.type_sym_id), TY_STRING | TY_NUMBER | TY_BOOLEAN)
+                        && self.is_assignable(want, source.type_sym_id)
+                    {
+                        self.error_at(self.ast.first_token_start(original), code);
+                        return;
+                    }
+                }
+            }
             if let (Some(target), Some(source)) = (self.callable_type(self.method_without_optional(want)), self.callable_type(got)) {
                 if let Some(body) = self.inferred_arrow_body(self.ast.node(expr).first_child) {
                     if target.type_sym_id != TY_VOID
@@ -14028,7 +14074,7 @@ impl<'a> Checker<'a> {
     }
 
     fn read_property_key(&mut self, ty: u32, key: ObjectKey<'_>, hash: u64) -> Option<u32> {
-        let ty = self.resolved_property_alias_type(ty);
+        let ty = self.materialize_property_alias(ty);
         if let Some((start, end)) = self.union_range(ty) {
             let scratch = self.union_scratch.len();
             let mut i = start;
@@ -14038,7 +14084,7 @@ impl<'a> Checker<'a> {
                 if arm == TY_NULL || arm == TY_UNDEFINED {
                     continue;
                 }
-                let target = self.resolved_property_alias_type(arm);
+                let target = self.materialize_property_alias(arm);
                 if target != arm {
                     if let Some(property) = self.read_property_key(target, key, hash) {
                         self.push_union_arm(property);
@@ -14053,7 +14099,8 @@ impl<'a> Checker<'a> {
                     } else {
                         prop
                     };
-                    self.push_union_arm(self.resolved_property_alias_type(specialized));
+                    let value = self.materialize_property_alias(specialized);
+                    self.push_union_arm(value);
                 } else {
                     self.union_scratch.truncate(scratch);
                     return None;
@@ -14065,7 +14112,7 @@ impl<'a> Checker<'a> {
             return Some(self.finish_union(scratch));
         }
         let (property, _) = self.lookup_property_key(ty, key, hash)?;
-        let property = self.resolved_property_alias_type(property);
+        let property = self.materialize_property_alias(property);
         Some(if self.has_receiver_methods { self.member_with_receiver(property, ty) } else { property })
     }
 
@@ -15133,7 +15180,7 @@ impl<'a> Checker<'a> {
             return self.check_non_null_expression(id, TY_UNRESOLVED);
         }
         if k == NODE_CONDITIONAL_EXPRESSION {
-            return self.check_conditional_expression(id, TY_UNRESOLVED);
+            return self.check_conditional_expression(id, TY_UNRESOLVED, false);
         }
         if !self.opts.reject_extended_syntax
             && (k == NODE_PREFIX_UNARY_EXPRESSION || k == NODE_POSTFIX_UNARY_EXPRESSION)
@@ -15187,7 +15234,7 @@ impl<'a> Checker<'a> {
             let left_guard = if and || or { self.condition_guard(left_id)? } else { None };
             self.apply_condition_guard(left_id, left_guard, and);
             let fallback = if or && is_callable_expression(self.ast.node(unwrap_parens(self.ast, right_id)).kind) {
-                let primary = self.nullable_callable_context(left);
+                let primary = self.single_callable_context(left, false);
                 self.callable_type(primary).map(|_| primary)
             } else {
                 None
@@ -16252,7 +16299,7 @@ impl<'a> Checker<'a> {
         if self.current_fn_ret_expected != TY_UNRESOLVED {
             self.current_fn_saw_return = true;
             let expected = self.current_fn_ret_expected;
-            self.check_expr_assignable_to(expr_id, expected, ret_node.data, DIAG_NOT_ASSIGNABLE)?;
+            self.check_declared_return(expr_id, expected, ret_node.data)?;
             self.direct_self_call = save_direct_self;
             return Ok(());
         }
@@ -16285,7 +16332,22 @@ impl<'a> Checker<'a> {
         Ok(cond_kind)
     }
 
-    fn check_conditional_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
+    fn check_declared_return(&mut self, id: u32, context: u32, pos: u32) -> Result<u32, CheckError> {
+        let inner = unwrap_parens(self.ast, id);
+        if self.ast.node(inner).kind == NODE_CONDITIONAL_EXPRESSION {
+            return self.check_conditional_expression(inner, context, true);
+        }
+        self.check_expr_assignable_to(id, context, pos, DIAG_NOT_ASSIGNABLE)
+    }
+
+    fn check_conditional_expression(&mut self, id: u32, context: u32, returning: bool) -> Result<u32, CheckError> {
+        // An explicitly typed return reports errors at each failing branch.
+        let check_branch = |this: &mut Self, branch| if returning {
+            let pos = this.ast.first_token_start(unwrap_parens(this.ast, branch));
+            this.check_declared_return(branch, context, pos)
+        } else {
+            this.check_conditional_value(branch, context)
+        };
         let cond = self.ast.node(id).first_child;
         let question = self.ast.node(cond).next_sibling;
         let then = self.ast.node(question).next_sibling;
@@ -16298,7 +16360,7 @@ impl<'a> Checker<'a> {
         let was_reachable = self.reachable;
         self.reachable = was_reachable && cond_kind != Kind::FalseKeyword as u16;
         self.apply_condition_guard(cond, guard, true);
-        let yes = self.check_conditional_value(then, context)?;
+        let yes = check_branch(self, then)?;
         let then_reaches = self.reachable;
         if then_reaches {
             self.save_branch_facts(start);
@@ -16306,10 +16368,10 @@ impl<'a> Checker<'a> {
         self.rewind_flow(start);
         self.reachable = was_reachable && cond_kind != Kind::TrueKeyword as u16;
         self.apply_guard(guard, false);
-        let no = self.check_conditional_value(otherwise, context)?;
+        let no = check_branch(self, otherwise)?;
         self.join_branch_facts(cond, start, joins_start, then_reaches);
         let result = self.join_inferred(yes, no);
-        if context != TY_UNRESOLVED && self.is_assignable(context, result) {
+        if !returning && context != TY_UNRESOLVED && self.is_assignable(context, result) {
             let view = if self.has_intersections {
                 self.intersection_object_context(context).unwrap_or(context)
             } else {
@@ -16325,7 +16387,7 @@ impl<'a> Checker<'a> {
     fn check_conditional_value(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
         let inner = unwrap_parens(self.ast, id);
         let ty = match self.ast.node(inner).kind {
-            NODE_CONDITIONAL_EXPRESSION => return self.check_conditional_expression(inner, context),
+            NODE_CONDITIONAL_EXPRESSION => return self.check_conditional_expression(inner, context, false),
             NODE_CALL_EXPRESSION => self.check_call(inner, context)?,
             NODE_NON_NULL_EXPRESSION => self.check_non_null_expression(inner, context)?,
             NODE_OBJECT_LITERAL_EXPRESSION => self.check_object_literal(inner, context)?,
@@ -17292,7 +17354,7 @@ impl<'a> Checker<'a> {
                     self.check_conditional_value(body_id, context)?
                 }
             } else {
-                self.check_expr_assignable_to(body_id, annotated_ret, pos, DIAG_NOT_ASSIGNABLE)?
+                self.check_declared_return(body_id, annotated_ret, pos)?
             };
             self.current_fn_saw_return = true;
             self.current_fn_inferred_ret = value;

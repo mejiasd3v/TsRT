@@ -24,7 +24,11 @@ The checker decodes common escapes, two-digit hex and four-digit Unicode scalar 
 
 An element-access discriminant such as `u["t"] === "x"` can leave other members unnarrowed and cause a false TS2339. TS2322 on an object literal assigned to a union can point at the property value instead of the variable.
 
-Both builds passed 205 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. A callback that references its own variable stops Compiler at `visitor.ts:1537:15` and Compiler-Unions at `visitor.ts:1520:15`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+Non-generic callbacks with explicit return types can reference their own variable while checking the body. The checker reports incompatible conditional returns at each failing branch. A union with a single callable and primitive alternatives can supply context for a callback. Generic calls can pass selected nested method descriptors with `ThisType<any>`. Recursive inference, recursion through default parameters and ambiguous callback contexts remain unsupported.
+
+For a union such as `type Tree<T> = T | { left: Tree<T>, right: Tree<T> }`, a direct property can refer to the same alias with one unchanged type parameter. The checker retains the argument through substitution and resolves the property on use. Changing arguments such as `Tree<T[]>` are unsupported. Returning a local variable from a generic function can lose its narrowed object type. Unguarded generic cycles report TS2456 but can omit TS2315 and TS2502.
+
+Both builds passed 208 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. Logical operators over union types stop Compiler at `performance.ts:46:63` and Compiler-Unions at `visitor.ts:1600:62`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

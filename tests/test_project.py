@@ -396,7 +396,7 @@ const wrongReturn: (value: AnimalValue) => number = forAnimal;
     assert check("re-enabled.json", 2) == check("base.json", 2)
 
     put(source, """\
-declare const host: { open(name: string): number; close(fd: number): void };
+declare const host: { open(name: string): number; close(fd: number): void; ready?(): void };
 const openFile = host.open && ((name: string) => host.open(name));
 function save(name: string) {
     let fd: number;
@@ -404,8 +404,13 @@ function save(name: string) {
     finally { if (fd !== undefined) host.close(fd); }
     const bad: string = fd;
 }
+declare function enabled(): boolean;
+if (host.ready && enabled()) host.ready();
+const flag: number = host.ready && enabled();
 """)
-    assert DIAGNOSTIC.findall(check("loose.json", 2)) == ["source.ts(7,11): error TS2322"]
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == [
+        "source.ts(7,11): error TS2322", "source.ts(11,7): error TS2322",
+    ]
 
 
 def check_unused_options(compiler, oracles, directory):

@@ -34,11 +34,64 @@ impl<'a> Checker<'a> {
     pub(super) fn resolved_property_alias_type(&self, ty: u32) -> u32 {
         if let Some(alias) = self.deferred_member_alias(ty) {
             let target = self.type_sym_types[alias as usize];
-            if !matches!(target, TY_UNRESOLVED | TY_RESOLVING) {
+            if self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_count == 0
+                && !matches!(target, TY_UNRESOLVED | TY_RESOLVING)
+            {
                 return target;
             }
         }
         ty
+    }
+
+    pub(super) fn materialize_property_alias(&mut self, ty: u32) -> u32 {
+        let Some(alias) = self.deferred_member_alias(ty) else { return ty; };
+        if matches!(self.type_sym_types[alias as usize], TY_UNRESOLVED | TY_RESOLVING) {
+            return ty;
+        }
+        self.interface_reference_for_relation(ty).unwrap_or(TY_ERROR)
+    }
+
+    pub(super) fn property_is_union(&mut self, ty: u32) -> bool {
+        let ty = self.materialize_property_alias(ty);
+        self.union_range(ty).is_some()
+    }
+
+    // Keep the type argument on a guarded self-reference like T | { x: Tree<T> }.
+    // Substitution can then specialize the edge without expanding the whole tree.
+    pub(super) fn recursive_literal_reference(&mut self, literal: u32, id: u32) -> Result<Option<u32>, CheckError> {
+        let Some(&alias) = self.resolving_types.last() else { return Ok(None); };
+        let annotation = self.ast.node(id);
+        if annotation.kind != parser::NODE_TYPE_REFERENCE || annotation.first_child == NONE {
+            return Ok(None);
+        }
+        let name = self.ast.node(annotation.first_child);
+        let arg = name.next_sibling;
+        if name.kind != Kind::Identifier as u16 || arg == NONE
+            || self.member_annotation_symbol(annotation.first_child) != Some(alias)
+        {
+            return Ok(None);
+        }
+        let decl = self.bound.symbols[alias as usize].type_decl;
+        let param = self.ast.node(declaration_head(self.ast, decl)).next_sibling;
+        let (body, count) = self.skip_type_parameters(param);
+        if count == 0 || body == NONE || self.ast.node(body).kind != NODE_UNION_TYPE
+            || !self.direct_literal_arm(body, literal)
+        {
+            return Ok(None);
+        }
+        if count != 1 {
+            return Err(CheckError { pos: name.data, reason: "recursive alias with multiple type parameters" });
+        }
+        let symbol = self.bound.decl_symbols[param as usize];
+        if self.ast.node(arg).next_sibling != NONE || self.bare_member_symbol(arg) != Some(symbol) {
+            return Err(CheckError { pos: name.data, reason: "recursive alias with changing type arguments" });
+        }
+        let ty = self.resolve_type_symbol(symbol)?;
+        let scratch = self.tuple_scratch.len();
+        self.tuple_scratch.push(ty);
+        self.has_generic_interface_refs = true;
+        self.has_recursive_member_unions = true;
+        Ok(Some(self.finish_generic_interface_ref(alias, scratch, 0)))
     }
 
     pub(super) fn recursive_union_has_alias(&self, ty: u32, alias: u32, depth: u32) -> bool {
@@ -56,14 +109,14 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn resolved_member_union(&mut self, ty: u32) -> u32 {
-        let ty = self.resolved_property_alias_type(ty);
+        let ty = self.materialize_property_alias(ty);
         if !self.has_recursive_member_unions {
             return ty;
         }
         let Some((start, end)) = self.union_range(ty) else { return ty; };
         let Some(first) = (start..end).find(|&index| {
             let arm = self.type_list[index];
-            self.resolved_property_alias_type(arm) != arm
+            self.materialize_property_alias(arm) != arm
         }) else { return ty; };
         let scratch = self.union_scratch.len();
         self.union_scratch.extend_from_slice(&self.type_list[start..first]);
@@ -74,7 +127,7 @@ impl<'a> Checker<'a> {
     }
 
     fn push_resolved_member_union_arms(&mut self, ty: u32, depth: u32) {
-        let resolved = self.resolved_property_alias_type(ty);
+        let resolved = self.materialize_property_alias(ty);
         if resolved != ty && depth < MAX_STRUCT_DEPTH {
             if let Some((start, end)) = self.union_range(resolved) {
                 for index in start..end {
@@ -286,9 +339,13 @@ impl<'a> Checker<'a> {
                 });
                 return None;
             }
-            return Some(alias);
+            if reference.prop_count == 0 {
+                return Some(alias);
+            }
         }
-        if self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED == 0 || self.struct_depth >= MAX_STRUCT_DEPTH {
+        if info.flags & SYMBOL_TYPE_ALIAS == 0 && self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED == 0
+            || self.struct_depth >= MAX_STRUCT_DEPTH
+        {
             self.conditionals.relation_error.get_or_insert(CheckError {
                 pos, reason: "recursive generic interface specialization",
             });
