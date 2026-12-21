@@ -5539,7 +5539,8 @@ impl<'a> Checker<'a> {
             return result;
         }
         if self.is_struct_array(target) {
-            if let Some(array) = self.library_array_view(source) {
+            if let Some(element) = self.library_array_source_element(source) {
+                let array = self.library_array_view(source, element);
                 return self.is_assignable(target, array);
             }
             if self.readonly_into_mutable(target, source) {
@@ -6383,6 +6384,9 @@ impl<'a> Checker<'a> {
     }
 
     fn constraint_has_pending_arguments(&self, ty: u32, start: usize) -> bool {
+        if !self.bindings[start..].iter().any(|binding| binding.argument == TY_UNRESOLVED) {
+            return false;
+        }
         let mut pending = vec![ty];
         let mut seen = Vec::new();
         while let Some(ty) = pending.pop() {
@@ -11556,7 +11560,7 @@ impl<'a> Checker<'a> {
         if self.is_struct_array(pattern) {
             if actual == TY_EMPTY_ARRAY {
                 self.infer_type_argument(self.array_elem_type(pattern), TY_NEVER, start, depth + 1, merge);
-            } else if let Some(elem) = self.read_array_element(actual) {
+            } else if let Some(elem) = self.read_array_element(actual).or_else(|| self.library_array_source_element(actual)) {
                 self.infer_type_argument(self.array_elem_type(pattern), elem, start, depth + 1, merge);
             }
             return;
@@ -11692,6 +11696,12 @@ impl<'a> Checker<'a> {
             return;
         }
         if self.is_struct_object(pattern) {
+            // Closed interfaces cannot contribute candidates. Avoid walking
+            // their recursive fields for every member of an actual union.
+            let slot = self.struct_types[(pattern - TY_STRUCT_BASE) as usize];
+            if self.conditionals.matching.is_none() && self.closed_interface_for_substitution(pattern, slot.type_sym_id) {
+                return;
+            }
             // Cyclic object graphs can reach the same pair through many
             // properties. Collect its evidence once per argument, leaving
             // the enclosing walk free to infer from the other properties.
@@ -11699,7 +11709,6 @@ impl<'a> Checker<'a> {
                 return;
             }
             self.inference_pairs.push((pattern, actual, merge));
-            let slot = self.struct_types[(pattern - TY_STRUCT_BASE) as usize];
             let mut i = 0u32;
             while i < slot.prop_count {
                 let p = self.props[(slot.prop_start + i) as usize];

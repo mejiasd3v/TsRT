@@ -28,27 +28,56 @@ impl<'a> Checker<'a> {
         if !matches!(name, b"Array" | b"ReadonlyArray") {
             return None;
         }
-        // A user augmentation can add members an array literal must satisfy.
-        if symbol.extra_tail != NONE
+        let index = self.indexes(ty)[NUMBER_INDEX];
+        (index.node != NONE && !self.array_augmented(symbol)).then_some(index.ty)
+    }
+
+    // A user augmentation can add members an array literal must satisfy.
+    fn array_augmented(&self, symbol: &crate::binder::Symbol) -> bool {
+        symbol.extra_tail != NONE
             && self.ast.node(self.bound.extra_decls[symbol.extra_tail as usize].node_id).pos >= self.opts.default_library_end
-        {
+    }
+
+    // Derived interfaces retain the index signature of their array base
+    // with its element type substituted. Only use this view as a source.
+    // A derived target can require additional members.
+    pub(super) fn library_array_source_element(&self, ty: u32) -> Option<u32> {
+        if let Some(element) = self.library_array_element(ty) {
+            return Some(element);
+        }
+        if self.opts.default_library_end == 0 || !self.is_struct_object(ty) {
+            return None;
+        }
+        let owner = self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id;
+        if self.bound.symbols.get(owner as usize)?.flags & SYMBOL_INTERFACE == 0 {
             return None;
         }
         let index = self.indexes(ty)[NUMBER_INDEX];
-        (index.node != NONE).then_some(index.ty)
+        if index.node >= BUILTIN_INDEX {
+            return None;
+        }
+        let pos = self.ast.node(index.node).pos;
+        if pos >= self.opts.default_library_end {
+            return None;
+        }
+        let name: &[u8] = if index.readonly { b"ReadonlyArray" } else { b"Array" };
+        let base = &self.bound.symbols[self.bound.lookup(self.bytes, 0, name)? as usize];
+        if base.type_decl == NONE || self.array_augmented(base) {
+            return None;
+        }
+        let decl = self.ast.node(base.type_decl);
+        (decl.kind == NODE_INTERFACE_DECLARATION && (decl.pos..decl.end).contains(&pos)).then_some(index.ty)
     }
 
-    // Compare the library spelling and the T[] spelling with the same element
-    // and mutability rules. Only canonical, unaugmented arrays qualify.
-    pub(super) fn library_array_view(&mut self, ty: u32) -> Option<u32> {
-        let element = self.library_array_element(ty)?;
+    pub(super) fn library_array_view(&mut self, ty: u32, element: u32) -> u32 {
         let readonly = self.indexes(ty)[NUMBER_INDEX].readonly;
-        Some(self.intern_array_type(element, if readonly { READONLY_ARRAY_FLAG } else { 0 }))
+        self.intern_array_type(element, if readonly { READONLY_ARRAY_FLAG } else { 0 })
     }
 
     pub(super) fn library_array_target(&mut self, target: u32, source: u32) -> Option<u32> {
         if self.is_struct_array(source) || source == TY_EMPTY_ARRAY || self.library_array_element(source).is_some() {
-            return self.library_array_view(target);
+            let element = self.library_array_element(target)?;
+            return Some(self.library_array_view(target, element));
         }
         None
     }

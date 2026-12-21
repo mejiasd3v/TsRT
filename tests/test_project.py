@@ -498,6 +498,31 @@ const guard: string | undefined = find(items, (x: unknown) => typeof x === "stri
     assert DIAGNOSTIC.findall(check("base.json", 2)) == ["source.ts(5,7): error TS2322", *failures]
 
     put(source, """\
+interface Leaf { kind: "leaf"; text: string; }
+interface Branch { kind: "branch"; children: Tree[]; }
+type Tree = Leaf | Branch;
+interface Nodes<T> extends ReadonlyArray<T> { start: number; }
+declare function filter<T, S extends T>(array: T[], test: (item: T) => item is S): S[];
+declare function filter<T>(array: T[], test: (item: T) => boolean): T[];
+declare function filter<T, S extends T>(array: ReadonlyArray<T>, test: (item: T) => item is S): ReadonlyArray<S>;
+declare function filter<T>(array: ReadonlyArray<T>, test: (item: T) => boolean): ReadonlyArray<T>;
+declare const nodes: Nodes<Tree>;
+const leaves = filter(nodes, (t): t is Leaf => t.kind === "leaf");
+const valid: string = leaves[0].text;
+const invalid: number = leaves[0].text;
+leaves[0] = leaves[1];
+const items = filter(nodes, t => t.kind === "branch");
+const kids: Tree[] = items[0].children;
+const bad = items[0].text;
+const wrong = filter(nodes, t => t.bad);
+""")
+    for profile in ("base.json", "loose.json"):
+        assert DIAGNOSTIC.findall(check(profile, 2)) == [
+            "source.ts(12,7): error TS2322", "source.ts(13,1): error TS2542",
+            "source.ts(16,22): error TS2339", "source.ts(17,36): error TS2339",
+        ]
+
+    put(source, """\
 interface Entry { name: string; }
 interface Grid { rows?: ReadonlyArray<number>; }
 declare function load(): ReadonlyArray<number>;
