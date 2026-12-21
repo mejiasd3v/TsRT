@@ -113,6 +113,7 @@ pub const TAG_TYPE_PARAMETER: u8 = 13;
 pub const TAG_TUPLE: u8 = 14;
 pub const TAG_CALLABLE: u8 = 15;
 pub const TAG_SYMBOL: u8 = 16;
+pub const TAG_BIGINT: u8 = 17;
 
 // Internal `u32` type IDs: 0..=9 match the public primitive TAG_* values directly.
 const TY_UNRESOLVED: u32 = 0;
@@ -146,7 +147,8 @@ const TY_SYMBOL: u32 = 26;
 const TY_THIS_RETURN: u32 = 27;
 const TY_WIDENING_UNDEFINED: u32 = 28;
 const TY_WIDENING_NULL: u32 = 29;
-const TY_STRUCT_BASE: u32 = 30;
+const TY_BIGINT: u32 = 30;
+const TY_STRUCT_BASE: u32 = 31;
 const NULLISH_MASK: u32 = (1 << TY_NULL) | (1 << TY_UNDEFINED);
 const WIDENING_NULLISH_MASK: u32 = (1 << TY_WIDENING_NULL) | (1 << TY_WIDENING_UNDEFINED);
 
@@ -273,6 +275,7 @@ const DIAG_FOR_IN_ANNOTATION: u32 = 2404;
 const DIAG_FOR_OF_ANNOTATION: u32 = 2483;
 const DIAG_FOR_OF_ITERATOR: u32 = 2488;
 const DIAG_UPDATE_ARITHMETIC: u32 = 2356;
+const DIAG_UNARY_PLUS_BIGINT: u32 = 2736;
 pub const DIAG_LHS_ARITHMETIC: u32 = 2362;
 pub const DIAG_RHS_ARITHMETIC: u32 = 2363;
 pub const DIAG_OPERATOR_TYPES: u32 = 2365;
@@ -553,7 +556,7 @@ pub struct CheckedProgram {
 
 #[inline(always)]
 pub fn is_observable_tag(tag: u8) -> bool {
-    tag >= TAG_NUMBER && tag <= TAG_SYMBOL
+    tag >= TAG_NUMBER && tag <= TAG_BIGINT
 }
 
 #[inline]
@@ -1014,6 +1017,9 @@ impl CheckedProgram {
         }
         if ty == TY_SYMBOL {
             return TAG_SYMBOL;
+        }
+        if ty == TY_BIGINT {
+            return TAG_BIGINT;
         }
         if ty >= TY_STRUCT_BASE {
             let idx = (ty - TY_STRUCT_BASE) as usize;
@@ -1921,6 +1927,7 @@ struct Checker<'a> {
     declared_function_receivers: Vec<u32>,
     contextual_this_symbol: u32,
     contextual_this_types: Vec<(u32, u32)>,
+    has_bigint: bool,
     params: Vec<ParamInfo>,
     args_buf: Vec<(u32, u32)>,
     diagnostics: Vec<CheckDiagnostic>,
@@ -2068,6 +2075,7 @@ impl<'a> Checker<'a> {
                 .filter(|&symbol| bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE != 0)
                 .unwrap_or(NONE),
             contextual_this_types: Vec::new(),
+            has_bigint: false,
             params: Vec::with_capacity(fn_cap * 2),
             args_buf: Vec::with_capacity(16),
             diagnostics: Vec::new(),
@@ -2392,6 +2400,10 @@ impl<'a> Checker<'a> {
             match &quoted[1..quoted.len() - 1] {
                 b"string" => TY_STRING,
                 b"number" => TY_NUMBER,
+                b"bigint" => {
+                    self.has_bigint = true;
+                    TY_BIGINT
+                }
                 b"boolean" => TY_BOOLEAN,
                 b"undefined" => TY_UNDEFINED,
                 b"object" => TY_NULL,
@@ -2831,6 +2843,19 @@ impl<'a> Checker<'a> {
         self.literal_base(ty)
     }
 
+    fn has_bigint_operand(&self, ty: u32) -> bool {
+        self.has_bigint && self.includes_type(self.operator_family(ty), TY_BIGINT)
+    }
+
+    fn numeric_operand_only(&self, ty: u32) -> bool {
+        if matches!(ty, TY_NUMBER | TY_BIGINT) {
+            return true;
+        }
+        self.union_range(ty).is_some_and(|(start, end)| {
+            self.type_list[start..end].iter().all(|&part| matches!(part, TY_NUMBER | TY_BIGINT))
+        })
+    }
+
     fn typeof_result(&mut self) -> u32 {
         if self.typeof_type == TY_UNRESOLVED {
             let start = self.union_scratch.len();
@@ -3195,7 +3220,7 @@ impl<'a> Checker<'a> {
         if !self.opts.strict_null_checks && parts.iter().any(|&part| is_nullish(part)) {
             if parts.iter().any(|&part| {
                 let base = self.literal_base(part);
-                matches!(base, TY_NUMBER | TY_STRING | TY_BOOLEAN | TY_SYMBOL | TY_VOID)
+                matches!(base, TY_NUMBER | TY_BIGINT | TY_STRING | TY_BOOLEAN | TY_SYMBOL | TY_VOID)
                     || self.is_struct_object(part) && self.struct_types[(part - TY_STRUCT_BASE) as usize].prop_count == 0
                         && self.indexes(part).iter().all(|index| index.node == NONE)
             }) {
@@ -3218,7 +3243,7 @@ impl<'a> Checker<'a> {
             }
             previous = part;
             let base = self.literal_base(part);
-            if matches!(base, TY_NUMBER | TY_STRING | TY_BOOLEAN | TY_SYMBOL | TY_NULL | TY_UNDEFINED | TY_VOID) {
+            if matches!(base, TY_NUMBER | TY_BIGINT | TY_STRING | TY_BOOLEAN | TY_SYMBOL | TY_NULL | TY_UNDEFINED | TY_VOID) {
                 if primitive == NONE || self.is_assignable(primitive, part) {
                     primitive = part;
                 } else if !self.is_assignable(part, primitive) {
@@ -6631,6 +6656,9 @@ impl<'a> Checker<'a> {
         if object == TY_ANY {
             return Ok(TY_ANY);
         }
+        if self.has_bigint_operand(object) {
+            return Err(CheckError { pos, reason: "indexed access on a bigint primitive" });
+        }
         if let Some((start, end)) = self.union_range(key) {
             let scratch = self.union_scratch.len();
             for i in start..end {
@@ -6901,6 +6929,10 @@ impl<'a> Checker<'a> {
         }
         if k == Kind::NumberKeyword as u16 {
             return Ok(TY_NUMBER);
+        }
+        if k == Kind::BigIntKeyword as u16 {
+            self.has_bigint = true;
+            return Ok(TY_BIGINT);
         }
         if k == Kind::BooleanKeyword as u16 {
             return Ok(TY_BOOLEAN);
@@ -12568,6 +12600,9 @@ impl<'a> Checker<'a> {
             }
             return Ok(ty);
         }
+        if self.has_bigint_operand(obj_ty) {
+            return Err(CheckError { pos: prop_node.data, reason: "member access on a bigint primitive" });
+        }
         if !nullish || self.union_range(obj_ty).is_some() {
             self.error_at(prop_node.data, DIAG_PROPERTY_MISSING_ON_TYPE);
         }
@@ -13006,7 +13041,10 @@ impl<'a> Checker<'a> {
             }
             return Ok(ty);
         }
-        if self.effective_constraint(idx_ty) == TY_SYMBOL {
+        if self.has_bigint_operand(base_ty) {
+            return Err(CheckError { pos: idx_pos, reason: "element access on a bigint primitive" });
+        }
+        if matches!(self.effective_constraint(idx_ty), TY_SYMBOL | TY_BIGINT) {
             self.error_at(idx_pos, DIAG_CANNOT_USE_AS_INDEX);
             return Ok(TY_ERROR);
         }
@@ -13434,6 +13472,13 @@ impl<'a> Checker<'a> {
         if family == TY_ERROR {
             return Ok(TY_ERROR);
         }
+        if family == TY_BIGINT {
+            self.record_compound_write(flow, actual, pos)?;
+            return Ok(TY_BIGINT);
+        }
+        if self.has_bigint_operand(family) {
+            return Err(CheckError { pos, reason: "update of a union containing bigint" });
+        }
         if family == TY_UNKNOWN {
             self.error_at(pos, DIAG_TYPE_UNKNOWN);
         } else if !self.report_nullish_operand(operand, family) && !self.is_assignable(TY_NUMBER, family) {
@@ -13510,7 +13555,11 @@ impl<'a> Checker<'a> {
                 return Ok(TY_ERROR);
             }
         }
-        let result = self.check_arithmetic(left, right, left_ty, right_ty, category, op_pos);
+        let result = if self.has_bigint && (self.includes_type(left_ty, TY_BIGINT) || self.includes_type(right_ty, TY_BIGINT)) {
+            self.check_bigint_arithmetic((left_ty, right_ty), operator, pos, op_pos)?
+        } else {
+            self.check_arithmetic(left, right, left_ty, right_ty, category, op_pos)
+        };
         if before == self.diagnostics.len() {
             let target = self.compound_base_type(original);
             self.check_assignable(pos, target, result, DIAG_NOT_ASSIGNABLE);
@@ -13604,6 +13653,35 @@ impl<'a> Checker<'a> {
             return operator.kind >= Kind::EqualsToken as u16 && operator.kind <= Kind::CaretEqualsToken as u16;
         }
         false
+    }
+
+    fn check_bigint_arithmetic(
+        &mut self, (left, right): (u32, u32), operator: u16, left_pos: u32, pos: u32,
+    ) -> Result<u32, CheckError> {
+        if left == TY_ERROR || right == TY_ERROR {
+            return Ok(TY_ERROR);
+        }
+        let addition = matches!(operator, x if x == Kind::PlusToken as u16 || x == Kind::PlusEqualsToken as u16);
+        if addition && (left == TY_STRING || right == TY_STRING) {
+            return Ok(TY_STRING);
+        }
+        if left == TY_BIGINT && right == TY_BIGINT {
+            if matches!(operator, x if x == Kind::GreaterThanGreaterThanGreaterThanToken as u16
+                || x == Kind::GreaterThanGreaterThanGreaterThanEqualsToken as u16)
+            {
+                self.error_at(left_pos, DIAG_OPERATOR_TYPES);
+                return Ok(TY_ERROR);
+            }
+            if matches!(operator, x if x == Kind::AsteriskAsteriskToken as u16 || x == Kind::AsteriskAsteriskEqualsToken as u16) {
+                return Err(CheckError { pos, reason: "bigint exponentiation" });
+            }
+            return Ok(TY_BIGINT);
+        }
+        if self.numeric_operand_only(left) && self.numeric_operand_only(right) {
+            self.error_at(left_pos, DIAG_OPERATOR_TYPES);
+            return Ok(TY_ERROR);
+        }
+        Err(CheckError { pos, reason: "bigint arithmetic with a nonnumeric operand" })
     }
 
     fn check_arithmetic(
@@ -13886,11 +13964,19 @@ impl<'a> Checker<'a> {
             }
             let left = self.operator_family(left);
             let right = self.operator_family(right);
+            let has_bigint = self.has_bigint
+                && (self.includes_type(left, TY_BIGINT) || self.includes_type(right, TY_BIGINT));
             if (3..=5).contains(&cat) {
+                if has_bigint {
+                    return self.check_bigint_arithmetic((left, right), op_kind, left_pos, op_pos);
+                }
                 return Ok(self.check_arithmetic(left_id, right_id, left, right, cat, op_pos));
             }
             if cat == 2 {
                 // Relational (< <= > >=).
+                if has_bigint && self.numeric_operand_only(left) && self.numeric_operand_only(right) {
+                    return Ok(TY_BOOLEAN);
+                }
                 let mut had_null_or_unknown = false;
                 if left == TY_UNKNOWN {
                     self.error_at(left_pos, DIAG_TYPE_UNKNOWN);
@@ -14037,6 +14123,19 @@ impl<'a> Checker<'a> {
                     self.error_at(op_pos, DIAG_ALWAYS_FALSY);
                 }
                 return Ok(TY_BOOLEAN);
+            }
+            if self.has_bigint {
+                let family = self.operator_family(operand_ty);
+                if family == TY_BIGINT {
+                    if op_kind == Kind::PlusToken as u16 {
+                        self.error_at(op_pos, DIAG_UNARY_PLUS_BIGINT);
+                        return Ok(TY_ERROR);
+                    }
+                    return Ok(TY_BIGINT);
+                }
+                if self.has_bigint_operand(family) {
+                    return Err(CheckError { pos: n.data, reason: "unary arithmetic on a union containing bigint" });
+                }
             }
             if operand_ty == TY_UNKNOWN {
                 self.error_at(op_pos, DIAG_TYPE_UNKNOWN);

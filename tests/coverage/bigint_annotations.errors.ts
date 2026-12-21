@@ -1,0 +1,16 @@
+declare const exact: bigint;
+declare let adjustable: bigint;
+declare const count: number;
+declare const mixed: number | bigint;
+declare function accept<T extends bigint>(value: T): T;
+const wrongAnnotation: bigint = count;
+const wrongNumber: number = exact;
+const wrongObject: object = exact;
+const wrongGeneric = accept(count);
+const wrongEquality = exact === count;
+const wrongAddition = exact + count;
+const wrongDifference = count - exact;
+const wrongShift = exact >>> exact;
+const wrongUnary = +exact;
+const wrongMixed = mixed - exact;
+adjustable += count;

@@ -41,7 +41,7 @@ impl<'a> Checker<'a> {
 
     fn can_observe_conformance_type(&self, ty: u32, depth: u32) -> bool {
         if ty < TY_STRUCT_BASE {
-            return ty != TY_ERROR && ty != TY_UNRESOLVED && ty != TY_SYMBOL;
+            return !matches!(ty, TY_ERROR | TY_UNRESOLVED | TY_SYMBOL | TY_BIGINT);
         }
         if depth >= MAX_STRUCT_DEPTH {
             return false;
