@@ -2,6 +2,12 @@
 
 use super::*;
 
+struct MergedInterfaceParameter {
+    ty: u32,
+    constraint: u32,
+    defaults: Vec<u32>,
+}
+
 impl<'a> Checker<'a> {
     pub(super) fn prepare_merged_interface_parameters(
         &mut self, symbol: u32, primary: u32, first: u32, count: u32,
@@ -9,27 +15,49 @@ impl<'a> Checker<'a> {
         let declarations = self.interface_declarations(symbol);
         let scope = self.current_scope;
         let owner_scope = self.bound.symbols[symbol as usize].scope_id;
+        let mut canonical = first;
+        let mut parameters = Vec::with_capacity(count as usize);
+        let mut optional_seen = false;
+        for _ in 0..count {
+            let ty = self.resolve_type_symbol(self.bound.decl_symbols[canonical as usize])?;
+            let (constraint, default) = self.type_parameter_clauses(canonical);
+            let defaults = if default == NONE { Vec::new() } else { vec![default] };
+            parameters.push(MergedInterfaceParameter { ty, constraint, defaults });
+            self.check_type_parameter_order(canonical, &mut optional_seen);
+            canonical = self.ast.node(canonical).next_sibling;
+        }
+        let mut compatible = true;
         for &declaration in &declarations {
             if declaration == primary {
                 continue;
             }
             self.current_scope = self.type_declaration_scope(declaration, owner_scope);
             let name = declaration_head(self.ast, declaration);
-            let result = self.match_interface_parameters(declaration, self.ast.node(name).next_sibling, first, count);
+            let result = self.match_interface_parameters(declaration, self.ast.node(name).next_sibling, first, &mut parameters);
             self.current_scope = scope;
             if !result? {
-                for &decl in &declarations {
-                    self.error_at(self.ast.node(declaration_head(self.ast, decl)).data, DIAG_INTERFACE_TYPE_PARAMETERS);
-                }
-                return Ok(false);
+                compatible = false;
             }
         }
-        Ok(true)
+        if !compatible {
+            for &decl in &declarations {
+                self.error_at(self.ast.node(declaration_head(self.ast, decl)).data, DIAG_INTERFACE_TYPE_PARAMETERS);
+            }
+        }
+        for parameter in parameters {
+            let default = parameter.defaults.first().copied().unwrap_or(NONE);
+            self.validate_type_parameter_clauses_at(parameter.ty, parameter.constraint, default)?;
+            for &additional in parameter.defaults.iter().skip(1) {
+                self.validate_type_parameter_clauses_at(parameter.ty, NONE, additional)?;
+            }
+        }
+        Ok(compatible)
     }
 
     fn match_interface_parameters(
-        &mut self, declaration: u32, first: u32, canonical: u32, count: u32,
+        &mut self, declaration: u32, first: u32, canonical: u32, parameters: &mut [MergedInterfaceParameter],
     ) -> Result<bool, CheckError> {
+        let count = parameters.len() as u32;
         let (_, actual_count) = self.skip_type_parameters(first);
         let mut parameter = first;
         let mut original = canonical;
@@ -39,9 +67,6 @@ impl<'a> Checker<'a> {
             if self.node_bytes(actual.first_child) != self.node_bytes(expected.first_child) {
                 return Ok(false);
             }
-            if actual.flags != expected.flags {
-                return Err(CheckError { pos: actual.data, reason: "generic interface merge with added parameter clauses" });
-            }
             parameter = actual.next_sibling;
             original = expected.next_sibling;
         }
@@ -49,7 +74,7 @@ impl<'a> Checker<'a> {
             let additional = if actual_count > count { parameter } else { original };
             if self.ast.node(additional).flags & NODE_FLAG_TYPE_PARAMETER_DEFAULT != 0 {
                 return Err(CheckError {
-                    pos: self.ast.node(additional).data,
+                    pos: self.ast.first_token_start(additional),
                     reason: "generic interface merge with additional defaulted parameters",
                 });
             }
@@ -60,33 +85,47 @@ impl<'a> Checker<'a> {
         // use the primary parameter identities so one instantiation substitutes
         // every declaration in the merged interface.
         parameter = first;
-        original = canonical;
-        for _ in 0..count {
+        for primary in parameters.iter() {
             let local = self.bound.decl_symbols[parameter as usize];
-            let primary = self.bound.decl_symbols[original as usize];
-            self.type_sym_types[local as usize] = self.resolve_type_symbol(primary)?;
+            self.type_sym_types[local as usize] = primary.ty;
             parameter = self.ast.node(parameter).next_sibling;
-            original = self.ast.node(original).next_sibling;
         }
 
         parameter = first;
-        for _ in 0..count {
+        let mut optional_seen = false;
+        let mut compatible = true;
+        for primary in parameters {
             let node = self.ast.node(parameter);
+            self.check_type_parameter_order(parameter, &mut optional_seen);
             if node.flags != 0 {
                 let local = self.bound.decl_symbols[parameter as usize];
-                let canonical_ty = self.type_sym_types[local as usize];
                 let checking_ty = self.allocate_type_parameter(parameter, local, declaration);
                 self.resolve_type_parameter_clauses(parameter, checking_ty)?;
-                let expected = self.struct_types[(canonical_ty - TY_STRUCT_BASE) as usize];
+                let expected_index = (primary.ty - TY_STRUCT_BASE) as usize;
+                let expected = self.struct_types[expected_index];
                 let actual = self.struct_types[(checking_ty - TY_STRUCT_BASE) as usize];
-                if !self.types_structurally_equal(expected.prop_start, actual.prop_start)
-                    || !self.types_structurally_equal(expected.prop_count, actual.prop_count)
-                {
-                    return Ok(false);
+                let (constraint, default) = self.type_parameter_clauses(parameter);
+                if constraint != NONE {
+                    if primary.constraint == NONE {
+                        primary.constraint = constraint;
+                        self.struct_types[expected_index].prop_start = actual.prop_start;
+                    } else {
+                        compatible &= self.types_structurally_equal(expected.prop_start, actual.prop_start);
+                    }
+                }
+                if default != NONE {
+                    if primary.defaults.is_empty() {
+                        self.struct_types[expected_index].prop_count = actual.prop_count;
+                        primary.defaults.push(default);
+                    } else if self.types_structurally_equal(expected.prop_count, actual.prop_count) {
+                        primary.defaults.push(default);
+                    } else {
+                        compatible = false;
+                    }
                 }
             }
             parameter = node.next_sibling;
         }
-        Ok(true)
+        Ok(compatible)
     }
 }

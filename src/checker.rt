@@ -5931,6 +5931,11 @@ impl<'a> Checker<'a> {
     fn validate_type_parameter_clauses(&mut self, ty: u32) -> Result<(), CheckError> {
         let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
         let (constraint, default) = self.type_parameter_clauses(slot.table_offset);
+        self.validate_type_parameter_clauses_at(ty, constraint, default)
+    }
+
+    fn validate_type_parameter_clauses_at(&mut self, ty: u32, constraint: u32, default: u32) -> Result<(), CheckError> {
+        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
         if constraint != NONE {
             let pos = self.ast.first_token_start(constraint);
             if self.circular_type_parameter_constraint(ty, slot.prop_start, pos)? {
@@ -5938,7 +5943,7 @@ impl<'a> Checker<'a> {
                 return Ok(());
             }
         }
-        if slot.prop_start != TY_UNRESOLVED && slot.prop_count != TY_UNRESOLVED
+        if default != NONE && slot.prop_start != TY_UNRESOLVED && slot.prop_count != TY_UNRESOLVED
             && !self.is_assignable(slot.prop_start, slot.prop_count)
         {
             self.error_at(self.ast.first_token_start(default), DIAG_TYPE_ARGUMENT_CONSTRAINT);
@@ -6048,6 +6053,20 @@ impl<'a> Checker<'a> {
                 return i;
             }
             param = self.ast.node(param).next_sibling;
+        }
+        count
+    }
+
+    fn minimum_merged_interface_type_arguments(&self, mut parameter: u32, count: u32) -> u32 {
+        for i in 0..count {
+            let symbol = self.bound.decl_symbols[parameter as usize];
+            let ty = self.type_sym_types[symbol as usize];
+            if self.ast.node(parameter).flags & NODE_FLAG_TYPE_PARAMETER_DEFAULT != 0
+                || self.is_type_parameter(ty) && self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_count != TY_UNRESOLVED
+            {
+                return i;
+            }
+            parameter = self.ast.node(parameter).next_sibling;
         }
         count
     }
@@ -6484,7 +6503,15 @@ impl<'a> Checker<'a> {
             supplied += 1;
             arg = self.ast.node(arg).next_sibling;
         }
-        let minimum = if count == supplied { count } else { self.minimum_type_arguments(first, count) };
+        let info = &self.bound.symbols[symbol as usize];
+        let minimum = if count == supplied {
+            count
+        } else if info.flags & SYMBOL_INTERFACE != 0 && info.extra_head != NONE {
+            self.resolve_type_symbol(symbol)?;
+            self.minimum_merged_interface_type_arguments(first, count)
+        } else {
+            self.minimum_type_arguments(first, count)
+        };
         if count == 0 || supplied < minimum || supplied > count {
             let code = if count == 0 { DIAG_TYPE_NOT_GENERIC }
             else if minimum != count { DIAG_GENERIC_TYPE_ARITY_RANGE }
@@ -8641,10 +8668,9 @@ impl<'a> Checker<'a> {
             self.type_sym_types[sym_id as usize] = obj_ty;
             let first = self.ast.node(declaration_head(self.ast, type_decl)).next_sibling;
             let (_, count) = self.skip_type_parameters(first);
-            self.prepare_type_parameters(first, count)?;
-            if self.bound.symbols[sym_id as usize].extra_head != NONE
-                && !self.prepare_merged_interface_parameters(sym_id, type_decl, first, count)?
-            {
+            if self.bound.symbols[sym_id as usize].extra_head == NONE {
+                self.prepare_type_parameters(first, count)?;
+            } else if !self.prepare_merged_interface_parameters(sym_id, type_decl, first, count)? {
                 self.current_scope = save_scope;
                 self.type_sym_types[sym_id as usize] = TY_ERROR;
                 return Ok(TY_ERROR);
