@@ -1,6 +1,6 @@
 # Parser study on the public projects
 
-This supplemental study measures complete file parsing and AST traversal. On the measured TsRT revision, the official Compiler and Compiler-Unions commands stop at the `strictNullChecks` project setting, before checking their libraries and sources. The results here cannot establish a full-project speedup.
+This supplemental study measures complete file parsing and AST traversal. In the first run, TsRT `85f62d3` stops at the `strictNullChecks` project setting on both official commands. The later accessor release matches complete ASTs for both original graphs and reaches the checker. [Accessor release measurement](#complete-parsing-of-the-original-project-graphs)
 
 ## Inputs and engines
 
@@ -139,3 +139,24 @@ done
 ```
 
 The report exposes complete input manifests, executable hashes, trial order, raw child wall times, CPU time, RSS, and sibling busy ticks. Check the idle pair before each batch and keep comparison results from different commits and CPU pairs in separate reports.
+
+## Complete parsing of the original project graphs
+
+TsRT `6ae9b9474b75deb93576a621c0ff32e1e85ef4c5` matches the full reported AST for every input in the unchanged Compiler and Compiler-Unions graphs. A separate reader of the published parser's semantic guard field finds no parser guards in either graph. The 101 file occurrences contain 74 distinct source contents and 13 distinct libraries. This release adds checked object spread and ordinary accessor declarations. Computed and generic accessor forms and several spread operand shapes remain explicitly unsupported.
+
+At this revision the full project checker reaches `types.ts:676:17` in Compiler and `types.ts:3112:72` in Compiler-Unions. The first stops are a recursive generic type argument and an intersection constituent, respectively. Parser measurements cover fresh parsing and AST traversal. Whole-project checker timing requires equivalent diagnostics and exit status.
+
+The timing replay uses the same pinned source groups, Stage5 and TSRS adapter as the parser token study. Each group uses two accepted warmups and 12 accepted rotated trials on z440 CPU 11 with CPU 25 as the SMT sibling. The preflight compares complete AST bytes and the original source hashes. Each measured process checks its repeated node count and traversal checksum. The idle filter used in the token study applies to this replay as well.
+
+| Input group | Parses per file | TsRT wall ms | TSRS wall ms | Median paired TSRS/TsRT ratio | TsRT / TSRS peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 16 | 431.043 [430.467–431.651] | 922.799 [917.922–928.520] | 2.135× | 5,284 / 13,310 |
+| Compiler-Unions | 16 | 393.608 [392.954–393.825] | 835.477 [834.353–838.942] | 2.121× | 5,060 / 12,702 |
+| Libraries | 16 | 19.884 [19.843–19.953] | 51.633 [51.486–52.144] | 2.602× | 1,252 / 6,252 |
+| Compiler | 1 | 56.240 [55.995–56.405] | 126.243 [125.871–126.936] | 2.256× | 5,284 / 12,818 |
+| Compiler-Unions | 1 | 50.170 [50.105–50.344] | 112.390 [112.198–112.739] | 2.240× | 5,060 / 12,170 |
+| Libraries | 1 | 8.197 [8.131–8.281] | 22.542 [22.445–22.581] | 2.746× | 1,252 / 5,552 |
+
+The bracketing values are inclusive interquartile intervals. Against the optimized Stage5 executable from the token study, the paired median change at 16 parses is −0.11% for Compiler and +0.07% for Compiler-Unions. Single-pass library wall time increases from 7.769 to 8.197 ms, a paired change of +5.16% with a +4.65% to +6.97% interquartile interval. The adjacent spread release comparison gives −0.07%, with an interval of −1.55% to +0.82%. Peak RSS increases by 300 KiB in each repeated group against the optimized executable.
+
+The measured SHA-256 values are `d0f514c2e5703bdecb739bf35c9fb6a42de5ab3377977d5eb4982fbf6c239766` for the published TsRT build, `30e7329874863ba12f5d5cd7a42d95ba88f340ebcdd1ac6cfe1692cd4dd951f0` for the optimized comparison build, and `cf6117ba23709b4ba993c24ecff86d60e6297d796c2d84f5d3b01535b0fb01b5` for the pinned TSRS parser adapter.
