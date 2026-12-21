@@ -3207,7 +3207,6 @@ impl<'a> Parser<'a> {
     fn parse_labeled_statement(&mut self) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
-        self.require_type_semantics(start, "labeled statement");
         let label = self.parse_binding_identifier();
         if self.error.is_some() || !self.parse_expected(Kind::ColonToken, "expected : after label") {
             return NONE;
@@ -3233,7 +3232,6 @@ impl<'a> Parser<'a> {
         let start = self.token_start();
         self.next_token();
         let label = if is_binding_identifier_kind(self.token) && !self.has_preceding_line_break() {
-            self.require_type_semantics(start, "labeled jump");
             self.parse_binding_identifier()
         } else if allow_unlabeled {
             NONE

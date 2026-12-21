@@ -20,7 +20,7 @@ use crate::parser::{
     Ast, NODE_ARRAY_BINDING_PATTERN, NODE_BINDING_ELEMENT, NODE_BLOCK, NODE_CASE_CLAUSE, NODE_ENUM_DECLARATION, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_OBJECT_BINDING_PATTERN,
     NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
     NODE_CLASS_DECLARATION, NODE_CLASS_EXPRESSION, NODE_CONSTRUCTOR, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT,
-    NODE_FOR_STATEMENT, NODE_METHOD_DECLARATION, NODE_SWITCH_STATEMENT, NODE_TRY_STATEMENT,
+    NODE_FOR_STATEMENT, NODE_LABELED_STATEMENT, NODE_METHOD_DECLARATION, NODE_SWITCH_STATEMENT, NODE_TRY_STATEMENT,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
@@ -598,6 +598,12 @@ impl BoundProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if ast.node(cur).kind == NODE_LABELED_STATEMENT {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = ast.node(ast.node(cur).first_child).next_sibling;
+                    continue;
                 } else if let Some((list, body)) = loop_parts(ast, cur) {
                     if next != NONE {
                         stack.push(next);
@@ -773,6 +779,12 @@ impl BoundProgram {
                             decl = dn.next_sibling;
                         }
                     }
+                } else if ast.node(cur).kind == NODE_LABELED_STATEMENT {
+                    if next != NONE {
+                        stack.push(next);
+                    }
+                    cur = ast.node(ast.node(cur).first_child).next_sibling;
+                    continue;
                 } else if let Some((list, body)) = loop_parts(ast, cur) {
                     if next != NONE {
                         stack.push(next);
@@ -1754,7 +1766,7 @@ impl<'a> Binder<'a> {
             } else if kind == NODE_VARIABLE_STATEMENT
                 || kind == NODE_BLOCK
                 || kind == NODE_IF_STATEMENT
-                || kind == NODE_TRY_STATEMENT
+                || kind == NODE_LABELED_STATEMENT || kind == NODE_TRY_STATEMENT
                 || kind == NODE_INTERFACE_DECLARATION
                 || kind == NODE_CLASS_DECLARATION
                 || kind == NODE_TYPE_ALIAS_DECLARATION
@@ -1801,6 +1813,8 @@ impl<'a> Binder<'a> {
             self.bind_try_statement(stmt_id);
         } else if n.kind == NODE_SWITCH_STATEMENT {
             self.bind_switch_statement(stmt_id);
+        } else if n.kind == NODE_LABELED_STATEMENT {
+            self.bind_statement(self.ast.node(n.first_child).next_sibling);
         } else if let Some((list, body)) = loop_parts(self.ast, stmt_id) {
             let previous = self.block_scope_container;
             if matches!(n.kind, NODE_FOR_STATEMENT | NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT) {

@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const DIAG_JUMP_CROSSES_FUNCTION: u32 = 1107;
+const DIAG_DUPLICATE_LABEL: u32 = 1114;
+const DIAG_CONTINUE_TARGET: u32 = 1115;
+const DIAG_BREAK_TARGET: u32 = 1116;
+const DIAG_MISPLACED_LABEL: u32 = 1344;
+
+pub(super) struct LabelFrame {
+    name: u32,
+    fn_id: u32,
+    loop_id: u32,
+    flow_start: usize,
+    exits: Vec<FlowFact>,
+    has_exit: bool,
+}
+
+impl<'a> Checker<'a> {
+    fn active_label(&self, name: u32) -> Option<usize> {
+        let name = self.node_bytes(name);
+        self.label_frames.iter().rposition(|label| {
+            label.fn_id == self.current_fn_id && self.node_bytes(label.name) == name
+        })
+    }
+
+    pub(super) fn check_labeled_statement(&mut self, statement: u32) -> Result<(), CheckError> {
+        let node = self.ast.node(statement);
+        let name = node.first_child;
+        let pos = node.data;
+        let body = self.ast.node(name).next_sibling;
+        if self.active_label(name).is_some() {
+            self.error_at(pos, DIAG_DUPLICATE_LABEL);
+        }
+        let mut target = body;
+        while self.ast.node(target).kind == NODE_LABELED_STATEMENT {
+            target = self.ast.node(self.ast.node(target).first_child).next_sibling;
+        }
+        let loop_id = if loop_parts(self.ast, target).is_some() { target } else { NONE };
+        if matches!(self.ast.node(body).kind,
+            NODE_VARIABLE_STATEMENT | NODE_FUNCTION_DECLARATION | NODE_CLASS_DECLARATION
+            | NODE_INTERFACE_DECLARATION | NODE_TYPE_ALIAS_DECLARATION | NODE_ENUM_DECLARATION
+            | NODE_MODULE_DECLARATION)
+        {
+            self.error_at(pos, DIAG_MISPLACED_LABEL);
+        }
+        let frame_index = self.label_frames.len();
+        self.label_frames.push(LabelFrame {
+            name, fn_id: self.current_fn_id, loop_id, flow_start: self.flow_facts.len(),
+            exits: Vec::new(), has_exit: false,
+        });
+        let result = self.check_statement(body);
+        if result.is_ok() && self.label_frames[frame_index].has_exit && self.reachable {
+            self.save_label_exit(frame_index, self.ast.node(body).end);
+        }
+        let frame = self.label_frames.pop().unwrap();
+        result?;
+        if frame.has_exit {
+            self.rewind_flow(frame.flow_start);
+            for fact in frame.exits {
+                self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+            }
+            self.reachable = true;
+        }
+        Ok(())
+    }
+
+    fn save_label_exit(&mut self, index: usize, pos: u32) {
+        let frame = &mut self.label_frames[index];
+        let flow_start = frame.flow_start;
+        let has_exit = frame.has_exit;
+        let mut exits = core::mem::take(&mut frame.exits);
+        self.merge_control_exit(&mut exits, 0, flow_start, has_exit, pos);
+        self.label_frames[index].exits = exits;
+        self.label_frames[index].has_exit = true;
+    }
+
+    pub(super) fn check_labeled_jump(&mut self, statement: u32) -> Result<(), CheckError> {
+        let node = self.ast.node(statement);
+        let pos = node.data;
+        let continuing = node.kind == NODE_CONTINUE_STATEMENT;
+        let Some(index) = self.active_label(node.first_child) else {
+            self.error_at(pos, if self.in_fn_body { DIAG_JUMP_CROSSES_FUNCTION }
+                else if continuing { DIAG_CONTINUE_TARGET } else { DIAG_BREAK_TARGET });
+            self.reachable = false;
+            return Ok(());
+        };
+        let loop_id = self.label_frames[index].loop_id;
+        if loop_id == NONE {
+            if continuing {
+                self.error_at(pos, DIAG_CONTINUE_TARGET);
+            } else if self.reachable {
+                self.save_label_exit(index, pos);
+            }
+        } else {
+            let frame = self.loop_frames.iter_mut().rfind(|frame| frame.id == loop_id && frame.fn_id == self.current_fn_id)
+                .ok_or(CheckError { pos, reason: "labeled iteration target is outside the active loop body" })?;
+            if continuing {
+                frame.continues |= self.reachable;
+            } else {
+                frame.breaks |= self.reachable;
+            }
+        }
+        self.reachable = false;
+        Ok(())
+    }
+}

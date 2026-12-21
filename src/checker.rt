@@ -42,6 +42,8 @@ mod regexp;
 mod deletion;
 mod exceptions;
 mod property_presence;
+mod labels;
+use labels::LabelFrame;
 use deletion::{AccessChange, AccessMode};
 
 pub use observer::check_conformance;
@@ -78,7 +80,7 @@ use crate::parser::{
     NODE_TEMPLATE_EXPRESSION,
     NODE_THIS_TYPE, NODE_TYPE_PREDICATE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_DELETE_EXPRESSION, NODE_THROW_STATEMENT, NODE_TRY_STATEMENT, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
-    NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
+    NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT, NODE_LABELED_STATEMENT,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT,
     NODE_CALL_SIGNATURE, NODE_CLASS_DECLARATION, NODE_CLASS_EXPRESSION, NODE_CONSTRUCTOR, NODE_CONSTRUCTOR_TYPE,
     NODE_CONSTRUCT_SIGNATURE, NODE_NEW_EXPRESSION, NODE_WHILE_STATEMENT, NONE,
@@ -1459,6 +1461,7 @@ struct SwitchFrame {
 }
 
 struct LoopFrame {
+    id: u32,
     fn_id: u32,
     switch_depth: usize,
     entry: usize,
@@ -1896,6 +1899,7 @@ struct Checker<'a> {
     flow_joins: Vec<FlowFact>,
     switch_frames: Vec<SwitchFrame>,
     loop_frames: Vec<LoopFrame>,
+    label_frames: Vec<LabelFrame>,
     loop_initializer: Option<(u32, u32)>,
     switch_exits: Vec<FlowFact>,
     flow_floor: usize,
@@ -2037,6 +2041,7 @@ impl<'a> Checker<'a> {
             flow_joins: Vec::new(),
             switch_frames: Vec::new(),
             loop_frames: Vec::new(),
+            label_frames: Vec::new(),
             loop_initializer: None,
             switch_exits: Vec::new(),
             flow_floor: 0,
@@ -8823,6 +8828,9 @@ impl<'a> Checker<'a> {
                 self.current_scope = save_scope;
             } else if sn.kind == NODE_VARIABLE_STATEMENT {
                 self.collect_const_declarations(declaration_head(self.ast, stmt));
+            } else if sn.kind == NODE_LABELED_STATEMENT {
+                let body = self.ast.node(sn.first_child).next_sibling;
+                self.collect_functions_in_list(body, self.ast.node(body).next_sibling)?;
             } else if let Some((list, body)) = loop_parts(self.ast, stmt) {
                 if list != NONE {
                     self.collect_const_declarations(list);
@@ -8830,7 +8838,7 @@ impl<'a> Checker<'a> {
                 // A block or if body can contain functions, and only this embedded statement
                 // belongs to the loop (a do-body's next sibling is its condition).
                 let kind = self.ast.node(body).kind;
-                if kind == NODE_BLOCK || kind == NODE_IF_STATEMENT || kind == NODE_SWITCH_STATEMENT || kind == NODE_TRY_STATEMENT
+                if matches!(kind, NODE_BLOCK | NODE_IF_STATEMENT | NODE_SWITCH_STATEMENT | NODE_TRY_STATEMENT | NODE_LABELED_STATEMENT)
                     || loop_parts(self.ast, body).is_some()
                 {
                     let saved = self.current_scope;
@@ -14668,22 +14676,31 @@ impl<'a> Checker<'a> {
         }
         let frame_index = self.switch_frames.len() - 1;
         let frame = self.switch_frames[frame_index];
-        let previous_end = self.switch_exits.len();
-        for i in frame.exit_start..previous_end {
-            let previous = self.switch_exits[i];
-            let found = self.flow_fact_index(previous.key, frame.flow_start);
+        let mut exits = core::mem::take(&mut self.switch_exits);
+        self.merge_control_exit(&mut exits, frame.exit_start, frame.flow_start, frame.has_exit, pos);
+        self.switch_exits = exits;
+        self.switch_frames[frame_index].has_exit = true;
+    }
+
+    fn merge_control_exit(
+        &mut self, exits: &mut Vec<FlowFact>, exit_start: usize, flow_start: usize, has_exit: bool, pos: u32,
+    ) {
+        let previous_end = exits.len();
+        for i in exit_start..previous_end {
+            let previous = exits[i];
+            let found = self.flow_fact_index(previous.key, flow_start);
             let actual = if found == NONE {
-                self.guard_value_type_before(previous.key, pos, frame.flow_start).unwrap_or(TY_ERROR)
+                self.guard_value_type_before(previous.key, pos, flow_start).unwrap_or(TY_ERROR)
             } else {
-                self.switch_exits[i].assignment |= self.flow_facts[found as usize].assignment;
+                exits[i].assignment |= self.flow_facts[found as usize].assignment;
                 self.flow_facts[found as usize].ty
             };
-            self.switch_exits[i].ty = self.union_of(previous.ty, actual);
+            exits[i].ty = self.union_of(previous.ty, actual);
         }
-        for i in frame.flow_start..self.flow_facts.len() {
+        for i in flow_start..self.flow_facts.len() {
             let mut fact = self.flow_facts[i];
-            if self.flow_fact_index(fact.key, frame.flow_start) != i as u32
-                || self.switch_exits[frame.exit_start..previous_end].iter().any(|exit| {
+            if self.flow_fact_index(fact.key, flow_start) != i as u32
+                || exits[exit_start..previous_end].iter().any(|exit| {
                     exit.key.symbol == fact.key.symbol
                         && (exit.key.property == fact.key.property
                             || exit.key.property != NONE && fact.key.property != NONE
@@ -14692,13 +14709,12 @@ impl<'a> Checker<'a> {
             {
                 continue;
             }
-            if frame.has_exit {
-                let incoming = self.guard_value_type_before(fact.key, pos, frame.flow_start).unwrap_or(TY_ERROR);
+            if has_exit {
+                let incoming = self.guard_value_type_before(fact.key, pos, flow_start).unwrap_or(TY_ERROR);
                 fact.ty = self.union_of(fact.ty, incoming);
             }
-            self.switch_exits.push(fact);
+            exits.push(fact);
         }
-        self.switch_frames[frame_index].has_exit = true;
     }
 
     fn check_switch_statement(&mut self, id: u32) -> Result<(), CheckError> {
@@ -15045,6 +15061,7 @@ impl<'a> Checker<'a> {
         let body_node = self.ast.node(body);
         let entry_node = if !is_do && condition != NONE { condition } else { body };
         self.loop_frames.push(LoopFrame {
+            id,
             fn_id: self.current_fn_id,
             switch_depth: self.switch_frames.len(),
             entry: start,
@@ -15150,6 +15167,12 @@ impl<'a> Checker<'a> {
             if !self.opts.reject_extended_syntax {
                 return self.check_loop_statement(stmt_id, list, body);
             }
+        }
+        if kind == NODE_LABELED_STATEMENT {
+            return self.check_labeled_statement(stmt_id);
+        }
+        if matches!(kind, NODE_BREAK_STATEMENT | NODE_CONTINUE_STATEMENT) && sn.first_child != NONE {
+            return self.check_labeled_jump(stmt_id);
         }
         if kind == NODE_CONTINUE_STATEMENT {
             if !self.active_loop() {

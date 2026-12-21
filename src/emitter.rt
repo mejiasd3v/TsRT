@@ -3048,7 +3048,11 @@ impl<'a> Emitter<'a> {
             if !self.w.line_start {
                 self.w.write_space();
             }
-            self.emit_statement(body, body_start, sn.end, true)?;
+            if is_erased_declaration(self.ast, self.ast.node(body)) {
+                self.w.write_ascii(';');
+            } else {
+                self.emit_statement(body, body_start, sn.end, true)?;
+            }
         } else if matches!(kind, NODE_BREAK_STATEMENT | NODE_CONTINUE_STATEMENT | NODE_DEBUGGER_STATEMENT) {
             let keyword = match kind {
                 NODE_BREAK_STATEMENT => "break",
