@@ -5,6 +5,9 @@ TsRT (TypeScript Rattle) is an experimental TypeScript compiler written in
 subset of TypeScript 7.1 scripts. The [differential tests](tests/README.md)
 use Microsoft's TypeScript 7.1.2 compiler as an independent reference.
 
+The verified release status covers project checking, the supported subset,
+current regression counts, and the benchmark boundaries. [Release status](STATUS.md)
+
 ## Current scope
 
 The compiler lives in [src/main.rt](src/main.rt), [src/emitter.rt](src/emitter.rt),
@@ -43,7 +46,7 @@ before parsing. Diagnostics count decoded UTF-16 code units and omit the BOM
 from first-line columns. Scanner, parser, binder and checker dumps count its
 three bytes in raw offsets. Invalid UTF-8 and repeated leading BOMs are rejected.
 
-The compiler checks and emits this subset.
+The original compiler milestone checked and emitted this subset.
 
 - Single or multi-declarator `const`, `let`, and `var` declarations (initialized
   and uninitialized, with `TS1155`/`TS2454` checks). Annotations can use
@@ -113,12 +116,11 @@ status 2 after JavaScript emission, matching `tsc 7.1.2`):
   parameter's type wins in the body; positional call checking and `TS7006`
   still apply; repeated `(line, column, code)` diagnostics are deduplicated).
 
-Compiler mode rejects strict-mode `eval`/`arguments` names, merged `var`
-declarations, duplicate function implementations and function/variable
-conflicts as unsupported. It also rejects unimplemented keyword and library
-types such as `bigint`, `object` and `Date`, and legacy octal or
-leading-zero decimal literals. See the checker and parser limits below for
-the remaining type and syntax restrictions.
+The original compiler milestone rejected strict-mode `eval`/`arguments` names,
+merged `var` declarations, duplicate function implementations, and
+function/variable conflicts. It also rejected keyword and library types outside
+its subset, including `bigint`, `object`, and `Date`, and legacy octal or
+leading-zero decimal literals. [Verified release status](STATUS.md)
 
 This example checks a possibly absent value and formats the remaining string
 and number cases.
@@ -460,6 +462,8 @@ Apache-2.0). Upstream license and notices are kept in
 
 ### Checker scope and limitations
 
+These notes describe the original script scope. [Verified release status](STATUS.md)
+
 Ported core script checker (`src/checker.rt`):
 
 - Flat-array symbol/type state (`node_scope`, `sym_types`, `sym_fn_id`,
@@ -538,6 +542,8 @@ Limitations relative to TSRS:
 
 ### Binder scope and limitations
 
+These notes describe the original script scope. [Verified release status](STATUS.md)
+
 Ported core script binder (`src/binder.rt`):
 
 - Real per-scope open-addressing hash tables backed by a flat `slot_pool`
@@ -583,6 +589,8 @@ Limitations relative to TSRS:
   after JS output.
 
 ### Parser scope and limitations
+
+These notes describe the original script scope. [Verified release status](STATUS.md)
 
 Ported core grammar (`src/parser.rt`):
 
@@ -636,6 +644,8 @@ Limitations relative to TSRS:
   rather than full TSRS AST payloads or metadata.
 
 ### Scanner scope and limits
+
+These notes describe the original script scope. [Verified release status](STATUS.md)
 
 Ported scope (plain `scan`, `skip_trivia = true`, `Standard` variant):
 
