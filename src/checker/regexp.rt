@@ -1,0 +1,486 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const UNKNOWN_FLAG: u32 = 1499;
+const DUPLICATE_FLAG: u32 = 1500;
+const FLAG_REQUIRES_NEWER_TARGET: u32 = 1501;
+const CONFLICTING_UNICODE_FLAGS: u32 = 1502;
+const QUANTIFIER_ORDER: u32 = 1506;
+const NOTHING_TO_REPEAT: u32 = 1507;
+const UNEXPECTED_CHARACTER: u32 = 1508;
+const INVALID_CLASS_RANGE: u32 = 1516;
+const CLASS_RANGE_ORDER: u32 = 1517;
+const MISSING_BACKREFERENCE: u32 = 1533;
+const INVALID_ESCAPE: u32 = 1535;
+const INVALID_CLASS_DECIMAL_ESCAPE: u32 = 1536;
+const INVALID_OCTAL_ESCAPE: u32 = 1487;
+const EXPECTED_CONTROL_LETTER: u32 = 1512;
+const EXPECTED_TOKEN: u32 = 1005;
+const EXPECTED_HEX_DIGIT: u32 = 1125;
+const UNICODE_ESCAPE_RANGE: u32 = 1198;
+const MAX_GROUP_NESTING: usize = 64;
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_regexp_literal(&mut self, id: u32) -> Result<u32, CheckError> {
+        let start = self.ast.node(id).data;
+        let literal = self.node_bytes(id);
+        let before = self.diagnostics.len();
+        check_literal(literal, start, self.opts.target_year, &mut self.diagnostics)?;
+        // A regular expression literal has the global interface type independently
+        // of a local binding or a type parameter named RegExp.
+        let Some(symbol) = self.bound.resolve_type(self.bytes, 0, b"RegExp") else {
+            if self.diagnostics.len() != before {
+                return Ok(TY_ERROR);
+            }
+            return Err(CheckError { pos: start, reason: "regular expression literal needs a global RegExp declaration" });
+        };
+        let declaration = self.bound.symbols[symbol as usize].type_decl;
+        let name = declaration_head(self.ast, declaration);
+        let first = self.ast.node(name).next_sibling;
+        if self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE == 0
+            || self.ast.node(first).kind == NODE_TYPE_PARAMETER
+        {
+            return Err(CheckError { pos: start, reason: "global RegExp must be a non-generic interface" });
+        }
+        let ty = self.resolve_type_symbol(symbol)?;
+        if ty != TY_ERROR && !self.is_struct_object(ty) {
+            return Err(CheckError { pos: start, reason: "global RegExp declaration must resolve to an object" });
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn report_regexp_truthiness(&mut self, expr: u32, code: u32) -> bool {
+        if self.ast.node(unwrap_parens(self.ast, expr)).kind != Kind::RegularExpressionLiteral as u16 {
+            return false;
+        }
+        self.error_at(self.ast.first_token_start(expr), code);
+        true
+    }
+}
+
+fn check_literal(
+    literal: &[u8], start: u32, target_year: u16, diagnostics: &mut Vec<CheckDiagnostic>,
+) -> Result<(), CheckError> {
+    let Some(end) = literal.iter().rposition(|&b| b == b'/').filter(|&end| end != 0) else {
+        return Err(CheckError { pos: start, reason: "missing regular expression delimiter" });
+    };
+    let flag_start = start + end as u32 + 1;
+    let flags = &literal[end + 1..];
+    let mut seen = 0u8;
+    let before = diagnostics.len();
+    for (index, &flag) in flags.iter().enumerate() {
+        let (bit, since) = match flag {
+            b'd' => (1, 2022),
+            b'g' => (2, 0),
+            b'i' => (4, 0),
+            b'm' => (8, 0),
+            b's' => (16, 2018),
+            b'u' => (32, 2015),
+            b'v' => (64, 2024),
+            b'y' => (128, 2015),
+            _ => (0, 0),
+        };
+        let code = if bit == 0 {
+            UNKNOWN_FLAG
+        } else if seen & bit != 0 {
+            DUPLICATE_FLAG
+        } else if bit & 96 != 0 && (seen | bit) & 96 == 96 {
+            CONFLICTING_UNICODE_FLAGS
+        } else {
+            seen |= bit;
+            if target_year < since { FLAG_REQUIRES_NEWER_TARGET } else { 0 }
+        };
+        if code != 0 {
+            diagnostics.push(CheckDiagnostic { pos: flag_start + index as u32, code });
+        }
+    }
+    if seen & 64 != 0 {
+        if diagnostics.len() != before {
+            return Ok(());
+        }
+        return Err(CheckError {
+            pos: flag_start + flags.iter().position(|&b| b == b'v').unwrap_or(0) as u32,
+            reason: "Unicode sets regular expression",
+        });
+    }
+    let body = &literal[1..end];
+    let mut pattern = Pattern {
+        body, start: start + 1, index: 0, unicode: seen & 32 != 0,
+        captures: 0, references: Vec::new(), diagnostics,
+    };
+    pattern.parse()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    None,
+    Atom,
+    Greedy,
+}
+
+struct Pattern<'a, 'b> {
+    body: &'a [u8],
+    start: u32,
+    index: usize,
+    unicode: bool,
+    captures: u32,
+    references: Vec<(usize, u32)>,
+    diagnostics: &'b mut Vec<CheckDiagnostic>,
+}
+
+impl Pattern<'_, '_> {
+    fn peek(&self) -> u8 {
+        self.body.get(self.index).copied().unwrap_or(0)
+    }
+
+    fn rest(&self) -> &[u8] {
+        &self.body[self.index..]
+    }
+
+    fn error(&mut self, index: usize, code: u32) {
+        self.diagnostics.push(CheckDiagnostic { pos: self.start + index as u32, code });
+    }
+
+    fn unsupported(&self, index: usize, reason: &'static str) -> CheckError {
+        CheckError { pos: self.start + index as u32, reason }
+    }
+
+    fn parse(&mut self) -> Result<(), CheckError> {
+        let mut groups = Vec::new();
+        let mut repeat = Repeat::None;
+        while self.index < self.body.len() {
+            let at = self.index;
+            let byte = self.peek();
+            self.index += 1;
+            match byte {
+                b'(' => {
+                    let closed = self.group(at)?;
+                    if groups.len() >= MAX_GROUP_NESTING {
+                        return Err(self.unsupported(at, "regular expression group nesting limit"));
+                    }
+                    groups.push(closed);
+                    repeat = Repeat::None;
+                }
+                b')' => {
+                    if let Some(closed) = groups.pop() {
+                        repeat = closed;
+                    } else {
+                        self.error(at, UNEXPECTED_CHARACTER);
+                    }
+                }
+                b'|' | b'^' | b'$' => repeat = Repeat::None,
+                b'?' if repeat == Repeat::Greedy => repeat = Repeat::None,
+                b'*' | b'+' | b'?' => repeat = self.quantify(at, repeat),
+                b'{' => {
+                    if self.interval(at) {
+                        repeat = self.quantify(at, repeat);
+                    } else {
+                        repeat = self.unescaped_bracket(at);
+                    }
+                }
+                b'}' | b']' => repeat = self.unescaped_bracket(at),
+                b'[' => {
+                    self.class()?;
+                    repeat = Repeat::Atom;
+                }
+                b'\\' => {
+                    let boundary = matches!(self.peek(), b'b' | b'B');
+                    self.escape(false)?;
+                    repeat = if boundary { Repeat::None } else { Repeat::Atom };
+                }
+                _ => {
+                    self.index = at;
+                    self.character();
+                    repeat = Repeat::Atom;
+                }
+            }
+        }
+        if !groups.is_empty() {
+            self.error(self.index, EXPECTED_TOKEN);
+        }
+        while let Some((at, index)) = self.references.pop() {
+            if index > self.captures {
+                self.error(at, MISSING_BACKREFERENCE);
+            }
+        }
+        Ok(())
+    }
+
+    fn group(&mut self, at: usize) -> Result<Repeat, CheckError> {
+        if self.peek() != b'?' {
+            self.captures = self.captures.saturating_add(1);
+            return Ok(Repeat::Atom);
+        }
+        self.index += 1;
+        let repeat = match self.peek() {
+            b':' => Repeat::Atom,
+            b'=' | b'!' => {
+                if self.unicode { Repeat::None } else { Repeat::Atom }
+            }
+            b'<' if self.rest().starts_with(b"<=") || self.rest().starts_with(b"<!") => {
+                self.index += 1;
+                Repeat::None
+            }
+            b'<' | b'i' | b'm' | b's' | b'-' =>
+                return Err(self.unsupported(at, "regular expression capture name or group modifier")),
+            _ => {
+                while self.peek().is_ascii_alphabetic() {
+                    self.error(self.index, UNKNOWN_FLAG);
+                    self.index += 1;
+                }
+                if self.peek() != b':' {
+                    self.error(self.index, EXPECTED_TOKEN);
+                    return Ok(Repeat::Atom);
+                }
+                Repeat::Atom
+            }
+        };
+        self.index += 1;
+        Ok(repeat)
+    }
+
+    fn quantify(&mut self, at: usize, previous: Repeat) -> Repeat {
+        if previous != Repeat::Atom {
+            self.error(at, NOTHING_TO_REPEAT);
+        }
+        Repeat::Greedy
+    }
+
+    fn unescaped_bracket(&mut self, at: usize) -> Repeat {
+        if self.unicode {
+            self.error(at, UNEXPECTED_CHARACTER);
+        }
+        Repeat::Atom
+    }
+
+    fn interval(&mut self, at: usize) -> bool {
+        let tail = self.rest();
+        let first = tail.iter().take_while(|b| b.is_ascii_digit()).count();
+        if first == 0 {
+            return false;
+        }
+        match tail.get(first) {
+            Some(b'}') => self.index += first + 1,
+            Some(b',') => {
+                let second = tail[first + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+                if tail.get(first + second + 1) != Some(&b'}') {
+                    return false;
+                }
+                if second != 0 && greater_decimal(&tail[..first], &tail[first + 1..first + second + 1]) {
+                    self.error(at + 1, QUANTIFIER_ORDER);
+                }
+                self.index += first + second + 2;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn class(&mut self) -> Result<(), CheckError> {
+        if self.peek() == b'^' {
+            self.index += 1;
+        }
+        while self.index < self.body.len() && self.peek() != b']' {
+            let left_at = self.index;
+            let left = self.class_atom()?;
+            if self.peek() != b'-' || self.body.get(self.index + 1) == Some(&b']') {
+                continue;
+            }
+            self.index += 1;
+            let right_at = self.index;
+            let right = self.class_atom()?;
+            match (left, right) {
+                (Some(a), Some(b)) if a > b => self.error(left_at, CLASS_RANGE_ORDER),
+                (None, _) | (_, None) if self.unicode => {
+                    self.error(if left.is_none() { left_at } else { right_at }, INVALID_CLASS_RANGE);
+                }
+                _ => {}
+            }
+        }
+        // The slash rescan only recognizes the delimiter after a closing bracket.
+        self.index += 1;
+        Ok(())
+    }
+
+    fn class_atom(&mut self) -> Result<Option<u32>, CheckError> {
+        if self.peek() == b'\\' {
+            self.index += 1;
+            return self.escape(true);
+        }
+        let at = self.index;
+        let code = self.character();
+        if code > 0xffff && !self.unicode {
+            return Err(self.unsupported(at, "astral character in a legacy regular expression class"));
+        }
+        Ok(Some(code))
+    }
+
+    fn character(&mut self) -> u32 {
+        let first = self.peek();
+        let width = match first {
+            b if b < 0x80 => 1,
+            b if b < 0xe0 => 2,
+            b if b < 0xf0 => 3,
+            _ => 4,
+        };
+        let text = &self.body[self.index..self.index + width];
+        self.index += width;
+        if width == 1 {
+            first as u32
+        } else {
+            std::str::from_utf8(text).ok().and_then(|s| s.chars().next()).unwrap() as u32
+        }
+    }
+
+    fn escape(&mut self, in_class: bool) -> Result<Option<u32>, CheckError> {
+        let at = self.index;
+        let escape = self.character();
+        if matches!(escape, 0x2028 | 0x2029) {
+            return Err(self.unsupported(at - 1, "escaped line separator in a regular expression"));
+        }
+        if escape > 0x7f {
+            if self.unicode {
+                self.error(at - 1, INVALID_ESCAPE);
+            }
+            return Ok(Some(escape));
+        }
+        let escape = escape as u8;
+        let code = match escape {
+            b'd' | b'D' | b's' | b'S' | b'w' | b'W' => return Ok(None),
+            b'b' => 8, // a word boundary outside a character class
+            b'B' if !in_class => return Ok(None),
+            b'f' => 12,
+            b'n' => 10,
+            b'r' => 13,
+            b't' => 9,
+            b'v' => 11,
+            b'c' if self.peek().is_ascii_alphabetic() => {
+                let control = self.peek() & 31;
+                self.index += 1;
+                control as u32
+            }
+            b'c' if self.unicode => {
+                self.error(at - 1, EXPECTED_CONTROL_LETTER);
+                escape as u32
+            }
+            b'c' => return Err(self.unsupported(at, "legacy or incomplete control escape")),
+            b'x' | b'u' => {
+                if let Some(code) = self.hex_escape(escape == b'u') {
+                    code
+                } else {
+                    if self.unicode {
+                        self.error(self.index, EXPECTED_HEX_DIGIT);
+                    }
+                    escape as u32
+                }
+            }
+            b'0' if !self.peek().is_ascii_digit() => 0,
+            b'0'..=b'9' => self.decimal_escape(at, escape, in_class),
+            b'p' | b'P' if self.unicode => return Err(self.unsupported(at, "regular expression Unicode property escape")),
+            b'k' if self.unicode => return Err(self.unsupported(at, "regular expression named backreference")),
+            _ => {
+                let syntax = matches!(escape, b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?'
+                    | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|' | b'/');
+                if self.unicode && !(syntax || (in_class && escape == b'-')) {
+                    self.error(at - 1, INVALID_ESCAPE);
+                }
+                escape as u32
+            }
+        };
+        Ok(Some(code))
+    }
+
+    fn hex_escape(&mut self, unicode_escape: bool) -> Option<u32> {
+        if self.unicode && unicode_escape && self.peek() == b'{' {
+            self.index += 1;
+            let start = self.index;
+            let mut value = 0u32;
+            while let Some(digit) = hex(self.peek()) {
+                value = value.saturating_mul(16).saturating_add(digit);
+                self.index += 1;
+            }
+            if self.index == start || self.peek() != b'}' {
+                return None;
+            }
+            self.index += 1;
+            if value > 0x10ffff {
+                self.error(start, UNICODE_ESCAPE_RANGE);
+            }
+            return Some(value);
+        }
+        let width = if unicode_escape { 4 } else { 2 };
+        let mut value = if self.unicode {
+            let mut value = 0;
+            let mut read = 0;
+            while read < width {
+                let digit = hex(self.peek())?;
+                value = value * 16 + digit;
+                self.index += 1;
+                read += 1;
+            }
+            value
+        } else {
+            let value = read_hex(self.rest(), width)?;
+            self.index += width;
+            value
+        };
+        if self.unicode && (0xd800..=0xdbff).contains(&value) && self.rest().starts_with(b"\\u") {
+            if let Some(low) = read_hex(&self.rest()[2..], 4) {
+                if (0xdc00..=0xdfff).contains(&low) {
+                    value = 0x10000 + (value - 0xd800) * 1024 + (low - 0xdc00);
+                    self.index += 6;
+                }
+            }
+        }
+        Some(value)
+    }
+
+    fn decimal_escape(&mut self, at: usize, first: u8, in_class: bool) -> u32 {
+        if self.unicode {
+            let mut index = (first - b'0') as u32;
+            while self.peek().is_ascii_digit() {
+                index = index.saturating_mul(10).saturating_add((self.peek() - b'0') as u32);
+                self.index += 1;
+            }
+            if in_class {
+                self.error(at - 1, INVALID_CLASS_DECIMAL_ESCAPE);
+            } else if first == b'0' {
+                self.error(at - 1, INVALID_OCTAL_ESCAPE);
+            } else {
+                self.references.push((at, index));
+            }
+            return index;
+        }
+        if in_class && first <= b'7' {
+            let mut octal = (first - b'0') as u32;
+            while octal < 32 && self.index - at < 3 && (b'0'..=b'7').contains(&self.peek()) {
+                octal = octal * 8 + (self.peek() - b'0') as u32;
+                self.index += 1;
+            }
+            return octal;
+        }
+        // Outside a class Annex B permits decimal backreferences, legacy octal
+        // and identity escapes. They all occupy an atom for syntax checking.
+        first as u32
+    }
+}
+
+fn hex(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as u32),
+        b'a'..=b'f' => Some((byte - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((byte - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn read_hex(bytes: &[u8], len: usize) -> Option<u32> {
+    bytes.get(..len)?.iter().try_fold(0, |value, &byte| Some(value * 16 + hex(byte)?))
+}
+
+fn greater_decimal(left: &[u8], right: &[u8]) -> bool {
+    let left = &left[left.iter().take_while(|&&byte| byte == b'0').count()..];
+    let right = &right[right.iter().take_while(|&&byte| byte == b'0').count()..];
+    left.len() > right.len() || (left.len() == right.len() && left > right)
+}

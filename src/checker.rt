@@ -29,6 +29,7 @@ mod signatures;
 mod function_overloads;
 mod spreads;
 mod observer;
+mod regexp;
 
 pub use observer::check_conformance;
 
@@ -321,6 +322,7 @@ const UNDEFINED_VALUE_NAME: &[u8] = b"undefined";
 
 #[derive(Clone, Copy)]
 pub struct CheckOptions {
+    pub target_year: u16,
     pub strict_null_checks: bool,
     pub strict_function_types: bool,
     pub no_unused_locals: bool,
@@ -337,6 +339,7 @@ impl CheckOptions {
     #[inline]
     pub fn compiler() -> CheckOptions {
         CheckOptions {
+            target_year: 2026,
             strict_null_checks: true,
             strict_function_types: true,
             no_unused_locals: false,
@@ -353,6 +356,7 @@ impl CheckOptions {
     #[inline]
     pub fn check_cli() -> CheckOptions {
         CheckOptions {
+            target_year: 2026,
             strict_null_checks: true,
             strict_function_types: true,
             no_unused_locals: false,
@@ -12384,6 +12388,10 @@ impl<'a> Checker<'a> {
             }
             if cat == 6 {
                 self.join_short_circuit_writes(left_id, op_kind, flow_checkpoint);
+                let code = if op_kind == Kind::QuestionQuestionToken as u16 { DIAG_NEVER_NULLISH } else { DIAG_ALWAYS_TRUTHY };
+                if self.report_regexp_truthiness(left_id, code) {
+                    return Ok(if and { right } else { left });
+                }
             }
             if cat == 1 {
                 let left = self.contextual_literal(left_id, left, right)?;
@@ -12455,6 +12463,9 @@ impl<'a> Checker<'a> {
         if k == Kind::StringLiteral as u16 {
             self.validate_string(id)?;
             return Ok(TY_STRING);
+        }
+        if k == Kind::RegularExpressionLiteral as u16 {
+            return self.check_regexp_literal(id);
         }
         if k == Kind::NoSubstitutionTemplateLiteral as u16 {
             self.validate_template_fragment(id)?;
@@ -12538,6 +12549,7 @@ impl<'a> Checker<'a> {
             let op_pos = self.ast.first_token_start(operand);
             let operand_ty = self.check_expr(operand)?;
             if op_kind == Kind::ExclamationToken as u16 {
+                self.report_regexp_truthiness(operand, DIAG_ALWAYS_TRUTHY);
                 if operand_ty == TY_VOID {
                     self.error_at(op_pos, DIAG_VOID_TRUTHINESS);
                 } else if !self.opts.reject_extended_syntax
@@ -13355,6 +13367,8 @@ impl<'a> Checker<'a> {
             self.error_at(self.ast.first_token_start(cond), DIAG_VOID_TRUTHINESS);
         } else if cond_kind == Kind::NullKeyword as u16 {
             self.error_at(self.ast.first_token_start(cond), DIAG_ALWAYS_FALSY);
+        } else if cond_kind == Kind::RegularExpressionLiteral as u16 {
+            self.error_at(self.ast.first_token_start(cond), DIAG_ALWAYS_TRUTHY);
         }
         Ok(cond_kind)
     }

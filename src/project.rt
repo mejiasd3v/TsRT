@@ -384,6 +384,8 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
         skip_default_lib_check: command.skip_default_lib_check.unwrap_or(config.skip_default_lib_check),
     };
     let mut options = CheckOptions::compiler();
+    // Configuration normalizes the effective target to esYYYY or esnext.
+    options.target_year = config.default_lib[2..].parse().unwrap_or(u16::MAX);
     options.allow_error_is_error = false;
     options.reject_strict_mode_names = false;
     options.strict_null_checks = config.strict_null_checks;

@@ -4189,7 +4189,6 @@ impl<'a> Parser<'a> {
                 if let Some(error) = self.scanner.error() {
                     return self.set_error(error.pos, error.reason);
                 }
-                self.require_type_semantics(start, "regular expression literal");
                 self.parse_literal()
             }
             Kind::BigIntLiteral => self.set_error(self.token_start(), "bigint literal"),

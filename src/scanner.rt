@@ -1429,7 +1429,7 @@ impl<'a> Scanner<'a> {
             let Some(&byte) = bytes.get(pos) else {
                 return self.set_error(self.token_start, "unterminated regular expression");
             };
-            if byte == b'\n' || byte == b'\r' || is_line_separator_utf8(bytes, pos) {
+            if byte == b'\n' || byte == b'\r' {
                 return self.set_error(self.token_start, "unterminated regular expression");
             }
             pos += 1;
@@ -1446,26 +1446,9 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        let mut flags = 0u8;
+        // The entire ASCII IdentifierPart suffix belongs to the literal.
+        // Validate the flags once the checker processes the expression.
         while pos < bytes.len() && ASCII_IDENT_CLASS[bytes[pos] as usize] == 0 {
-            let flag = match bytes[pos] {
-                b'd' => 1,
-                b'g' => 2,
-                b'i' => 4,
-                b'm' => 8,
-                b's' => 16,
-                b'u' => 32,
-                b'v' => 64,
-                b'y' => 128,
-                _ => return self.set_error(pos, "unknown regular expression flag"),
-            };
-            if flags & flag != 0 {
-                return self.set_error(pos, "duplicate regular expression flag");
-            }
-            if (flags | flag) & 96 == 96 {
-                return self.set_error(pos, "regular expression flags u and v are incompatible");
-            }
-            flags |= flag;
             pos += 1;
         }
         self.pos = pos;
