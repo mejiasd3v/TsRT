@@ -948,9 +948,6 @@ impl<'a> Parser<'a> {
         if self.error.is_some() {
             return NONE;
         }
-        if self.nodes[parameter as usize].kind == NODE_THIS_TYPE {
-            self.require_type_semantics(start, "type predicate");
-        }
         self.next_token(); // is
         let tested_type = self.parse_type();
         if self.error.is_some() {

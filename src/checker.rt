@@ -1412,6 +1412,8 @@ struct Guard {
     predicate: bool,
 }
 
+const PREDICATE_RECEIVER: u32 = NONE;
+
 #[derive(Clone, Copy)]
 struct TypePredicate {
     parameter: u32,
@@ -1977,10 +1979,10 @@ impl<'a> Checker<'a> {
     }
 
     fn flow_fact_index_before(&self, key: FlowKey, floor: usize, ceiling: usize) -> u32 {
-        if self.flow_heads.is_empty() {
+        let Some(&head) = self.flow_heads.get(key.symbol as usize) else {
             return NONE;
-        }
-        let mut i = self.flow_heads[key.symbol as usize];
+        };
+        let mut i = head;
         while i != NONE && (i as usize) >= floor {
             let fact = self.flow_facts[i as usize];
             if (i as usize) < ceiling && (fact.key.property == key.property
@@ -2008,10 +2010,11 @@ impl<'a> Checker<'a> {
         if ty == TY_UNRESOLVED || (!assignment && self.flow_type(key, TY_UNRESOLVED) == ty) {
             return;
         }
-        if self.flow_heads.is_empty() {
-            self.flow_heads.resize(self.sym_types.len(), NONE);
+        let symbol = key.symbol as usize;
+        if symbol >= self.flow_heads.len() {
+            self.flow_heads.resize(self.sym_types.len().max(symbol + 1), NONE);
         }
-        let previous = self.flow_heads[key.symbol as usize];
+        let previous = self.flow_heads[symbol];
         self.flow_heads[key.symbol as usize] = self.flow_facts.len() as u32;
         self.flow_facts.push(FlowFact { key, ty, previous, assignment });
         self.has_property_flow |= key.property != NONE;
@@ -2072,6 +2075,11 @@ impl<'a> Checker<'a> {
         } else {
             bytes
         }
+    }
+
+    fn receiver_flow_key(&self) -> FlowKey {
+        // This extra flow slot has no bound symbol or assignment target.
+        FlowKey { symbol: self.sym_types.len() as u32, property: NONE }
     }
 
     fn apply_guard(&mut self, guard: Option<Guard>, when_true: bool) {
@@ -2181,12 +2189,14 @@ impl<'a> Checker<'a> {
     }
 
     fn guard_value_type_before(&mut self, key: FlowKey, pos: u32, ceiling: usize) -> Option<u32> {
-        let declared = self.sym_types[key.symbol as usize];
         let root = FlowKey { symbol: key.symbol, property: NONE };
         let fact = self.flow_fact_index_before(root, self.flow_floor, ceiling);
         let ty = if fact != NONE {
             self.flow_facts[fact as usize].ty
+        } else if key.symbol as usize == self.sym_types.len() {
+            self.class_receiver(pos).ok()?
         } else {
+            let declared = self.sym_types[key.symbol as usize];
             let sym = &self.bound.symbols[key.symbol as usize];
             let flags = self.sym_flags_ext[key.symbol as usize];
             let same_scope = if self.bound.has_namespaces() {
@@ -2439,8 +2449,13 @@ impl<'a> Checker<'a> {
 
     fn predicate_condition_guard(&mut self, argument: PredicateArgument) -> Result<Option<Guard>, CheckError> {
         let pos = self.ast.first_token_start(argument.node);
-        let Some(key) = self.flow_key(argument.node) else {
-            let expr = self.ast.node(unwrap_parens(self.ast, argument.node));
+        let expr = self.ast.node(unwrap_parens(self.ast, argument.node));
+        let key = if expr.kind == Kind::ThisKeyword as u16 && self.class_receiver(pos).is_ok() {
+            Some(self.receiver_flow_key())
+        } else {
+            self.flow_key(argument.node)
+        };
+        let Some(key) = key else {
             let assignment = expr.kind == NODE_BINARY_EXPRESSION
                 && self.ast.node(self.ast.node(expr.first_child).next_sibling).kind == Kind::EqualsToken as u16;
             if matches!(expr.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
@@ -3083,8 +3098,13 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos, reason: "recursive intersection object" });
             }
             let indexes = self.indexes(part);
-            if indexes[STRING_INDEX].node != NONE || (indexes[NUMBER_INDEX].node != NONE
-                && !array.is_some_and(|ty| self.types_structurally_equal(self.array_elem_type(ty), indexes[NUMBER_INDEX].ty)))
+            let numeric = indexes[NUMBER_INDEX];
+            if indexes[STRING_INDEX].node != NONE || (numeric.node != NONE
+                && !array.is_some_and(|ty| {
+                    let element = self.array_elem_type(ty);
+                    self.types_structurally_equal(element, numeric.ty)
+                        || self.is_readonly_index(numeric) && self.is_predicate_subtype(numeric.ty, element)
+                }))
             {
                 return Err(CheckError { pos, reason: "intersection of index signatures" });
             }
@@ -8101,6 +8121,9 @@ impl<'a> Checker<'a> {
         let subject = self.ast.node(annotation).first_child;
         let asserted_node = self.ast.node(subject).next_sibling;
         let asserted = self.resolve_type_node(asserted_node)?;
+        if self.ast.node(subject).kind == parser::NODE_THIS_TYPE {
+            return Ok(Some(TypePredicate { parameter: PREDICATE_RECEIVER, asserted }));
+        }
         let name = self.node_bytes(subject);
         let pos = self.ast.first_token_start(subject);
         let mut binding_name = false;
@@ -9202,15 +9225,27 @@ impl<'a> Checker<'a> {
         &mut self, call: u32, predicate: Option<TypePredicate>, nodes: usize, supplied: usize,
     ) {
         if let Some(predicate) = predicate {
-            if call == NONE || predicate.parameter as usize >= supplied {
+            if call == NONE {
                 return;
             }
-            let argument = self.arg_nodes_buf[nodes + predicate.parameter as usize];
-            if self.ast.node(argument.node).kind == NODE_SPREAD_ELEMENT {
-                // A tuple slot is not a source-level reference to the predicate argument.
-                return;
-            }
-            let node = argument.node;
+            let node = if predicate.parameter == PREDICATE_RECEIVER {
+                let callee = unwrap_parens(self.ast, self.ast.node(call).first_child);
+                let access = self.ast.node(callee);
+                if !matches!(access.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION) {
+                    return;
+                }
+                access.first_child
+            } else {
+                if predicate.parameter as usize >= supplied {
+                    return;
+                }
+                let argument = self.arg_nodes_buf[nodes + predicate.parameter as usize];
+                if self.ast.node(argument.node).kind == NODE_SPREAD_ELEMENT {
+                    // A tuple slot is not a source-level reference to the predicate argument.
+                    return;
+                }
+                argument.node
+            };
             if self.predicate_arguments.is_empty() {
                 self.predicate_arguments.resize(self.ast.nodes.len(), None);
             }
@@ -9977,21 +10012,19 @@ impl<'a> Checker<'a> {
         if self.has_generic_clauses {
             self.finalize_type_arguments(start, first_type_arg, type_arg_count, pos)?;
         }
-        if let Some((required, actual)) = receiver.filter(|_| self.diagnostics.len() == before_constraints) {
+        let mut check_assignments = self.diagnostics.len() == before_constraints;
+        if let Some((required, actual)) = receiver.filter(|_| check_assignments) {
             let wanted = self.substitute_type(required, start, actual.pos, 0)?;
             if !self.valid_call_receiver(wanted, actual)? {
                 self.check_assignable(actual.pos, wanted, actual.ty, DIAG_INVALID_CALL_RECEIVER);
-                if type_arg_count != 0 {
-                    self.check_arguments_for_receiver_error(params, nodes, supplied, start)?;
-                }
-                let result = self.substitute_type(ret, start, pos, 0)?;
-                self.args_buf.truncate(raw_start);
-                self.bindings.truncate(start);
-                return Ok(result);
+                check_assignments = false;
             }
         }
+        if !check_assignments && type_arg_count != 0 {
+            self.check_arguments_after_signature_error(params, nodes, supplied, start)?;
+        }
         let mut i = 0usize;
-        while i < supplied {
+        while check_assignments && i < supplied {
             let value_arg = self.arg_nodes_buf[nodes + i];
             let arg = value_arg.node;
             let arg_pos = self.ast.first_token_start(arg);
@@ -10363,10 +10396,10 @@ impl<'a> Checker<'a> {
         Ok(self.is_assignable(required, receiver.ty))
     }
 
-    fn check_arguments_for_receiver_error(
+    fn check_arguments_after_signature_error(
         &mut self, params: CallParams, nodes: usize, supplied: usize, bindings: usize,
     ) -> Result<(), CheckError> {
-        // Check the argument expressions. The receiver error replaces their assignability errors.
+        // Check the expressions even when the signature has already failed.
         for i in 0..supplied {
             let arg = self.arg_nodes_buf[nodes + i];
             if arg.ty != TY_UNRESOLVED {
@@ -10433,7 +10466,7 @@ impl<'a> Checker<'a> {
         let diagnostics_before = self.diagnostics.len();
         if !self.valid_call_receiver(required, receiver)? {
             self.error_at(receiver.pos, DIAG_INVALID_CALL_RECEIVER);
-            self.check_arguments_for_receiver_error(params, nodes, supplied, self.bindings.len())?;
+            self.check_arguments_after_signature_error(params, nodes, supplied, self.bindings.len())?;
             return Ok(sig.type_sym_id);
         }
         let mut i = 0usize;
@@ -12439,7 +12472,8 @@ impl<'a> Checker<'a> {
         let n = *self.ast.node(id);
         let k = n.kind;
         if k == Kind::ThisKeyword as u16 {
-            return self.class_receiver(n.data);
+            let receiver = self.class_receiver(n.data)?;
+            return Ok(self.flow_type(self.receiver_flow_key(), receiver));
         }
         if k == NODE_NEW_EXPRESSION {
             return self.check_new(id, TY_UNRESOLVED);
@@ -13626,7 +13660,11 @@ impl<'a> Checker<'a> {
                     } else {
                         let other_fact = self.flow_facts[other as usize];
                         self.flow_joins[i].assignment |= other_fact.assignment;
-                        self.union_of(fact.ty, other_fact.ty)
+                        if self.has_intersections && !self.flow_joins[i].assignment {
+                            self.join_narrowed_intersections(fact.ty, other_fact.ty)
+                        } else {
+                            self.union_of(fact.ty, other_fact.ty)
+                        }
                     };
                     i += 1;
                 }
@@ -13661,6 +13699,20 @@ impl<'a> Checker<'a> {
         }
         self.flow_joins.truncate(joins_start);
         self.reachable = then_reaches || else_reaches;
+    }
+
+    fn join_narrowed_intersections(&mut self, a: u32, b: u32) -> u32 {
+        // When one branch retains an original type, its intersection in the
+        // other branch adds no values to the joined type.
+        for (narrower, wider) in [(a, b), (b, a)] {
+            if let Some(set) = self.intersection(narrower) {
+                let from = set.prop_start as usize;
+                if self.type_list[from..from + set.prop_count as usize].contains(&wider) {
+                    return wider;
+                }
+            }
+        }
+        self.union_of(a, b)
     }
 
     fn check_namespace_declaration(&mut self, id: u32) -> Result<(), CheckError> {
