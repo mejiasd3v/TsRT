@@ -1584,7 +1584,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mapped_type(&mut self, pos: u32, start: u32) -> u32 {
-        self.require_type_semantics(start, "mapped type");
         self.next_token(); // {
         let mut first = NONE;
         let mut last = NONE;
@@ -1616,6 +1615,7 @@ impl<'a> Parser<'a> {
         self.link_child(&mut first, &mut last, parameter);
         let mut flags = 0;
         if self.parse_optional(Kind::AsKeyword) {
+            self.require_type_semantics(start, "mapped type key remapping");
             let name_type = self.parse_type();
             if self.error.is_some() {
                 return NONE;

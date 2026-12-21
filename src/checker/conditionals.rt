@@ -77,6 +77,12 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn check_conditional_relation(&mut self, target: u32, source: u32) -> bool {
+        if !self.mapped_types.is_empty() {
+            if let Some(pos) = self.unresolved_mapped_pos(target).or_else(|| self.unresolved_mapped_pos(source)) {
+                self.conditionals.relation_error = Some(CheckError { pos, reason: "relation with an unresolved mapped type" });
+                return true;
+            }
+        }
         if self.conditionals.tuple_rest_templates {
             if let Some(pack) = self.packed_callable_slot(target).or_else(|| self.packed_callable_slot(source)) {
                 self.conditionals.relation_error = Some(CheckError { pos: pack.table_offset, reason: "relation with an unresolved tuple rest signature" });
@@ -102,6 +108,13 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn require_reduced_conditional(&self, ty: u32, pos: u32) -> Result<u32, CheckError> {
+        if !self.mapped_types.is_empty() && (self.mapped_type(ty).is_some()
+            || self.union_range(ty).is_some_and(|(start, end)| {
+                self.type_list[start..end].iter().any(|&arm| self.mapped_type(arm).is_some())
+            }))
+        {
+            return Err(CheckError { pos, reason: "use of an unresolved mapped type" });
+        }
         if !self.tuple_pack_parts.is_empty() && (self.tuple_pack_slot(ty).is_some()
             || self.union_range(ty).is_some_and(|(start, end)| {
                 self.type_list[start..end].iter().any(|&arm| self.tuple_pack_slot(arm).is_some())

@@ -17,6 +17,7 @@
 
 mod classes;
 mod conditionals;
+mod mapped_types;
 mod tuple_packs;
 mod readonly_sequences;
 mod unused;
@@ -42,6 +43,7 @@ use signatures::{ObjectSignatures, NO_SIGNATURES};
 use function_overloads::{FunctionOverloads, DIAG_OVERLOAD_PARAMETER_INITIALIZER};
 use readonly_sequences::{DIAG_READONLY_TO_MUTABLE, READONLY_ARRAY_FLAG, READONLY_TUPLE_MARKER};
 use conditionals::Conditionals;
+use mapped_types::MappedType;
 use tuple_packs::TuplePackPart;
 
 use crate::binder::{
@@ -152,6 +154,7 @@ const STRUCT_CALLABLE_RECEIVER_PREDICATE: u8 = 17;
 const STRUCT_CONDITIONAL_REST_CALLABLE: u8 = 18;
 const STRUCT_TUPLE_PACK: u8 = 19;
 const STRUCT_PACKED_CALLABLE: u8 = 20;
+const STRUCT_MAPPED: u8 = 21;
 
 fn is_callable_type_kind(kind: u8) -> bool {
     matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
@@ -174,7 +177,9 @@ const BOX_NAMES: [&[u8]; 4] = [b"Object", b"String", b"Number", b"Boolean"];
 const OPTIONAL_PROP: u32 = 1 << 31;
 const READONLY_PROP: u32 = 1 << 30;
 const NORMALIZED_PROP_NAME: u32 = 1 << 29;
-const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME;
+// Synthetic mapped names carry a literal TypeId rather than a source range.
+const MAPPED_PROP_NAME: u32 = 1 << 28;
+const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME | MAPPED_PROP_NAME;
 const MAX_SAFE_INTEGER: u64 = 9007199254740991;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
@@ -773,6 +778,7 @@ fn is_typeof_label(ty: u32) -> bool {
 fn is_type_node_kind(kind: u16) -> bool {
     kind == parser::NODE_TYPE_REFERENCE
         || kind == NODE_TYPE_LITERAL
+        || kind == parser::NODE_MAPPED_TYPE
         || kind == NODE_ARRAY_TYPE
         || kind == NODE_TUPLE_TYPE
         || kind == NODE_UNION_TYPE
@@ -1765,6 +1771,7 @@ struct Checker<'a> {
     comparing_assertion: bool,
     tuple_scratch: Vec<u32>,
     tuple_pack_parts: Vec<TuplePackPart>,
+    mapped_types: Vec<MappedType>,
     callable_scratch: Vec<u32>,
     method_params: Vec<(u32, u32)>,
     method_param_floor: usize,
@@ -1895,6 +1902,7 @@ impl<'a> Checker<'a> {
             comparing_assertion: false,
             tuple_scratch: Vec::new(),
             tuple_pack_parts: Vec::new(),
+            mapped_types: Vec::new(),
             callable_scratch: Vec::new(),
             method_params: Vec::new(),
             method_param_floor: 0,
@@ -3930,6 +3938,9 @@ impl<'a> Checker<'a> {
     where
         'a: 'b,
     {
+        if prop.decl_node & MAPPED_PROP_NAME != 0 {
+            return self.mapped_key_name(prop.name_start, storage).unwrap();
+        }
         let raw = &self.bytes[prop.name_start as usize..prop.name_end as usize];
         if prop.decl_node & NORMALIZED_PROP_NAME != 0 {
             decimal_property_name(numeric_property_value(raw).unwrap(), storage)
@@ -3978,7 +3989,7 @@ impl<'a> Checker<'a> {
         if prop.hash != hash {
             return false;
         }
-        if prop.decl_node & NORMALIZED_PROP_NAME == 0 {
+        if prop.decl_node & (NORMALIZED_PROP_NAME | MAPPED_PROP_NAME) == 0 {
             return &self.bytes[prop.name_start as usize..prop.name_end as usize] == name;
         }
         self.property_name(prop, &mut [0; 16]) == name
@@ -5789,6 +5800,9 @@ impl<'a> Checker<'a> {
         if slot.kind == STRUCT_TUPLE_PACK {
             return self.substitute_tuple_pack(slot, start, pos, depth);
         }
+        if slot.kind == STRUCT_MAPPED {
+            return self.substitute_mapped_type(self.mapped_types[slot.prop_start as usize], start, pos, depth);
+        }
         if slot.kind == STRUCT_PACKED_CALLABLE {
             return self.substitute_packed_signature(slot, start, pos, depth, false);
         }
@@ -5986,7 +6000,12 @@ impl<'a> Checker<'a> {
         self.bind_type_arguments(first, first_arg, count, supplied)?;
         self.struct_depth -= 1;
         if self.has_generic_clauses {
+            let before = self.diagnostics.len();
             self.finalize_type_arguments(start, first_arg, supplied, pos)?;
+            if before != self.diagnostics.len() && self.mapped_type(template).is_some() {
+                self.bindings.truncate(start);
+                return Ok(TY_ERROR);
+            }
         }
         let mut hash = (symbol ^ 0x811c9dc5).wrapping_mul(0x01000193);
         let mut identity = true;
@@ -6301,6 +6320,10 @@ impl<'a> Checker<'a> {
         let first = slot.prop_start as usize;
         for i in first..first + slot.prop_count as usize {
             let property = self.props[i];
+            if property.decl_node & MAPPED_PROP_NAME != 0 {
+                self.push_union_arm(property.name_start);
+                continue;
+            }
             let name = self.ast.node(property.node_id()).first_child;
             let name = if self.ast.node(name).kind == Kind::ReadonlyKeyword as u16 {
                 self.ast.node(name).next_sibling
@@ -6564,6 +6587,9 @@ impl<'a> Checker<'a> {
             let elem_ty = self.resolve_type_node(elem_node)?;
             self.struct_depth -= 1;
             return Ok(self.get_or_create_array_type(elem_ty));
+        }
+        if k == parser::NODE_MAPPED_TYPE {
+            return self.resolve_mapped_type(id);
         }
         if k == NODE_TYPE_LITERAL {
             let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);

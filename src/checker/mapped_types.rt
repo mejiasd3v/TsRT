@@ -1,0 +1,265 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const MAX_MAPPED_PROPERTIES: usize = 512;
+
+#[derive(Clone, Copy)]
+enum Modifier {
+    Preserve,
+    Add,
+    Remove,
+}
+
+impl Modifier {
+    fn applies(self, source: bool) -> bool {
+        match self {
+            Self::Preserve => source,
+            Self::Add => true,
+            Self::Remove => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MappedValue {
+    Type(u32),
+    Key,
+    Indexed(u32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MappedType {
+    node: u32,
+    keys: u32,
+    key_pos: u32,
+    source: u32,
+    value: MappedValue,
+    readonly: Modifier,
+    optional: Modifier,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn mapped_type(&self, ty: u32) -> Option<MappedType> {
+        let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+        if slot.kind != STRUCT_MAPPED {
+            return None;
+        }
+        Some(self.mapped_types[slot.prop_start as usize])
+    }
+
+    pub(super) fn unresolved_mapped_pos(&self, ty: u32) -> Option<u32> {
+        self.mapped_type(ty).map(|mapped| self.ast.first_token_start(mapped.node))
+    }
+
+    fn mapped_modifier(&self, node: &mut u32, kind: Kind) -> Modifier {
+        if *node == NONE {
+            return Modifier::Preserve;
+        }
+        let token = self.ast.node(*node);
+        let modifier = if token.kind == Kind::MinusToken as u16 {
+            Modifier::Remove
+        } else if token.kind == Kind::PlusToken as u16 || token.kind == kind as u16 {
+            Modifier::Add
+        } else {
+            return Modifier::Preserve;
+        };
+        *node = token.next_sibling;
+        modifier
+    }
+
+    fn mapped_is_key_name(&self, mut ty: u32, key_name: &[u8]) -> bool {
+        while self.ast.node(ty).kind == NODE_PARENTHESIZED_TYPE {
+            ty = self.ast.node(ty).first_child;
+        }
+        if self.ast.node(ty).kind != parser::NODE_TYPE_REFERENCE {
+            return false;
+        }
+        let name = self.ast.node(ty).first_child;
+        self.ast.node(name).kind == Kind::Identifier as u16
+            && self.ast.node(name).next_sibling == NONE
+            && self.node_bytes(name) == key_name
+    }
+
+    fn mapped_mentions_key(&self, value: u32, key_name: &[u8]) -> bool {
+        let mut pending = vec![value];
+        while let Some(node) = pending.pop() {
+            if self.mapped_is_key_name(node, key_name) {
+                return true;
+            }
+            let mut child = self.ast.node(node).first_child;
+            while child != NONE {
+                pending.push(child);
+                child = self.ast.node(child).next_sibling;
+            }
+        }
+        false
+    }
+
+    pub(super) fn resolve_mapped_type(&mut self, node: u32) -> Result<u32, CheckError> {
+        let start = *self.ast.node(node);
+        let pos = self.ast.first_token_start(node);
+        let mut parameter = start.first_child;
+        let readonly = self.mapped_modifier(&mut parameter, Kind::ReadonlyKeyword);
+        let mut value = self.ast.node(parameter).next_sibling;
+        let optional = self.mapped_modifier(&mut value, Kind::QuestionToken);
+        if start.flags & parser::NODE_FLAG_MAPPED_VALUE_TYPE == 0
+            || value == NONE || self.ast.node(value).next_sibling != NONE
+        {
+            return Err(CheckError { pos, reason: "mapped type without a single value annotation" });
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "mapped type nesting depth exceeded" });
+        }
+        let name = self.ast.node(parameter).first_child;
+        let keys_node = self.ast.node(name).next_sibling;
+        let key_name = self.node_bytes(name);
+        let key_pos = self.ast.first_token_start(keys_node);
+        self.struct_depth += 1;
+        let result = (|| {
+            let domain = self.ast.node(keys_node);
+            let (keys, source) = if domain.kind == NODE_TYPE_OPERATOR && domain.flags == Kind::KeyOfKeyword as u16 {
+                let source = self.resolve_type_node(domain.first_child)?;
+                self.check_mapped_source(source, pos)?;
+                (self.keyof_type(source, key_pos, 0)?, source)
+            } else {
+                let keys = self.resolve_type_node(keys_node)?;
+                let source = self.index_type_parts(self.effective_constraint(keys), STRUCT_KEYOF)
+                    .map_or(TY_UNRESOLVED, |(object, _, _)| object);
+                (keys, source)
+            };
+            let value_node = self.ast.node(value);
+            let value = if self.mapped_is_key_name(value, key_name) {
+                MappedValue::Key
+            } else if value_node.kind == NODE_INDEXED_ACCESS_TYPE
+                && self.mapped_is_key_name(self.ast.node(value_node.first_child).next_sibling, key_name)
+                && !self.mapped_mentions_key(value_node.first_child, key_name)
+            {
+                MappedValue::Indexed(self.resolve_type_node(value_node.first_child)?)
+            } else if self.mapped_mentions_key(value, key_name) {
+                return Err(CheckError { pos, reason: "mapped key in a compound value type" });
+            } else {
+                MappedValue::Type(self.resolve_type_node(value)?)
+            };
+            let mapped = MappedType { node, keys, key_pos, source, value, readonly, optional };
+            self.finish_mapped_type(mapped, pos)
+        })();
+        self.struct_depth -= 1;
+        result
+    }
+
+    fn mapped_type_pending(&self, ty: u32) -> bool {
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().any(|&arm| self.mapped_type_pending(arm));
+        }
+        ty >= TY_STRUCT_BASE && matches!(self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind,
+            STRUCT_TYPE_PARAMETER | STRUCT_INDEXED_ACCESS | STRUCT_KEYOF | STRUCT_CONDITIONAL | STRUCT_MAPPED)
+    }
+
+    fn check_mapped_source(&self, source: u32, pos: u32) -> Result<(), CheckError> {
+        if source == TY_UNRESOLVED || source == TY_ERROR || self.mapped_type_pending(source) {
+            return Ok(());
+        }
+        if !self.is_struct_object(source) || self.indexes(source).iter().any(|index| index.node != NONE) {
+            return Err(CheckError { pos, reason: "mapped source requires a finite object type" });
+        }
+        Ok(())
+    }
+
+    pub(super) fn substitute_mapped_type(
+        &mut self, mut mapped: MappedType, start: usize, pos: u32, depth: u32,
+    ) -> Result<u32, CheckError> {
+        mapped.source = self.substitute_type(mapped.source, start, pos, depth + 1)?;
+        self.check_mapped_source(mapped.source, pos)?;
+        mapped.keys = self.substitute_type(mapped.keys, start, pos, depth + 1)?;
+        mapped.value = match mapped.value {
+            MappedValue::Type(value) => MappedValue::Type(self.substitute_type(value, start, pos, depth + 1)?),
+            MappedValue::Indexed(object) => MappedValue::Indexed(self.substitute_type(object, start, pos, depth + 1)?),
+            MappedValue::Key => MappedValue::Key,
+        };
+        self.finish_mapped_type(mapped, pos)
+    }
+
+    fn finish_mapped_type(&mut self, mapped: MappedType, pos: u32) -> Result<u32, CheckError> {
+        if mapped.keys == TY_ERROR || mapped.source == TY_ERROR {
+            return Ok(TY_ERROR);
+        }
+        self.check_mapped_source(mapped.source, pos)?;
+        if self.mapped_type_pending(mapped.keys) || self.mapped_type_pending(mapped.source)
+            || matches!(mapped.value, MappedValue::Indexed(object) if self.mapped_type_pending(object))
+        {
+            let ty = self.alloc_struct_slot(STRUCT_MAPPED, NONE);
+            self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start = self.mapped_types.len() as u32;
+            self.mapped_types.push(mapped);
+            return Ok(ty);
+        }
+        let property_keys = self.property_key_type();
+        if !self.is_assignable(property_keys, mapped.keys) {
+            self.error_at(mapped.key_pos, DIAG_NOT_ASSIGNABLE);
+            return Ok(TY_ERROR);
+        }
+        let range = self.union_range(mapped.keys);
+        let count = if mapped.keys == TY_NEVER { 0 } else { range.map_or(1, |(start, end)| end - start) };
+        if count > MAX_MAPPED_PROPERTIES {
+            return Err(CheckError { pos, reason: "mapped property limit" });
+        }
+        let scratch = self.prop_scratch.len();
+        let built = (|| {
+            for i in 0..count {
+                let key = range.map_or(mapped.keys, |(start, _)| self.type_list[start + i]);
+                let mut storage = [0; 16];
+                let Some(name) = self.mapped_key_name(key, &mut storage) else {
+                    return Err(CheckError { pos, reason: "mapped keys require finite string or nonnegative integer literals" });
+                };
+                let hash = hash_bytes(name);
+                if self.find_prop_in_scratch(scratch, self.prop_scratch.len(), name, hash).is_some() {
+                    return Err(CheckError { pos, reason: "mapped keys with colliding property names" });
+                }
+                let source = if self.is_struct_object(mapped.source) {
+                    self.lookup_object_prop_with_hash(mapped.source, name, hash).map(|(_, prop)| prop)
+                } else {
+                    None
+                };
+                let source_optional = source.is_some_and(ObjectProp::is_optional);
+                let source_readonly = source.is_some_and(ObjectProp::is_readonly);
+                let optional = mapped.optional.applies(source_optional);
+                let readonly = mapped.readonly.applies(source_readonly);
+                let mut value = match mapped.value {
+                    MappedValue::Type(ty) => ty,
+                    MappedValue::Key => key,
+                    MappedValue::Indexed(object) => self.indexed_type_set(object, key, pos, mapped.key_pos, 0)?,
+                };
+                if optional {
+                    value = self.union_of(value, TY_UNDEFINED);
+                } else if source_optional && self.opts.strict_null_checks {
+                    value = self.partition_guard(value, TY_UNDEFINED, false, false).1;
+                }
+                let mut flags = MAPPED_PROP_NAME;
+                if optional { flags |= OPTIONAL_PROP; }
+                if readonly { flags |= READONLY_PROP; }
+                self.prop_scratch.push(ObjectProp {
+                    hash, name_start: key, name_end: 0, ty: value, decl_node: mapped.node | flags,
+                });
+            }
+            let ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+            self.finalize_object_props(ty, scratch);
+            Ok(ty)
+        })();
+        self.prop_scratch.truncate(scratch);
+        built
+    }
+
+    pub(super) fn mapped_key_name<'b>(&self, key: u32, storage: &'b mut [u8; 16]) -> Option<&'b [u8]>
+    where
+        'a: 'b,
+    {
+        if let Some(name) = self.string_literal_bytes(key) {
+            return Some(name);
+        }
+        let number = self.enum_number(key)?;
+        if number < 0 || number as u64 > MAX_SAFE_INTEGER {
+            return None;
+        }
+        Some(decimal_property_name(number as u64, storage))
+    }
+}
