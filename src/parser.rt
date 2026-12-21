@@ -3150,7 +3150,9 @@ impl<'a> Parser<'a> {
                 NODE_FOR_STATEMENT
             }
         };
-        if initializer != NONE && self.nodes[initializer as usize].kind == NODE_VARIABLE_DECLARATION_LIST {
+        if kind != NODE_FOR_OF_STATEMENT && initializer != NONE
+            && self.nodes[initializer as usize].kind == NODE_VARIABLE_DECLARATION_LIST
+        {
             let mut declaration = self.nodes[initializer as usize].first_child;
             while declaration != NONE {
                 let name = self.nodes[self.nodes[declaration as usize].first_child as usize];

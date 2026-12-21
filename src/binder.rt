@@ -1693,10 +1693,6 @@ impl<'a> Binder<'a> {
             let dn = self.ast.node(decl);
             if dn.kind == NODE_VARIABLE_DECLARATION {
                 let dname = self.ast.node(dn.first_child);
-                if statement.is_none() && dname.kind == NODE_ARRAY_BINDING_PATTERN {
-                    decl = dn.next_sibling;
-                    continue;
-                }
                 if matches!(dname.kind, NODE_OBJECT_BINDING_PATTERN | NODE_ARRAY_BINDING_PATTERN) {
                     self.bind_pattern_declaration(decl, dn.first_child, target_scope, includes, excludes, list_flags == NODE_FLAG_CONST);
                     decl = dn.next_sibling;

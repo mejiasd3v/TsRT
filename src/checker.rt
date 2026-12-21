@@ -1667,6 +1667,12 @@ fn boxed_family_of_name(name: &[u8]) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
+enum LoopInitializer {
+    Variable(u32),
+    ArrayBinding(usize),
+}
+
+#[derive(Clone, Copy)]
 enum TupleIndex {
     Position(u32),
     Numeric,
@@ -1952,7 +1958,7 @@ struct Checker<'a> {
     switch_frames: Vec<SwitchFrame>,
     loop_frames: Vec<LoopFrame>,
     label_frames: Vec<LabelFrame>,
-    loop_initializer: Option<(u32, u32)>,
+    loop_initializer: Option<(LoopInitializer, u32)>,
     switch_exits: Vec<FlowFact>,
     flow_floor: usize,
     has_property_flow: bool,
@@ -9388,8 +9394,22 @@ impl<'a> Checker<'a> {
         false
     }
 
+    fn in_loop_initializer(&self, symbol: u32) -> bool {
+        let Some((initializer, fn_id)) = self.loop_initializer else { return false };
+        if fn_id != self.current_fn_id {
+            return false;
+        }
+        match initializer {
+            LoopInitializer::Variable(binding) => symbol == binding,
+            LoopInitializer::ArrayBinding(binding) => {
+                let declaration = self.bound.symbols[symbol as usize].value_decl;
+                self.bound.binding_group_id(declaration) == Some(binding)
+            }
+        }
+    }
+
     fn read_variable_value(&mut self, sym_id: u32, pos: u32, for_call: bool) -> Result<u32, CheckError> {
-        if self.loop_initializer == Some((sym_id, self.current_fn_id)) {
+        if self.in_loop_initializer(sym_id) {
             return Err(CheckError { pos, reason: "loop initializer refers to its own binding" });
         }
         if self.active_binding != NONE && self.sym_types[sym_id as usize] == TY_UNRESOLVED {
@@ -13323,7 +13343,7 @@ impl<'a> Checker<'a> {
         let want = if node.kind == Kind::Identifier as u16 {
             let name = self.node_bytes(lhs);
             if let Some(symbol) = self.bound.resolve(self.bytes, self.current_scope, name) {
-                if self.loop_initializer == Some((symbol, self.current_fn_id)) {
+                if self.in_loop_initializer(symbol) {
                     return Err(CheckError { pos, reason: "loop initializer refers to its own binding" });
                 }
                 let sym = &self.bound.symbols[symbol as usize];
@@ -14741,7 +14761,7 @@ impl<'a> Checker<'a> {
             }
             let saved_initializer = self.loop_initializer;
             if statement.is_none() && init_id != NONE {
-                self.loop_initializer = Some((sym_id, self.current_fn_id));
+                self.loop_initializer = Some((LoopInitializer::Variable(sym_id), self.current_fn_id));
             }
             if is_first_decl && self.sym_types[sym_id as usize] == TY_UNRESOLVED {
                 if is_const && init_id == NONE {
@@ -15607,6 +15627,7 @@ impl<'a> Checker<'a> {
         let declaration = if list == NONE { NONE } else { self.ast.node(list).first_child };
         let mut symbol = NONE;
         let mut annotation = NONE;
+        let mut pattern = None;
         if declaration != NONE {
             let (name, ann, initializer) = split_var_decl(self.ast, declaration);
             let name_pos = self.ast.first_token_start(name);
@@ -15619,11 +15640,22 @@ impl<'a> Checker<'a> {
             if self.ast.node(list).flags == parser::NODE_FLAG_VAR && self.active_loop() {
                 return Err(CheckError { pos: name_pos, reason: "var declaration in a repeated loop body" });
             }
-            symbol = self.bound.decl_symbols[declaration as usize];
-            if symbol == NONE || self.bound.symbols[symbol as usize].decl_count != 1
-                || self.sym_types[symbol as usize] != TY_UNRESOLVED
-            {
-                return Err(CheckError { pos: name_pos, reason: "merged or forward-referenced iteration declaration" });
+            if self.ast.node(name).kind == parser::NODE_ARRAY_BINDING_PATTERN {
+                if in_loop || self.ast.node(list).flags == parser::NODE_FLAG_VAR {
+                    return Err(CheckError { pos: name_pos, reason: "array iteration binding requires for-of with let or const" });
+                }
+                let group = self.bound.binding_group_id(declaration).unwrap();
+                if self.binding_states[group] != 0 {
+                    return Err(CheckError { pos: name_pos, reason: "forward-referenced iteration binding" });
+                }
+                pattern = Some((name, group));
+            } else {
+                symbol = self.bound.decl_symbols[declaration as usize];
+                if symbol == NONE || self.bound.symbols[symbol as usize].decl_count != 1
+                    || self.sym_types[symbol as usize] != TY_UNRESOLVED
+                {
+                    return Err(CheckError { pos: name_pos, reason: "merged or forward-referenced iteration declaration" });
+                }
             }
             if ann != NONE {
                 self.error_at(name_pos, if in_loop { DIAG_FOR_IN_ANNOTATION } else { DIAG_FOR_OF_ANNOTATION });
@@ -15631,11 +15663,14 @@ impl<'a> Checker<'a> {
             }
         }
         let saved = self.loop_initializer;
-        if symbol != NONE {
-            self.loop_initializer = Some((symbol, self.current_fn_id));
+        if let Some((_, group)) = pattern {
+            self.loop_initializer = Some((LoopInitializer::ArrayBinding(group), self.current_fn_id));
+        } else if symbol != NONE {
+            self.loop_initializer = Some((LoopInitializer::Variable(symbol), self.current_fn_id));
         }
-        let source = self.check_expr(rhs)?;
+        let source = self.check_expr(rhs);
         self.loop_initializer = saved;
+        let source = source?;
         let rhs_pos = self.ast.first_token_start(rhs);
         let rhs_flow = self.flow_facts.len();
         let inner_source = self.ast.node(unwrap_parens(self.ast, rhs));
@@ -15657,7 +15692,15 @@ impl<'a> Checker<'a> {
         } else {
             self.iteration_element(source, rhs_pos, false)?
         };
-        if symbol != NONE {
+        if let Some((name, group)) = pattern {
+            let active = self.active_binding;
+            self.active_binding = group as u32;
+            let source = if annotation == NONE { actual } else { annotation };
+            let result = self.check_array_binding(name, source, annotation != NONE, TY_UNRESOLVED);
+            self.active_binding = active;
+            result?;
+            self.binding_states[group] = PARAM_DEFAULT_READY;
+        } else if symbol != NONE {
             let ty = if annotation == NONE { actual } else { annotation };
             self.sym_types[symbol as usize] = ty;
             self.sym_flags_ext[symbol as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
