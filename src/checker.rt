@@ -2568,7 +2568,13 @@ impl<'a> Checker<'a> {
                 return None;
             }
             let key = self.flow_key(id)?;
-            let ty = self.guard_value_type(key, self.ast.first_token_start(id))?;
+            let pos = self.ast.first_token_start(id);
+            let ty = self.guard_value_type(key, pos)?;
+            if ty == TY_BOOLEAN && key.property != NONE && self.flow_fact_index(key, self.flow_floor) == NONE {
+                if let Some(guard) = self.boolean_discriminant_guard(key, pos) {
+                    return Some(Ok(guard));
+                }
+            }
             let (start, end) = self.union_range(ty)?;
             let scratch = self.union_scratch.len();
             for i in start..end {
@@ -2610,6 +2616,25 @@ impl<'a> Checker<'a> {
                 guard
             }
         }))
+    }
+
+    fn boolean_discriminant_guard(&mut self, key: FlowKey, pos: u32) -> Option<Guard> {
+        let root = FlowKey { property: NONE, ..key };
+        let ty = self.guard_value_type(root, pos)?;
+        let (start, end) = self.union_range(ty)?;
+        let name = self.flow_property_name(key.property);
+        let hash = hash_bytes(name);
+        let mut when_true = TY_NEVER;
+        let mut when_false = TY_NEVER;
+        for i in start..end {
+            let arm = self.type_list[i];
+            match self.lookup_prop_on_type(arm, name, hash)? {
+                (TY_TRUE, false) => when_true = self.union_of(when_true, arm),
+                (TY_FALSE, false) => when_false = self.union_of(when_false, arm),
+                _ => return None,
+            }
+        }
+        Some(Guard { key: root, when_true, when_false, predicate: false })
     }
 
     fn combine_predicate_conditions(
