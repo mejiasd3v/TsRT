@@ -8,6 +8,28 @@ pub(super) const DIAG_READONLY_TO_MUTABLE: u32 = 4104;
 const DIAG_READONLY_OPERAND: u32 = 1354;
 
 impl<'a> Checker<'a> {
+    // A project resolves Array<T> and ReadonlyArray<T> to their library
+    // interfaces. Do not treat arbitrary numeric indexers as iterables.
+    pub(super) fn library_array_element(&self, ty: u32) -> Option<u32> {
+        let end = self.opts.default_library_end;
+        if end == 0 || !self.is_struct_object(ty) {
+            return None;
+        }
+        let owner = self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id;
+        let symbol = self.bound.symbols.get(owner as usize)?;
+        if symbol.scope_id != 0 || symbol.flags & SYMBOL_INTERFACE == 0 || symbol.name_start >= end
+            || !matches!(&self.bytes[symbol.name_start as usize..symbol.name_end as usize], b"Array" | b"ReadonlyArray")
+        {
+            return None;
+        }
+        // A user augmentation can add members an array literal must satisfy.
+        if symbol.extra_tail != NONE && self.ast.node(self.bound.extra_decls[symbol.extra_tail as usize].node_id).pos >= end {
+            return None;
+        }
+        let index = self.indexes(ty)[NUMBER_INDEX];
+        (index.node != NONE).then_some(index.ty)
+    }
+
     pub(super) fn resolve_readonly_operator(&mut self, operand: u32, pos: u32) -> Result<u32, CheckError> {
         if self.struct_depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "readonly type nesting depth exceeded" });

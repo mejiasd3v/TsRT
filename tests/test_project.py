@@ -82,6 +82,13 @@ interface ReadonlyArray<T> {
     }))
     for source, status in (
         ("""\
+declare const first: ReadonlyArray<string>;
+const second: ReadonlyArray<string> = ["get", "set"];
+const both: ReadonlyArray<string> = [...first, ...second];
+const wrong: ReadonlyArray<number> = [...first, ...second];
+const badIndex: number = both[1];
+""", 2),
+        ("""\
 declare const array: number[];
 declare const readArray: readonly number[];
 const found: number = array[iterate]();

@@ -12,7 +12,11 @@ An `as` or angle-bracket assertion can report a false TS2352 when a nested objec
 
 An intersection can refine an object or array with one fixed tuple. Explicit positions and `length` retain their declared types. Other numeric reads use the combined index signatures. Distinct tuples of equal length and multiple array constituents remain unsupported. The checker also handles equivalent inherited callbacks and forward function references in selected `typeof` annotations.
 
-Both builds passed 199 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Compiler completes function signature collection and reaches a logical operator union at `performance.ts:5:65`. Compiler-Unions reaches recursive generic specialization at `types.ts:1513:54`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+A union in an interface member can refer to a later interface that specializes a generic base while the checker is still resolving that base's constraint. The checker defers the derived symbol and checks its actual inherited members and type arguments when the declarations are available. This covers a bare, non-generic derived interface with a direct generic base.
+
+The checker also supports selected optional callback guards and defaults, string guards with boolean or numeric results, and string-only constant template substitutions up to 1 MiB. A project can spread the default library's unaugmented `Array<T>` and `ReadonlyArray<T>` values. User-defined iterators and general template literal types remain unsupported. Diagnostics after reassigning a narrowed callback can differ from TypeScript. Comparing a constant string or template with a different literal can miss TS2367.
+
+Both builds passed 201 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Compiler stops at an assignment across a try block in `sys.ts:132:15`. Compiler-Unions stops at a computed write in a loop in `sys.ts:238:25`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

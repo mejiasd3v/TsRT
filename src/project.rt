@@ -420,6 +420,7 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
         let ast = parse_file(file, cwd, false)?;
         program.append(file, &ast)?;
     }
+    options.default_library_end = program.source.len() as u32;
     for (index, file) in inputs.sources.iter().enumerate() {
         program.append(file, &parsed[index])?;
     }

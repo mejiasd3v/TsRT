@@ -370,6 +370,7 @@ const UNDEFINED_VALUE_NAME: &[u8] = b"undefined";
 #[derive(Clone, Copy)]
 pub struct CheckOptions {
     pub target_year: u16,
+    pub default_library_end: u32,
     pub implicit_string_index: bool,
     pub use_unknown_in_catch_variables: bool,
     pub strict_null_checks: bool,
@@ -390,6 +391,7 @@ impl CheckOptions {
     pub fn compiler() -> CheckOptions {
         CheckOptions {
             target_year: 2026,
+            default_library_end: 0,
             implicit_string_index: true,
             use_unknown_in_catch_variables: true,
             strict_null_checks: true,
@@ -410,6 +412,7 @@ impl CheckOptions {
     pub fn check_cli() -> CheckOptions {
         CheckOptions {
             target_year: 2026,
+            default_library_end: 0,
             implicit_string_index: true,
             use_unknown_in_catch_variables: true,
             strict_null_checks: true,
@@ -1925,6 +1928,7 @@ struct Checker<'a> {
     has_string_mappings: bool,
     has_no_infer: bool,
     generated_strings: Vec<String>,
+    template_literals: Vec<(u32, u32)>,
     box_symbols: [u32; 4],
     has_box_augmentations: bool,
     lib_signatures: [u32; LIB_SIGNATURE_COUNT],
@@ -2078,6 +2082,7 @@ impl<'a> Checker<'a> {
             has_string_mappings: false,
             has_no_infer: false,
             generated_strings: Vec::new(),
+            template_literals: Vec::new(),
             box_symbols: [NONE; 4],
             has_box_augmentations: false,
             lib_signatures: [TY_UNRESOLVED; LIB_SIGNATURE_COUNT],
@@ -2615,15 +2620,15 @@ impl<'a> Checker<'a> {
             let scratch = self.union_scratch.len();
             for i in start..end {
                 let arm = self.type_list[i];
-                if !matches!(arm, TY_NULL | TY_UNDEFINED | TY_VOID | TY_FALSE) {
-                    self.push_union_arm(arm);
+                if arm != TY_VOID && !self.is_definitely_falsy(arm) {
+                    self.push_union_arm(if arm == TY_BOOLEAN { TY_TRUE } else { arm });
                 }
             }
             let when_true = self.finish_union(scratch);
             for i in start..end {
                 let arm = self.type_list[i];
                 if !matches!(arm, TY_TRUE | TY_SYMBOL) {
-                    self.push_union_arm(arm);
+                    self.push_union_arm(if arm == TY_BOOLEAN { TY_FALSE } else { arm });
                 }
             }
             let when_false = self.finish_union(scratch);
@@ -3140,6 +3145,9 @@ impl<'a> Checker<'a> {
         }
         let id = self.literal_origin(expr);
         let kind = self.ast.node(id).kind;
+        if kind == NODE_TEMPLATE_EXPRESSION || kind == Kind::Identifier as u16 && got == TY_STRING {
+            return Ok(self.template_literal(id).unwrap_or(got));
+        }
         if enum_literal && (kind == Kind::NumericLiteral as u16 || kind == NODE_PREFIX_UNARY_EXPRESSION) {
             if let Some(value) = self.try_enum_integer(id) {
                 return Ok(self.intern_enum_number(value));
@@ -3154,19 +3162,23 @@ impl<'a> Checker<'a> {
         Ok(got)
     }
 
+    fn unannotated_const_initializer(&self, symbol: u32) -> Option<u32> {
+        if self.sym_flags_ext[symbol as usize] & EXT_IS_CONST == 0 {
+            return None;
+        }
+        let decl = self.bound.symbols[symbol as usize].value_decl;
+        if decl == NONE || self.ast.node(decl).kind != NODE_VARIABLE_DECLARATION {
+            return None;
+        }
+        let (_, ann, init) = split_var_decl(self.ast, decl);
+        (ann == NONE && init != NONE).then(|| unwrap_non_null(self.ast, init))
+    }
+
     fn literal_origin(&self, expr: u32) -> u32 {
-        let mut id = unwrap_non_null(self.ast, expr);
+        let id = unwrap_non_null(self.ast, expr);
         if self.ast.node(id).kind == Kind::Identifier as u16 && self.current_scope != NONE {
             if let Some(sym) = self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(id)) {
-                if (self.sym_flags_ext[sym as usize] & EXT_IS_CONST) != 0 {
-                    let decl = self.bound.symbols[sym as usize].value_decl;
-                    if self.ast.node(decl).kind == NODE_VARIABLE_DECLARATION {
-                        let (_, ann, init) = split_var_decl(self.ast, decl);
-                        if ann == NONE && init != NONE {
-                            id = unwrap_non_null(self.ast, init);
-                        }
-                    }
-                }
+                return self.unannotated_const_initializer(sym).unwrap_or(id);
             }
         }
         id
@@ -5010,7 +5022,7 @@ impl<'a> Checker<'a> {
                 _ => return None,
             },
             BOX_STRING => match name {
-                b"toString" | b"valueOf" => LibSignature::StringValue,
+                b"toString" | b"valueOf" | b"toUpperCase" | b"toLowerCase" => LibSignature::StringValue,
                 b"charAt" => LibSignature::StringAtNumber,
                 b"charCodeAt" => LibSignature::NumberAtNumber,
                 b"codePointAt" => LibSignature::MaybeNumberAtNumber,
@@ -5747,7 +5759,7 @@ impl<'a> Checker<'a> {
                 return false;
             }
             let names: &[&[u8]] = match family {
-                BOX_STRING => &[b"length", b"valueOf", b"charAt", b"charCodeAt", b"codePointAt", b"at"],
+                BOX_STRING => &[b"length", b"valueOf", b"toUpperCase", b"toLowerCase", b"charAt", b"charCodeAt", b"codePointAt", b"at"],
                 BOX_NUMBER => &[b"toString", b"valueOf", b"toFixed", b"toExponential", b"toPrecision"],
                 BOX_BOOLEAN => &[b"valueOf"],
                 _ => &[],
@@ -7594,13 +7606,14 @@ impl<'a> Checker<'a> {
                 && self.is_recursive_member_union(id);
             let mut arm = n.first_child;
             while arm != NONE {
-                let alias = if allow_recursive_arms {
+                let deferred = if allow_recursive_arms {
                     self.recursive_member_alias(arm, self.interface_alias_floor)
+                        .or_else(|| self.member_with_pending_base(arm))
                 } else {
                     None
                 };
-                let ty = if let Some(alias) = alias {
-                    self.deferred_property_alias(alias, 0)
+                let ty = if let Some(symbol) = deferred {
+                    self.deferred_property_alias(symbol, 0)
                 } else {
                     self.resolve_type_node(arm)?
                 };
@@ -7999,9 +8012,37 @@ impl<'a> Checker<'a> {
         self.recursive_member_alias(id, self.resolving_types.len())
     }
 
-    // A bare, non-generic alias can be stored by symbol. Its declaration
-    // supplies the eventual type without capturing any local type arguments.
-    fn member_alias(&self, id: u32) -> Option<(u32, u32)> {
+    // A member union can close a cycle through another specialization
+    // of the generic base whose constraint is currently being resolved.
+    // Keep the derived symbol lazy, never copy the unfinished base's members.
+    fn member_with_pending_base(&self, arm: u32) -> Option<u32> {
+        let symbol = self.bare_member_symbol(arm)?;
+        let info = &self.bound.symbols[symbol as usize];
+        if info.flags & SYMBOL_INTERFACE == 0 || info.type_decl == NONE
+            || self.type_sym_types[symbol as usize] != TY_UNRESOLVED
+        {
+            return None;
+        }
+        let name = declaration_head(self.ast, info.type_decl);
+        let clause = self.ast.node(name).next_sibling;
+        if clause == NONE || self.ast.node(clause).kind != NODE_HERITAGE_CLAUSE {
+            return None;
+        }
+        let reference = self.ast.node(clause).first_child;
+        if reference == NONE { return None; }
+        let id = self.validate_heritage_base(reference).ok()?;
+        if self.ast.node(id).kind != Kind::Identifier as u16 || self.ast.node(id).next_sibling == NONE {
+            return None;
+        }
+        let scope = self.type_declaration_scope(info.type_decl, info.scope_id);
+        let base = self.bound.resolve_type(self.bytes, scope, self.node_bytes(id))?;
+        (self.bound.symbols[base as usize].flags & SYMBOL_INTERFACE != 0
+            && self.sym_flags_ext[base as usize] & EXT_IFACE_FINALIZED == 0
+            && self.is_struct_object(self.type_sym_types[base as usize])
+            && self.find_iface_in_resolving_bases(base).is_none()).then_some(symbol)
+    }
+
+    fn bare_member_symbol(&self, id: u32) -> Option<u32> {
         if id == NONE {
             return None;
         }
@@ -8013,7 +8054,13 @@ impl<'a> Checker<'a> {
         if name.kind != Kind::Identifier as u16 || name.next_sibling != NONE {
             return None;
         }
-        let alias = self.member_annotation_symbol(annotation.first_child)?;
+        self.member_annotation_symbol(annotation.first_child)
+    }
+
+    // A bare, non-generic alias can be stored by symbol. Its declaration
+    // supplies the eventual type without capturing any local type arguments.
+    fn member_alias(&self, id: u32) -> Option<(u32, u32)> {
+        let alias = self.bare_member_symbol(id)?;
         let info = &self.bound.symbols[alias as usize];
         if info.flags & SYMBOL_TYPE_ALIAS == 0 {
             return None;
@@ -11212,7 +11259,7 @@ impl<'a> Checker<'a> {
                             break;
                         }
                     } else {
-                        let arg_ty = self.check_expr(arg_id)?;
+                        let arg_ty = self.check_expr_with_context(arg_id, want)?;
                         let arg_ty = self.contextual_literal(arg_id, arg_ty, want)?;
                         if !self.is_assignable(want, arg_ty) {
                             self.check_assignable(arg_pos, want, arg_ty, DIAG_ARG_NOT_ASSIGNABLE);
@@ -13295,6 +13342,11 @@ impl<'a> Checker<'a> {
             return self.check_tuple_literal(inner_id, target, diag_pos, fallback_code);
         }
         if ik == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_object(target) {
+            if let Some(element) = self.library_array_element(target) {
+                let array = self.get_or_create_array_type(element);
+                self.check_array_literal_against(inner_id, array, diag_pos, fallback_code)?;
+                return Ok(target);
+            }
             let indexes = self.indexes(target);
             if indexes[NUMBER_INDEX].node != NONE {
                 let before = self.diagnostics.len();
@@ -13361,7 +13413,7 @@ impl<'a> Checker<'a> {
             NODE_NEW_EXPRESSION => self.check_new(inner_id, target)?,
             NODE_CONDITIONAL_EXPRESSION => self.check_conditional_expression(inner_id, target)?,
             NODE_NON_NULL_EXPRESSION => self.check_non_null_expression(inner_id, target)?,
-            _ => self.check_expr(expr_id)?,
+            _ => self.check_expr_with_context(expr_id, target)?,
         };
         let got = self.contextual_literal(expr_id, got, target)?;
         self.check_assignable(diag_pos, target, got, fallback_code);
@@ -14909,11 +14961,20 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn check_template_expression(&mut self, id: u32) -> Result<u32, CheckError> {
+    // As with quoted strings, ordinary inference uses string. Recover the
+    // exact value for a literal context without rechecking substitutions.
+    fn template_literal(&self, id: u32) -> Option<u32> {
+        self.template_literals.iter().rev().find(|&&(node, _)| node == id).map(|&(_, ty)| ty)
+    }
+
+    fn check_template_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
         let head = self.ast.node(id).first_child;
         self.validate_template_fragment(head)?;
         let mut span = self.ast.node(head).next_sibling;
         let mut constant = true;
+        let mut bytes = Vec::new();
+        let mut fragment = head;
+        let mut exact = true;
         while span != NONE {
             let expression = self.ast.node(span).first_child;
             let tail = self.ast.node(expression).next_sibling;
@@ -14924,15 +14985,54 @@ impl<'a> Checker<'a> {
             }
             let literal = self.literal_origin(expression);
             let kind = self.ast.node(literal).kind;
-            constant &= is_string_literal_expression(kind) || self.numeric_literal_number(literal).is_some()
-                || matches!(ty, TY_NULL | TY_UNDEFINED) || self.literal_base(ty) != ty
+            let nested = if kind == NODE_TEMPLATE_EXPRESSION || kind == Kind::Identifier as u16 {
+                self.template_literal(literal)
+            } else {
+                None
+            };
+            // A parameter typed "a" is not a constant expression. Its type
+            // contributes to a literal result only in a literal context.
+            let base = self.literal_base(ty);
+            constant &= nested.is_some() || is_string_literal_expression(kind) || self.numeric_literal_number(literal).is_some()
+                || matches!(ty, TY_NULL | TY_UNDEFINED) || base != ty && (base != TY_STRING || self.has_literal_arm(context, TY_STRING))
                 || self.enum_member_type(ty).is_some()
                 || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16;
             self.validate_template_fragment(tail)?;
+            if constant && exact {
+                let part = self.node_bytes(fragment);
+                let value = if is_string_literal_expression(kind) {
+                    self.intern_literal(literal)?
+                } else {
+                    nested.unwrap_or(ty)
+                };
+                if let Some(text) = self.string_literal_bytes(value).or_else(|| self.generated_string_bytes(value)) {
+                    // A chain of templates can double the expanded text at each declaration.
+                    if bytes.len() + part.len() - 3 + text.len() > 1 << 20 {
+                        return Err(CheckError { pos: self.ast.node(id).data, reason: "constant template size limit" });
+                    }
+                    // Skip the opening backtick or brace and the trailing `${`.
+                    bytes.extend_from_slice(&part[1..part.len() - 2]);
+                    bytes.extend_from_slice(text);
+                } else {
+                    exact = false;
+                }
+            }
+            fragment = tail;
             span = self.ast.node(span).next_sibling;
         }
         if constant {
-            return Err(CheckError { pos: self.ast.node(id).data, reason: "constant template interpolation type" });
+            let unsupported = CheckError { pos: self.ast.node(id).data, reason: "constant template interpolation type" };
+            if !exact {
+                return Err(unsupported);
+            }
+            let tail = self.node_bytes(fragment);
+            if bytes.len() + tail.len() - 2 > 1 << 20 {
+                return Err(CheckError { pos: self.ast.node(id).data, reason: "constant template size limit" });
+            }
+            bytes.extend_from_slice(&tail[1..tail.len() - 1]);
+            let value = String::from_utf8(bytes).map_err(|_| unsupported)?;
+            let literal = self.intern_generated_string(value);
+            self.template_literals.push((id, literal));
         }
         Ok(TY_STRING)
     }
@@ -14994,6 +15094,10 @@ impl<'a> Checker<'a> {
     }
 
     fn check_expr(&mut self, id: u32) -> Result<u32, CheckError> {
+        self.check_expr_with_context(id, TY_UNRESOLVED)
+    }
+
+    fn check_expr_with_context(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
         let n = *self.ast.node(id);
         let k = n.kind;
         if k == Kind::ThisKeyword as u16 {
@@ -15078,8 +15182,19 @@ impl<'a> Checker<'a> {
             let and = op_kind == Kind::AmpersandAmpersandToken as u16;
             let or = op_kind == Kind::BarBarToken as u16;
             let left_guard = if and || or { self.condition_guard(left_id)? } else { None };
-            self.apply_guard(left_guard, and);
-            let right = self.check_expr(right_id)?;
+            self.apply_condition_guard(left_id, left_guard, and);
+            let fallback = if or && is_callable_expression(self.ast.node(unwrap_parens(self.ast, right_id)).kind) {
+                let primary = self.nullable_callable_context(left);
+                self.callable_type(primary).map(|_| primary)
+            } else {
+                None
+            };
+            let right = if let Some(primary) = fallback {
+                let expected = if context == TY_UNRESOLVED { primary } else { context };
+                self.check_callable_expression(unwrap_parens(self.ast, right_id), expected)?
+            } else {
+                self.check_expr(right_id)?
+            };
             if (and || or) && !self.predicate_arguments.is_empty() {
                 let compound = match self.condition_guard(right_id) {
                     Ok(right_guard) if left_guard.is_some_and(|g| g.predicate) || right_guard.is_some_and(|g| g.predicate) => {
@@ -15121,6 +15236,9 @@ impl<'a> Checker<'a> {
                     self.error_at(left_pos, DIAG_COMPARISON_UNINTENTIONAL);
                 }
                 return Ok(TY_BOOLEAN);
+            }
+            if let Some(primary) = fallback {
+                return Ok(if left == primary { primary } else { self.join_inferred(primary, right) });
             }
             if let Some(result) = structural_and {
                 return Ok(result.ty);
@@ -15200,7 +15318,7 @@ impl<'a> Checker<'a> {
             return Ok(TY_STRING);
         }
         if k == NODE_TEMPLATE_EXPRESSION {
-            return self.check_template_expression(id);
+            return self.check_template_expression(id, context);
         }
         if k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16 {
             return Ok(TY_BOOLEAN);
@@ -15239,7 +15357,7 @@ impl<'a> Checker<'a> {
             {
                 let name = self.node_bytes(operand);
                 if let Some(sym) = self.bound.resolve(self.bytes, self.current_scope, name) {
-                    if (self.bound.symbols[sym as usize].flags & SYMBOL_FUNCTION) != 0 {
+                    if (self.bound.symbols[sym as usize].flags & (SYMBOL_FUNCTION | SYMBOL_VALUE_MODULE)) != 0 {
                         return Ok(self.typeof_result());
                     }
                 }
@@ -15248,7 +15366,7 @@ impl<'a> Checker<'a> {
             return Ok(self.typeof_result());
         }
         if k == NODE_PARENTHESIZED_EXPRESSION {
-            return self.check_expr(n.first_child);
+            return self.check_expr_with_context(n.first_child, context);
         }
         if k == NODE_OBJECT_LITERAL_EXPRESSION {
             return self.check_object_literal(id, TY_UNRESOLVED);
@@ -15754,6 +15872,14 @@ impl<'a> Checker<'a> {
 
     fn check_inferred_initializer(&mut self, id: u32, pos: u32, symbol: u32, in_order: bool) -> Result<u32, CheckError> {
         let ty = self.check_initializer_expression(id, pos)?;
+        if ty == TY_STRING && !self.template_literals.is_empty() && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0 {
+            let source = unwrap_non_null(self.ast, id);
+            if self.ast.node(source).kind == Kind::Identifier as u16 {
+                if let Some(literal) = self.template_literal(self.literal_origin(source)) {
+                    self.template_literals.push((source, literal));
+                }
+            }
+        }
         let ty = self.inferred_unique_symbol(id, symbol, ty);
         if self.opts.strict_null_checks || !self.needs_widening(ty) {
             return Ok(ty);
@@ -16168,7 +16294,7 @@ impl<'a> Checker<'a> {
         let guard = self.condition_guard(cond)?;
         let was_reachable = self.reachable;
         self.reachable = was_reachable && cond_kind != Kind::FalseKeyword as u16;
-        self.apply_guard(guard, true);
+        self.apply_condition_guard(cond, guard, true);
         let yes = self.check_conditional_value(then, context)?;
         let then_reaches = self.reachable;
         if then_reaches {
@@ -16204,7 +16330,7 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos: self.ast.first_token_start(id), reason: "contextual tuple conditional" });
             }
             kind if is_callable_expression(kind) => self.check_callable_expression(inner, context)?,
-            _ => self.check_expr(id)?,
+            _ => self.check_expr_with_context(id, context)?,
         };
         self.contextual_literal(id, ty, context)
     }
@@ -16250,7 +16376,7 @@ impl<'a> Checker<'a> {
         let guard = self.condition_guard(cond)?;
         let was_reachable = self.reachable;
         self.reachable = was_reachable && cond_kind != Kind::FalseKeyword as u16;
-        self.apply_guard(guard, true);
+        self.apply_condition_guard(cond, guard, true);
         self.check_statement(then)?;
         let then_reaches = self.reachable;
         if then_reaches {
@@ -16731,6 +16857,9 @@ impl<'a> Checker<'a> {
         if let Some(ty) = self.read_array_element(ty) {
             return Ok(ty);
         }
+        if let Some(element) = self.library_array_element(ty) {
+            return Ok(element);
+        }
         if self.is_struct_object(ty) || ty >= TY_STRUCT_BASE && self.literal_base(ty) == ty {
             return Err(CheckError { pos, reason: "custom iterable protocol" });
         }
@@ -16905,7 +17034,7 @@ impl<'a> Checker<'a> {
         if condition != NONE && !is_do {
             condition_kind = self.check_condition(condition)?;
             guard = self.condition_guard(condition)?;
-            self.apply_guard(guard, true);
+            self.apply_condition_guard(condition, guard, true);
             self.reachable = was_reachable && condition_kind != Kind::FalseKeyword as u16;
         }
         self.check_statement(body)?;
@@ -16916,7 +17045,7 @@ impl<'a> Checker<'a> {
         self.rewind_flow(start);
         self.reachable = reaches_back_edge;
         if increment != NONE {
-            self.apply_guard(guard, true);
+            self.apply_condition_guard(condition, guard, true);
             self.check_expr(increment)?;
         }
         if is_do {

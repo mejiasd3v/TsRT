@@ -9,6 +9,36 @@ pub(super) struct StructuralAnd {
 }
 
 impl<'a> Checker<'a> {
+    // In a guard such as `clock && clock.now`, narrowing the receiver alone
+    // still leaves an optional method. Read its type under the receiver fact.
+    pub(super) fn apply_condition_guard(&mut self, expr: u32, guard: Option<Guard>, positive: bool) {
+        self.apply_guard(guard, positive);
+        let Some(root) = guard else { return; };
+        if !positive || root.key.property != NONE {
+            return;
+        }
+        let node = self.ast.node(unwrap_parens(self.ast, expr));
+        if node.kind != NODE_BINARY_EXPRESSION {
+            return;
+        }
+        let op = self.ast.node(self.ast.node(node.first_child).next_sibling);
+        if op.kind != Kind::AmpersandAmpersandToken as u16 {
+            return;
+        }
+        let right = unwrap_parens(self.ast, op.next_sibling);
+        let access = *self.ast.node(right);
+        if !matches!(access.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION) {
+            return;
+        }
+        if let Some(Ok(method)) = self.value_condition_guard(right, access) {
+            if method.key.symbol == root.key.symbol && method.key.property != NONE
+                && self.callable_type(method.when_true).is_some()
+            {
+                self.apply_guard(Some(method), true);
+            }
+        }
+    }
+
     pub(super) fn check_structural_and(
         &mut self, left_id: u32, left: u32, right_id: u32, right: u32,
     ) -> Result<Option<StructuralAnd>, CheckError> {
@@ -20,6 +50,8 @@ impl<'a> Checker<'a> {
             _ => left,
         };
         let mut object = false;
+        let mut string = false;
+        let mut empty_string = false;
         let mut truthy = false;
         let mut falsy = 0u32;
         let range = self.union_range(left);
@@ -29,6 +61,20 @@ impl<'a> Checker<'a> {
             if self.is_logical_object(arm) {
                 object = true;
                 truthy = true;
+            } else if arm == TY_STRING && matches!(right, TY_BOOLEAN | TY_NUMBER) {
+                string = true;
+                let origin = self.literal_origin(left_node);
+                if is_string_literal_expression(self.ast.node(origin).kind) {
+                    let empty = self.node_bytes(origin).len() == 2;
+                    if origin == left_node {
+                        self.error_at(self.ast.first_token_start(origin), if empty { DIAG_ALWAYS_FALSY } else { DIAG_ALWAYS_TRUTHY });
+                    }
+                    empty_string = empty;
+                    truthy |= !empty;
+                } else {
+                    empty_string = true;
+                    truthy = true;
+                }
             } else if arm == TY_BOOLEAN {
                 truthy = true;
                 falsy |= 1 << TY_FALSE;
@@ -40,11 +86,12 @@ impl<'a> Checker<'a> {
                 return Ok(None);
             }
         }
-        let right_object = self.is_logical_object(right)
+        let object_or_callback = |ty| self.is_logical_object(ty) || self.callable_type(ty).is_some();
+        let right_object = object_or_callback(right)
             || self.union_range(right).is_some_and(|(start, end)| {
-                self.type_list[start..end].iter().any(|&arm| self.is_logical_object(arm))
+                self.type_list[start..end].iter().any(|&arm| object_or_callback(arm))
             });
-        if !object && !right_object {
+        if !object && !right_object && !string {
             return Ok(None);
         }
         let pos = self.ast.first_token_start(left_node);
@@ -74,8 +121,12 @@ impl<'a> Checker<'a> {
                 self.push_union_arm(ty);
             }
         }
+        if empty_string {
+            let empty = self.intern_string_range(pos, pos);
+            self.push_union_arm(empty);
+        }
         let ty = self.finish_union(scratch);
-        let evaluation = if !truthy { Some(false) } else if falsy == 0 { Some(true) } else { None };
+        let evaluation = if !truthy { Some(false) } else if falsy == 0 && !empty_string { Some(true) } else { None };
         Ok(Some(StructuralAnd { ty, evaluation }))
     }
 

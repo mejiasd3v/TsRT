@@ -113,7 +113,13 @@ impl<'a> Checker<'a> {
             {
                 return Err(CheckError { pos, reason: "type query of an unresolved binding" });
             }
-            return self.resolve_variable_symbol(symbol);
+            let resolved = self.resolve_variable_symbol(symbol)?;
+            if resolved == TY_STRING {
+                if let Some(init) = self.unannotated_const_initializer(symbol) {
+                    return Ok(self.template_literal(init).unwrap_or(resolved));
+                }
+            }
+            return Ok(resolved);
         }
         Err(CheckError { pos, reason: "type query of a namespace or enum" })
     }
