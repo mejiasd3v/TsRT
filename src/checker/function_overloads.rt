@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const DIAG_OVERLOAD_EXPORT_VISIBILITY: u32 = 2383;
+const DIAG_OVERLOAD_AMBIENT_VISIBILITY: u32 = 2384;
+const DIAG_WRONG_IMPLEMENTATION_NAME: u32 = 2389;
+const DIAG_MISSING_IMPLEMENTATION: u32 = 2391;
+const DIAG_INCOMPATIBLE_IMPLEMENTATION: u32 = 2394;
+pub(super) const DIAG_OVERLOAD_PARAMETER_INITIALIZER: u32 = 2371;
+
+#[derive(Default)]
+pub(super) struct FunctionOverloads {
+    by_symbol: Vec<u32>,
+    groups: Vec<FunctionOverloadGroup>,
+    files: Option<Vec<u32>>,
+}
+
+struct FunctionOverloadGroup {
+    declarations: Vec<usize>,
+    callable: u32,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn has_function_signature_declaration(&self, symbol: u32) -> bool {
+        let binding = &self.bound.symbols[symbol as usize];
+        let mut declaration = binding.first_decl;
+        let mut link = binding.extra_head;
+        while declaration != NONE {
+            let node = self.ast.node(declaration);
+            if node.kind == NODE_FUNCTION_DECLARATION
+                && (ambient_declaration(self.ast, declaration) || node.flags & parser::NODE_FLAG_FUNCTION_OVERLOAD != 0)
+            {
+                return true;
+            }
+            if link == NONE {
+                break;
+            }
+            let additional = self.bound.extra_decls[link as usize];
+            declaration = additional.node_id;
+            link = additional.next;
+        }
+        false
+    }
+
+    pub(super) fn record_function_overload(&mut self, symbol: u32, function: usize) {
+        let overloads = &mut self.function_overloads;
+        if overloads.by_symbol.is_empty() {
+            overloads.by_symbol.resize(self.bound.symbols.len(), NONE);
+        }
+        let entry = &mut overloads.by_symbol[symbol as usize];
+        if *entry == NONE {
+            *entry = overloads.groups.len() as u32;
+            overloads.groups.push(FunctionOverloadGroup {
+                declarations: Vec::new(), callable: TY_UNRESOLVED,
+            });
+        }
+        overloads.groups[*entry as usize].declarations.push(function);
+    }
+
+    pub(super) fn function_overload_group(&self, symbol: u32) -> Option<usize> {
+        self.function_overloads.by_symbol.get(symbol as usize).copied()
+            .filter(|&id| id != NONE).map(|id| id as usize)
+    }
+
+    pub(super) fn function_overload_type(&mut self, group: usize) -> Result<u32, CheckError> {
+        let existing = self.function_overloads.groups[group].callable;
+        if existing != TY_UNRESOLVED {
+            return Ok(existing);
+        }
+        self.prepare_overload_file_positions();
+        let count = self.function_overloads.groups[group].declarations.len();
+        let scratch = self.callable_scratch.len();
+        let mut group_starts = Vec::new();
+        let mut last_container = None;
+        for i in 0..count {
+            let index = self.function_overloads.groups[group].declarations[i];
+            if self.functions[index].body_id != NONE {
+                continue;
+            }
+            let container = self.overload_container(index);
+            if Some(container) != last_container {
+                group_starts.push(self.callable_scratch.len());
+                last_container = Some(container);
+            }
+            let signature = self.function_type(index)?;
+            self.callable_scratch.push(signature);
+        }
+        let end = self.callable_scratch.len();
+        let ty = match end - scratch {
+            0 => TY_ERROR,
+            1 => self.callable_scratch.pop().unwrap(),
+            count => {
+                let invocation = if group_starts.len() <= 1 { NONE }
+                    else { self.merge_function_overload_order(&group_starts, end, count as u32) };
+                self.finish_overloads_with_invocation(scratch, count as u32, invocation)
+            }
+        };
+        self.function_overloads.groups[group].callable = ty;
+        Ok(ty)
+    }
+
+    fn merge_function_overload_order(&mut self, starts: &[usize], end: usize, count: u32) -> u32 {
+        // Literal specializations keep their declaration order. The other
+        // signatures are tried from the latest declaration container first.
+        for i in starts[0]..end {
+            let ty = self.callable_scratch[i];
+            if self.signature_has_literal_parameter(self.callable_type(ty).unwrap()) {
+                self.callable_scratch.push(ty);
+            }
+        }
+        let mut stop = end;
+        for &start in starts.iter().rev() {
+            for i in start..stop {
+                let ty = self.callable_scratch[i];
+                if !self.signature_has_literal_parameter(self.callable_type(ty).unwrap()) {
+                    self.callable_scratch.push(ty);
+                }
+            }
+            stop = start;
+        }
+        self.finish_overloads(end, count)
+    }
+
+    fn prepare_overload_file_positions(&mut self) {
+        if self.function_overloads.files.is_none() {
+            // A merged project retains the original SourceFile nodes alongside its synthetic root.
+            self.function_overloads.files = Some(self.ast.nodes.iter().enumerate()
+                .filter(|(id, node)| *id != self.ast.root as usize && node.kind == parser::NODE_SOURCE_FILE)
+                .map(|(_, node)| node.pos).collect());
+        }
+    }
+
+    pub(super) fn check_function_overloads(&mut self) -> Result<(), CheckError> {
+        if self.function_overloads.groups.is_empty() {
+            return Ok(());
+        }
+        self.prepare_overload_file_positions();
+        let mut group = 0usize;
+        while group < self.function_overloads.groups.len() {
+            self.check_one_function_overload_group(group)?;
+            group += 1;
+        }
+        Ok(())
+    }
+
+    fn overload_container(&self, function: usize) -> (u32, usize) {
+        let f = &self.functions[function];
+        let scope = self.bound.scopes[f.scope_id as usize].parent;
+        let file = self.function_overloads.files.as_ref().unwrap().partition_point(|&start| start <= self.ast.node(f.node_id).data);
+        (scope, file)
+    }
+
+    fn check_one_function_overload_group(&mut self, group: usize) -> Result<(), CheckError> {
+        let count = self.function_overloads.groups[group].declarations.len();
+        let mut implementation = None;
+        let mut previous: Option<usize> = None;
+        let mut last_non_ambient = None;
+        let mut duplicate_body = false;
+        for i in 0..count {
+            let index = self.function_overloads.groups[group].declarations[i];
+            let node = self.functions[index].node_id;
+            let ambient = ambient_declaration(self.ast, node);
+            let body = self.functions[index].body_id != NONE;
+            if ambient {
+                previous = None;
+            } else {
+                last_non_ambient = Some(index);
+            }
+            if body && implementation.is_some() {
+                duplicate_body = true;
+            } else if let Some(prev) = previous {
+                let preceding = self.functions[prev].node_id;
+                if self.overload_container(prev) == self.overload_container(index)
+                    && self.ast.node(preceding).next_sibling != node
+                {
+                    self.report_missing_overload_implementation(prev);
+                }
+            }
+            if body && implementation.is_none() {
+                implementation = Some(index);
+            }
+            previous = Some(index);
+        }
+        if let Some(last) = last_non_ambient {
+            if self.functions[last].body_id == NONE {
+                self.report_missing_overload_implementation(last);
+            }
+        }
+        for i in 0..count {
+            let current = self.function_overloads.groups[group].declarations[i];
+            let f = &self.functions[current];
+            let pos = self.ast.node(f.name_node).data;
+            if duplicate_body {
+                self.error_at(pos, DIAG_DUPLICATE_FUNCTION);
+            }
+            let container = self.overload_container(current);
+            let canonical = implementation.filter(|&index| self.overload_container(index) == container)
+                .unwrap_or_else(|| self.function_overloads.groups[group].declarations.iter().copied()
+                    .find(|&index| self.overload_container(index) == container).unwrap());
+            let actual = self.functions[current].node_id;
+            let expected = self.functions[canonical].node_id;
+            let is_exported = |node| self.ast.has_declaration_modifier(self.ast.node(node), Kind::ExportKeyword);
+            if is_exported(actual) != is_exported(expected) {
+                self.error_at(pos, DIAG_OVERLOAD_EXPORT_VISIBILITY);
+            } else if ambient_declaration(self.ast, actual) != ambient_declaration(self.ast, expected) {
+                self.error_at(pos, DIAG_OVERLOAD_AMBIENT_VISIBILITY);
+            }
+        }
+        let Some(implementation) = implementation else { return Ok(()); };
+        let implementation_type = self.function_type(implementation)?;
+        for i in 0..count {
+            let declaration = self.function_overloads.groups[group].declarations[i];
+            if self.functions[declaration].body_id == NONE {
+                let pos = self.ast.node(self.functions[declaration].name_node).data;
+                let overload_type = self.function_type(declaration)?;
+                if !self.compatible_overload_implementation(overload_type, implementation_type, pos)? {
+                    self.error_at(pos, DIAG_INCOMPATIBLE_IMPLEMENTATION);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn report_missing_overload_implementation(&mut self, function: usize) {
+        let f = &self.functions[function];
+        let next = self.ast.node(f.node_id).next_sibling;
+        if next != NONE {
+            let next_node = self.ast.node(next);
+            if next_node.kind == NODE_FUNCTION_DECLARATION && next_node.pos == self.ast.node(f.node_id).end {
+                let name = declaration_head(self.ast, next);
+                if self.node_bytes(name) == self.node_bytes(f.name_node) {
+                    return;
+                }
+                if next_node.flags & parser::NODE_FLAG_FUNCTION_OVERLOAD == 0 && !ambient_declaration(self.ast, next) {
+                    self.error_at(self.ast.node(name).data, DIAG_WRONG_IMPLEMENTATION_NAME);
+                    return;
+                }
+            }
+        }
+        self.error_at(self.ast.node(f.name_node).data, DIAG_MISSING_IMPLEMENTATION);
+    }
+
+    fn compatible_overload_implementation(&mut self, overload: u32, implementation: u32, pos: u32) -> Result<bool, CheckError> {
+        let wanted = self.erase_comparison_signature(overload, self.callable_type(overload).unwrap(), pos)?;
+        let offered = self.erase_comparison_signature(implementation, self.callable_type(implementation).unwrap(), pos)?;
+        let signature = self.callable_type(wanted).unwrap();
+        let actual = self.callable_type(offered).unwrap();
+        let ret = signature.type_sym_id;
+        let actual_ret = actual.type_sym_id;
+        let compatible = ret == TY_VOID || self.is_assignable(ret, actual_ret) || self.is_assignable(actual_ret, ret);
+        Ok(compatible && self.compare_callable_shapes(wanted, offered, signature, actual, false, false, true))
+    }
+}

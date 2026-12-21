@@ -24,6 +24,7 @@ pub use unused::{
     DIAG_UNUSED_VARIABLES, is_diagnostic as is_unused_diagnostic,
 };
 mod signatures;
+mod function_overloads;
 mod spreads;
 mod observer;
 
@@ -33,6 +34,7 @@ pub(crate) use spreads::DIAG_SPREAD_NEEDS_TUPLE_OR_REST;
 use spreads::CallArgument;
 
 use signatures::{ObjectSignatures, NO_SIGNATURES};
+use function_overloads::{FunctionOverloads, DIAG_OVERLOAD_PARAMETER_INITIALIZER};
 use conditionals::Conditionals;
 
 use crate::binder::{
@@ -1410,6 +1412,13 @@ struct PredicateArgument {
     asserted: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeRelation {
+    Assignment,
+    OverloadSubtype,
+    PredicateSubtype,
+}
+
 #[derive(Clone, Copy)]
 struct TypeBinding {
     parameter: u32,
@@ -1721,6 +1730,7 @@ struct Checker<'a> {
     sym_types: Vec<u32>,
     type_sym_types: Vec<u32>,
     sym_fn_id: Vec<u32>,
+    function_overloads: FunctionOverloads,
     sym_flags_ext: Vec<u8>,
     struct_types: Vec<StructType>,
     props: Vec<ObjectProp>,
@@ -1807,7 +1817,7 @@ struct Checker<'a> {
     widening_types: Vec<bool>,
     inference_name_pos: u32,
     widening_return_pos: Vec<u32>,
-    predicate_subtype: bool,
+    relation: TypeRelation,
     predicate_arguments: Vec<Option<PredicateArgument>>,
     predicate_compounds: Vec<Option<Result<Guard, CheckError>>>,
 }
@@ -1848,6 +1858,7 @@ impl<'a> Checker<'a> {
             sym_types: vec![TY_UNRESOLVED; sym_count],
             type_sym_types: vec![TY_UNRESOLVED; sym_count],
             sym_fn_id: vec![NONE; sym_count],
+            function_overloads: FunctionOverloads::default(),
             sym_flags_ext,
             struct_types: Vec::new(),
             props: Vec::new(),
@@ -1934,7 +1945,7 @@ impl<'a> Checker<'a> {
             widening_types: Vec::new(),
             inference_name_pos: NONE,
             widening_return_pos: Vec::new(),
-            predicate_subtype: false,
+            relation: TypeRelation::Assignment,
             predicate_arguments: Vec::new(),
             predicate_compounds: Vec::new(),
         }
@@ -2499,10 +2510,10 @@ impl<'a> Checker<'a> {
     fn is_predicate_subtype(&mut self, target: u32, source: u32) -> bool {
         // Predicate narrowing compares the domains of the types. Assignability
         // permits any at a nested property or element even when that domain is wider.
-        let previous = self.predicate_subtype;
-        self.predicate_subtype = true;
+        let previous = self.relation;
+        self.relation = TypeRelation::PredicateSubtype;
         let result = self.is_assignable(target, source);
-        self.predicate_subtype = previous;
+        self.relation = previous;
         result
     }
 
@@ -3206,6 +3217,10 @@ impl<'a> Checker<'a> {
     }
 
     fn finish_overloads(&mut self, start: usize, group: u32) -> u32 {
+        self.finish_overloads_with_invocation(start, group, NONE)
+    }
+
+    fn finish_overloads_with_invocation(&mut self, start: usize, group: u32, invocation: u32) -> u32 {
         let end = self.callable_scratch.len();
         let mut hash = (group ^ 0x4fdeab91).wrapping_mul(0x01000193);
         let mut i = start;
@@ -3213,7 +3228,7 @@ impl<'a> Checker<'a> {
             hash = (hash ^ self.callable_scratch[i]).wrapping_mul(0x01000193);
             i += 1;
         }
-        let ty = self.intern_type_list(STRUCT_OVERLOAD, start, end, hash, group, NONE);
+        let ty = self.intern_type_list(STRUCT_OVERLOAD, start, end, hash, group, invocation);
         self.callable_scratch.truncate(start);
         ty
     }
@@ -4439,8 +4454,9 @@ impl<'a> Checker<'a> {
             return true;
         }
         if target < TY_STRUCT_BASE && source < TY_STRUCT_BASE {
-            if source == TY_ANY && self.predicate_subtype {
-                return target == TY_ANY || target == TY_ERROR;
+            if source == TY_ANY && self.relation != TypeRelation::Assignment {
+                return target == TY_ANY || target == TY_ERROR
+                    || target == TY_UNKNOWN && self.relation == TypeRelation::OverloadSubtype;
             }
             if is_assignable_prim(target, source) {
                 return true;
@@ -4457,7 +4473,7 @@ impl<'a> Checker<'a> {
             return true;
         }
         if source == TY_ANY {
-            return !self.predicate_subtype && target != TY_NEVER;
+            return self.relation == TypeRelation::Assignment && target != TY_NEVER;
         }
         if self.check_conditional_relation(target, source) {
             return false;
@@ -4492,7 +4508,7 @@ impl<'a> Checker<'a> {
                     return to.type_sym_id == from.type_sym_id && to.prop_start == from.prop_start
                         && to.prop_start != TY_NUMBER;
                 }
-                return self.literal_base(source) == TY_NUMBER
+                return self.relation != TypeRelation::OverloadSubtype && self.literal_base(source) == TY_NUMBER
                     && (source == TY_NUMBER || to.prop_start == source || to.prop_start == TY_NUMBER)
                     && to.table_mask == TY_NUMBER;
             }
@@ -4909,7 +4925,7 @@ impl<'a> Checker<'a> {
         got: StructType,
         equal: bool,
     ) -> bool {
-        self.compare_callable_shapes(target, source, want, got, equal, false)
+        self.compare_callable_shapes(target, source, want, got, equal, false, false)
     }
 
     fn compare_callable_shapes(
@@ -4920,6 +4936,7 @@ impl<'a> Checker<'a> {
         got: StructType,
         equal: bool,
         callback: bool,
+        ignore_return: bool,
     ) -> bool {
         let count = want.table_mask & CALLABLE_TYPE_COUNT_MASK;
         let wanted = CallArity::from_signature(want);
@@ -4976,10 +4993,10 @@ impl<'a> Checker<'a> {
             }
             i += 1;
         }
-        if ok {
+        if ok && !ignore_return {
             ok = self.compare_predicates(self.signature_predicate(want), self.signature_predicate(got), equal);
         }
-        if ok {
+        if ok && !ignore_return {
             ok = if equal {
                 self.types_structurally_equal(want.type_sym_id, got.type_sym_id)
             } else {
@@ -5010,7 +5027,7 @@ impl<'a> Checker<'a> {
             if let (Some(a), Some(b)) = (self.callable_type(expected), self.callable_type(actual)) {
                 // The input of a callback is an output position of the outer
                 // signature. Compare it in one direction, even in loose mode.
-                return self.compare_callable_shapes(actual, expected, b, a, false, true);
+                return self.compare_callable_shapes(actual, expected, b, a, false, true, false);
             }
         }
         self.is_assignable(actual, expected) || (bivariant && self.is_assignable(expected, actual))
@@ -5578,6 +5595,46 @@ impl<'a> Checker<'a> {
         });
     }
 
+    fn closed_interface_for_substitution(&self, ty: u32, symbol: u32) -> bool {
+        if symbol == NONE || self.type_sym_types[symbol as usize] != ty
+            || self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED == 0
+        {
+            return false;
+        }
+        let info = &self.bound.symbols[symbol as usize];
+        if info.flags & SYMBOL_INTERFACE == 0 {
+            return false;
+        }
+        // A non-generic interface outside a callable has no free type parameters.
+        // Keep its identity when it appears in a generic signature, including self-references.
+        let mut declaration = info.first_decl;
+        let mut link = info.extra_head;
+        while declaration != NONE {
+            if self.ast.node(declaration).kind == NODE_INTERFACE_DECLARATION {
+                let name = declaration_head(self.ast, declaration);
+                let child = self.ast.node(name).next_sibling;
+                if child != NONE && self.ast.node(child).kind == NODE_TYPE_PARAMETER {
+                    return false;
+                }
+                let mut scope = self.bound.declaration_scope(declaration, info.scope_id);
+                while scope != NONE {
+                    let info = &self.bound.scopes[scope as usize];
+                    if is_callable_scope(info.kind) {
+                        return false;
+                    }
+                    scope = info.parent;
+                }
+            }
+            if link == NONE {
+                break;
+            }
+            let extra = self.bound.extra_decls[link as usize];
+            declaration = extra.node_id;
+            link = extra.next;
+        }
+        true
+    }
+
     fn substitute_type(&mut self, ty: u32, start: usize, pos: u32, depth: u32) -> Result<u32, CheckError> {
         if ty < TY_STRUCT_BASE {
             return Ok(ty);
@@ -5662,13 +5719,15 @@ impl<'a> Checker<'a> {
             return Ok(self.finish_callable_signature(scratch, slot.table_mask, ret, receiver, predicate));
         }
         if slot.kind == STRUCT_OVERLOAD {
+            let invocation = if slot.type_sym_id == NONE { NONE }
+                else { self.substitute_type(slot.type_sym_id, start, pos, depth + 1)? };
             let scratch = self.callable_scratch.len();
             let first = slot.prop_start as usize;
             for i in first..first + slot.prop_count as usize {
                 let actual = self.substitute_type(self.type_list[i], start, pos, depth + 1)?;
                 self.callable_scratch.push(actual);
             }
-            return Ok(self.finish_overloads(scratch, slot.table_mask));
+            return Ok(self.finish_overloads_with_invocation(scratch, slot.table_mask, invocation));
         }
         if slot.kind == STRUCT_TUPLE {
             let scratch = self.tuple_scratch.len();
@@ -5709,6 +5768,9 @@ impl<'a> Checker<'a> {
             return Ok(ty);
         }
         if slot.kind == STRUCT_OBJECT {
+            if self.closed_interface_for_substitution(ty, slot.type_sym_id) {
+                return Ok(ty);
+            }
             let scratch = self.prop_scratch.len();
             let mut changed = false;
             let mut i = 0u32;
@@ -8082,7 +8144,12 @@ impl<'a> Checker<'a> {
             if sn.kind == NODE_FUNCTION_DECLARATION {
                 let name_id = declaration_head(self.ast, stmt);
                 let ambient = ambient_declaration(self.ast, stmt);
-                if ambient {
+                let signature = sn.flags & parser::NODE_FLAG_FUNCTION_OVERLOAD != 0;
+                let bodyless = signature || ambient;
+                if signature && self.opts.reject_extended_syntax {
+                    return Err(CheckError { pos: sn.data, reason: "function overload declaration" });
+                }
+                if bodyless {
                     self.check_declaration_directives(stmt)?;
                 }
                 let name_pos = self.ast.node(name_id).data;
@@ -8094,16 +8161,14 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let is_dup_decl = self.has_multiple_decls_of_kind(fn_sym, NODE_FUNCTION_DECLARATION);
-                if ambient && is_dup_decl {
-                    return Err(CheckError { pos: name_pos, reason: "ambient function overloads" });
-                }
-                if is_dup_decl && self.opts.reject_duplicate_functions {
+                let grouped = signature || is_dup_decl && self.has_function_signature_declaration(fn_sym);
+                if is_dup_decl && !grouped && self.opts.reject_duplicate_functions {
                     return Err(CheckError {
                         pos: name_pos,
                         reason: "duplicate function",
                     });
                 }
-                if is_dup_decl {
+                if is_dup_decl && !grouped {
                     self.error_at(name_pos, DIAG_DUPLICATE_FUNCTION);
                 }
                 let fn_scope = self.node_scope[stmt as usize];
@@ -8113,7 +8178,19 @@ impl<'a> Checker<'a> {
                 }
                 let first = self.ast.node(name_id).next_sibling;
                 let (mut cur, type_param_count, param_start, arity, binding_params) =
-                    self.collect_callable_parameters(first, None, ambient)?;
+                    self.collect_callable_parameters(first, None, bodyless)?;
+                if signature {
+                    for i in param_start..param_start + arity.count {
+                        let parameter = self.params[i as usize];
+                        let parts = self.ast.parameter_parts(parameter.node_id);
+                        if parts.initializer != NONE {
+                            self.error_at(self.ast.first_token_start(parts.name), DIAG_OVERLOAD_PARAMETER_INITIALIZER);
+                            if parameter.ty == TY_UNRESOLVED {
+                                self.params[i as usize].ty = TY_ANY;
+                            }
+                        }
+                    }
+                }
                 let mut ret_type_node = NONE;
                 let mut ret_ty = TY_UNRESOLVED;
                 let mut predicate = None;
@@ -8122,9 +8199,9 @@ impl<'a> Checker<'a> {
                     (ret_ty, predicate) = self.callable_return_annotation(cur, first, param_start)?;
                     cur = self.ast.node(cur).next_sibling;
                 }
-                if ambient {
+                if bodyless {
                     if cur != NONE {
-                        return Err(CheckError { pos: sn.data, reason: "ambient function body" });
+                        return Err(CheckError { pos: sn.data, reason: "body on a function signature" });
                     }
                     if ret_type_node == NONE {
                         self.error_at(name_pos, DIAG_IMPLICIT_ANY_RETURN);
@@ -8155,10 +8232,13 @@ impl<'a> Checker<'a> {
                     ret_type_node,
                     ret_ty,
                     predicate,
-                    body_checked: ambient,
+                    body_checked: bodyless,
                     has_circular_diag: false,
-                    default_state: if !ambient && (arity.defaults || binding_params) { PARAM_DEFAULT_PENDING } else { 0 },
+                    default_state: if !bodyless && (arity.defaults || binding_params) { PARAM_DEFAULT_PENDING } else { 0 },
                 });
+                if grouped {
+                    self.record_function_overload(fn_sym, fn_id as usize);
+                }
                 // Collect nested functions inside the body (only valid in extended mode).
                 if cur != NONE && !self.opts.reject_extended_syntax {
                     let body_first = self.ast.node(cur).first_child;
@@ -8492,7 +8572,12 @@ impl<'a> Checker<'a> {
             if let Some(sym_id) = self.bound.resolve(self.bytes, self.current_scope, name_bytes) {
                 let flags = self.bound.symbols[sym_id as usize].flags;
                 if (flags & SYMBOL_FUNCTION) != 0 {
-                    return Ok((TY_FUNCTION, sym_id));
+                    let ty = if let Some(group) = self.function_overload_group(sym_id) {
+                        self.function_overload_type(group)?
+                    } else {
+                        TY_FUNCTION
+                    };
+                    return Ok((ty, sym_id));
                 }
                 if flags & SYMBOL_CLASS != 0 {
                     let ty = self.read_class_value(sym_id, pos)?;
@@ -8758,6 +8843,9 @@ impl<'a> Checker<'a> {
     }
 
     fn function_value(&mut self, symbol: u32) -> Result<u32, CheckError> {
+        if let Some(group) = self.function_overload_group(symbol) {
+            return self.function_overload_type(group);
+        }
         let fn_id = self.sym_fn_id[symbol as usize] as usize;
         self.function_type(fn_id)
     }
@@ -9949,6 +10037,9 @@ impl<'a> Checker<'a> {
         pos: u32,
         receiver: CallReceiver,
     ) -> Result<u32, CheckError> {
+        // Named declarations keep their declaration order for type queries.
+        let overload = if overload.type_sym_id == NONE { overload }
+            else { self.overload_slot(overload.type_sym_id).unwrap() };
         let from = overload.prop_start as usize;
         let end = from + overload.prop_count as usize;
         let supplied = self.arg_nodes_buf.len() - nodes;
@@ -9992,10 +10083,14 @@ impl<'a> Checker<'a> {
         let mut i = 0usize;
         while i < supplied {
             let arg = self.arg_nodes_buf[nodes + i].node;
-            if is_callable_expression(self.ast.node(unwrap_parens(self.ast, arg)).kind) {
-                return Err(CheckError { pos: self.ast.first_token_start(arg), reason: "contextual callback in overload resolution" });
+            let inner = unwrap_parens(self.ast, arg);
+            if is_callable_expression(self.ast.node(inner).kind) {
+                let context = self.overload_callback_context(overload, supplied, type_arg_count, i, inner)?;
+                let checked = self.check_callable_expression(inner, context)?;
+                self.arg_nodes_buf[nodes + i].ty = checked;
+            } else {
+                self.check_expr(arg)?;
             }
-            self.check_expr(arg)?;
             i += 1;
         }
         let mut type_arg = first_type_arg;
@@ -10009,45 +10104,99 @@ impl<'a> Checker<'a> {
             return Ok(TY_ERROR);
         }
         let mut failure_pos = pos;
-        let mut prioritize_literals = true;
-        loop {
-            let mut i = from;
-            while i < end {
-                let Some(sig) = self.callable_type(self.type_list[i]) else {
-                    i += 1;
-                    continue;
-                };
-                let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
-                let arity = CallArity::from_signature(sig);
-                if self.callable_accepts_type_argument_count(sig, type_arg_count) && arity.accepts(supplied) {
-                    let value_start = sig.prop_start + type_count;
-                    let mut literal = false;
-                    let mut j = value_start;
-                    while j < sig.prop_start + sig.prop_count {
-                        let param = self.type_list[j as usize];
-                        literal |= self.literal_base(param) != param;
-                        j += 1;
+        for relation in [TypeRelation::OverloadSubtype, TypeRelation::Assignment] {
+            for prioritize_literals in [true, false] {
+                for i in from..end {
+                    let Some(sig) = self.callable_type(self.type_list[i]) else { continue; };
+                    let arity = CallArity::from_signature(sig);
+                    if !self.callable_accepts_type_argument_count(sig, type_arg_count) || !arity.accepts(supplied)
+                        || self.signature_has_literal_parameter(sig) != prioritize_literals
+                    {
+                        continue;
                     }
-                    if literal == prioritize_literals {
-                        let ret = self.check_member_signature(
-                            sig, nodes, first_type_arg, type_arg_count, context, pos, receiver, false,
-                        )?;
-                        if self.diagnostics.len() == before {
-                            return Ok(ret);
-                        }
-                        failure_pos = self.diagnostics[before].pos;
-                        self.diagnostics.truncate(before);
+                    let checkpoint = self.flow_facts.len();
+                    let previous = self.relation;
+                    self.relation = relation;
+                    let result = self.check_member_signature(
+                        sig, nodes, first_type_arg, type_arg_count, context, pos, receiver, false,
+                    );
+                    self.relation = previous;
+                    let ret = result?;
+                    if self.diagnostics.len() == before {
+                        return Ok(ret);
                     }
+                    failure_pos = self.diagnostics[before].pos;
+                    self.diagnostics.truncate(before);
+                    self.rewind_flow(checkpoint);
                 }
-                i += 1;
             }
-            if !prioritize_literals {
-                break;
-            }
-            prioritize_literals = false;
         }
         self.error_at(failure_pos, DIAG_NO_MATCHING_OVERLOAD);
         Ok(TY_ERROR)
+    }
+
+    fn signature_has_literal_parameter(&self, signature: StructType) -> bool {
+        let start = (signature.prop_start + (signature.table_mask & CALLABLE_TYPE_COUNT_MASK)) as usize;
+        let end = (signature.prop_start + signature.prop_count) as usize;
+        self.type_list[start..end].iter().any(|&ty| self.literal_base(ty) != ty)
+    }
+
+    fn overload_callback_context(
+        &mut self, overload: StructType, supplied: usize, type_args: u32, index: usize, expression: u32,
+    ) -> Result<u32, CheckError> {
+        let start = overload.prop_start as usize;
+        let pos = self.ast.first_token_start(expression);
+        let mut common: Option<StructType> = None;
+        let mut result = TY_UNRESOLVED;
+        for i in start..start + overload.prop_count as usize {
+            let Some(candidate) = self.callable_type(self.type_list[i]) else { continue; };
+            let arity = CallArity::from_signature(candidate);
+            if !arity.accepts(supplied) || !self.callable_accepts_type_argument_count(candidate, type_args) {
+                continue;
+            }
+            let parameter = self.contextual_parameter_type(candidate, index);
+            let target = self.call_target(self.method_without_optional(parameter));
+            let Some(callback) = self.callable_type(target) else {
+                return Err(CheckError { pos, reason: "contextual callback in overload resolution" });
+            };
+            if callback.table_mask & (CALLABLE_TYPE_COUNT_MASK | REST_PARAMETER) != 0
+                || self.signature_receiver(callback) != TY_UNRESOLVED
+            {
+                return Err(CheckError { pos, reason: "generic, rest or receiver callback in overload resolution" });
+            }
+            if let Some(first) = common {
+                let a = first.prop_start as usize;
+                let b = callback.prop_start as usize;
+                let count = first.prop_count as usize;
+                if first.prop_count != callback.prop_count
+                    || (first.table_mask ^ callback.table_mask) & OPTIONAL_PARAMETER_MASK != 0
+                    || self.type_list[a..a + count] != self.type_list[b..b + count]
+                {
+                    return Err(CheckError { pos, reason: "different contextual callback parameters in overload resolution" });
+                }
+                if result != callback.type_sym_id {
+                    if !self.simple_overload_callback_result(result) || !self.simple_overload_callback_result(callback.type_sym_id) {
+                        return Err(CheckError { pos, reason: "different contextual callback results in overload resolution" });
+                    }
+                    result = self.union_of(result, callback.type_sym_id);
+                }
+            } else {
+                result = callback.type_sym_id;
+                common = Some(callback);
+            }
+        }
+        let Some(signature) = common else { return Ok(TY_UNRESOLVED); };
+        let scratch = self.callable_scratch.len();
+        let start = signature.prop_start as usize;
+        self.callable_scratch.extend_from_slice(&self.type_list[start..start + signature.prop_count as usize]);
+        Ok(self.finish_callable(scratch, signature.table_mask, result))
+    }
+
+    fn simple_overload_callback_result(&self, ty: u32) -> bool {
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().all(|&part| self.simple_overload_callback_result(part));
+        }
+        self.literal_base(ty) < TY_STRUCT_BASE
     }
 
     fn valid_call_receiver(&mut self, required: u32, receiver: CallReceiver) -> Result<bool, CheckError> {
@@ -14164,6 +14313,7 @@ impl<'a> Checker<'a> {
                 fi += 1;
             }
         }
+        self.check_function_overloads()?;
         if let Some(error) = self.conditionals.relation_error {
             return Err(error);
         }

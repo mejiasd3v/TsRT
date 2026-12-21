@@ -2549,7 +2549,6 @@ impl<'a> Parser<'a> {
                 return NONE;
             }
         } else if self.token != Kind::OpenBraceToken && self.can_parse_semicolon() {
-            self.require_type_semantics(fn_start, "function overload declaration");
             self.parse_semicolon();
             flags |= NODE_FLAG_FUNCTION_OVERLOAD;
         } else {

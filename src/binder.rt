@@ -24,7 +24,7 @@ use crate::parser::{
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
-use crate::parser::{NODE_ARROW_FUNCTION, NODE_FUNCTION_EXPRESSION};
+use crate::parser::{NODE_ARROW_FUNCTION, NODE_FLAG_FUNCTION_OVERLOAD, NODE_FUNCTION_EXPRESSION};
 
 // TSRS `SymbolFlags` bits (`crates/tsrs_ast/src/symbolflags.rs`).
 pub const SYMBOL_NONE: u32 = 0;
@@ -79,6 +79,7 @@ pub const DIAG_INVALID_USE_IN_STRICT_MODE: u32 = 1100;
 pub const DIAG_INVALID_USE_IN_STRICT_CLASS: u32 = 1210;
 pub const DIAG_DUPLICATE_IDENTIFIER: u32 = 2300;
 const DIAG_MERGE_EXPORT_VISIBILITY: u32 = 2395;
+const DIAG_OVERLOAD_EXPORT_VISIBILITY: u32 = 2383;
 const DIAG_DUPLICATE_FUNCTION_IMPL: u32 = 2393;
 pub const DIAG_CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE: u32 = 2451;
 
@@ -1308,6 +1309,12 @@ impl<'a> Binder<'a> {
                     || (local_flags & SYMBOL_TYPE != 0 && export_flags & SYMBOL_TYPE != 0)
                     || (local_flags & SYMBOL_NAMESPACE != 0 && export_flags & SYMBOL_NAMESPACE != 0)
                 {
+                    if local_flags & export_flags & SYMBOL_FUNCTION != 0
+                        && self.check_namespace_overload_visibility(local, exported, lexical)
+                    {
+                        local = self.symbols[local as usize].next_in_scope;
+                        continue;
+                    }
                     let code = if local_flags & export_flags & SYMBOL_FUNCTION != 0 {
                         DIAG_DUPLICATE_FUNCTION_IMPL
                     } else {
@@ -1346,6 +1353,42 @@ impl<'a> Binder<'a> {
             }
             local = self.symbols[local as usize].next_in_scope;
         }
+    }
+
+    fn check_namespace_overload_visibility(&mut self, local: u32, exported: u32, scope: u32) -> bool {
+        let mut declarations = Vec::new();
+        for (symbol, export) in [(local, false), (exported, true)] {
+            let symbol = &self.symbols[symbol as usize];
+            let mut declaration = symbol.first_decl;
+            let mut link = symbol.extra_head;
+            while declaration != NONE {
+                if self.ast.node(declaration).kind == NODE_FUNCTION_DECLARATION
+                    && (!export || self.exported_decl_scopes.get(declaration as usize).copied() == Some(scope))
+                {
+                    declarations.push((declaration, export));
+                }
+                if link == NONE {
+                    break;
+                }
+                let extra = self.extra_decls[link as usize];
+                declaration = extra.node_id;
+                link = extra.next;
+            }
+        }
+        let is_overload = |node| self.ast.node(node).flags & NODE_FLAG_FUNCTION_OVERLOAD != 0;
+        if !declarations.iter().any(|&(node, _)| is_overload(node))
+            || !declarations.iter().any(|&(_, export)| export)
+        {
+            return false;
+        }
+        declarations.sort_by_key(|&(node, _)| self.ast.node(node).pos);
+        let canonical = declarations.iter().find(|&&(node, _)| !is_overload(node)).unwrap_or(&declarations[0]).1;
+        for (node, exported) in declarations {
+            if exported != canonical {
+                self.namespace_conflict_at(node, DIAG_OVERLOAD_EXPORT_VISIBILITY);
+            }
+        }
+        true
     }
 
     fn namespace_conflict_at(&mut self, decl: u32, code: u32) {
