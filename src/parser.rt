@@ -3576,10 +3576,32 @@ impl<'a> Parser<'a> {
         }
         let target = self.nodes[id as usize];
         if allow_destructuring && self.is_destructuring_assignment(target) {
-            self.require_type_semantics(target.data, "destructuring assignment");
+            if self.token != Kind::EqualsToken || !self.is_flat_object_assignment(target) {
+                self.require_type_semantics(target.data, "destructuring assignment");
+            }
             return true;
         }
         false
+    }
+
+    fn is_flat_object_assignment(&self, pattern: Node) -> bool {
+        if pattern.kind != NODE_OBJECT_LITERAL_EXPRESSION || pattern.first_child == NONE {
+            return false;
+        }
+        let mut member = pattern.first_child;
+        while member != NONE {
+            let item = self.nodes[member as usize];
+            if item.kind == NODE_PROPERTY_ASSIGNMENT {
+                let key = self.nodes[item.first_child as usize];
+                if key.kind == NODE_COMPUTED_PROPERTY_NAME || !self.is_assignment_target(key.next_sibling) {
+                    return false;
+                }
+            } else if item.kind != NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
+                return false;
+            }
+            member = item.next_sibling;
+        }
+        true
     }
 
     fn is_destructuring_assignment(&self, n: Node) -> bool {

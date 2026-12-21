@@ -12939,20 +12939,81 @@ impl<'a> Checker<'a> {
     }
 
     fn check_assignment(&mut self, left_id: u32, right_id: u32) -> Result<u32, CheckError> {
+        if self.ast.node(left_id).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+            return self.check_object_assignment(left_id, right_id);
+        }
         let pos = self.ast.first_token_start(left_id);
         let (want, _, flow) = self.assignment_target(left_id, false)?;
         let before = self.diagnostics.len();
         let got = self.check_expr_assignable_to(right_id, want, pos, DIAG_NOT_ASSIGNABLE)?;
-        self.finish_assignment(flow, want, got, pos, before)?;
+        self.finish_assignment(flow, want, got, pos, before == self.diagnostics.len())?;
         Ok(got)
     }
 
+    fn check_object_assignment(&mut self, pattern: u32, rhs: u32) -> Result<u32, CheckError> {
+        let entry = self.flow_facts.len();
+        let source = self.check_expr(rhs)?;
+        let rhs_facts = self.flow_facts[entry..].to_vec();
+        self.rewind_flow(entry);
+
+        // Each target uses incoming flow for type checking. Commit its write
+        // after checking the pattern, in evaluation order.
+        let mut writes = Vec::new();
+        let fresh = self.ast.node(unwrap_parens(self.ast, rhs)).kind == NODE_OBJECT_LITERAL_EXPRESSION;
+        let mut member = self.ast.node(pattern).first_child;
+        while member != NONE {
+            let node = self.ast.node(member);
+            let name = node.first_child;
+            let target = match node.kind {
+                NODE_SHORTHAND_PROPERTY_ASSIGNMENT => name,
+                NODE_PROPERTY_ASSIGNMENT => self.ast.node(name).next_sibling,
+                _ => return Err(CheckError { pos: self.ast.first_token_start(member), reason: "destructuring assignment target" }),
+            };
+            let property = self.binding_property(member, name)?;
+            let pos = self.ast.first_token_start(target);
+            let (want, _, flow) = self.assignment_target(target, false)?;
+            if self.flow_facts.len() != entry {
+                return Err(CheckError { pos, reason: "destructuring assignment target changes flow state" });
+            }
+            let before = self.diagnostics.len();
+            let index = if self.ast.node(name).kind == Kind::NumericLiteral as u16 {
+                self.intern_literal(name)?
+            } else {
+                self.intern_string_range(property.name_start, property.name_end)
+            };
+            let value = self.project_binding_property(source, index, self.ast.node(name).data, false)?;
+            if fresh && self.is_struct_object(source) {
+                let mut storage = [0; 16];
+                let key = self.property_name(property, &mut storage);
+                if let Some((_, supplied)) = self.lookup_object_prop_with_hash(source, key, property.hash) {
+                    let field = self.ast.node(supplied.node_id());
+                    if field.kind == NODE_PROPERTY_ASSIGNMENT {
+                        let init = self.ast.node(field.first_child).next_sibling;
+                        if self.contextual_literal(init, value, want)? != value {
+                            return Err(CheckError { pos, reason: "contextual object literal in destructuring assignment" });
+                        }
+                    }
+                }
+            }
+            self.check_assignable(pos, want, value, DIAG_NOT_ASSIGNABLE);
+            writes.push((flow, want, value, pos, self.diagnostics.len() == before));
+            member = node.next_sibling;
+        }
+        for fact in rhs_facts {
+            self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+        }
+        for (flow, want, value, pos, valid) in writes {
+            self.finish_assignment(flow, want, value, pos, valid)?;
+        }
+        Ok(source)
+    }
+
     fn finish_assignment(
-        &mut self, flow: Option<FlowKey>, want: u32, got: u32, pos: u32, before: usize,
+        &mut self, flow: Option<FlowKey>, want: u32, got: u32, pos: u32, valid: bool,
     ) -> Result<(), CheckError> {
         if let Some(key) = flow {
             if want != TY_ERROR {
-                let assigned = if before == self.diagnostics.len() {
+                let assigned = if valid {
                     self.assigned_flow_type(want, got)
                 } else {
                     want
@@ -14070,13 +14131,8 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos: name_pos, reason: "var declaration in a repeated loop body" });
             }
             if matches!(self.ast.node(name_id).kind, NODE_OBJECT_BINDING_PATTERN | parser::NODE_ARRAY_BINDING_PATTERN) {
-                if statement.is_none() {
-                    let reason = if self.ast.node(name_id).kind == NODE_OBJECT_BINDING_PATTERN {
-                        "object binding in a loop header"
-                    } else {
-                        "array binding in a loop header"
-                    };
-                    return Err(CheckError { pos: name_pos, reason });
+                if statement.is_none() && self.ast.node(name_id).kind == parser::NODE_ARRAY_BINDING_PATTERN {
+                    return Err(CheckError { pos: name_pos, reason: "array binding in a loop header" });
                 }
                 if ambient {
                     let reason = if self.ast.node(name_id).kind == NODE_OBJECT_BINDING_PATTERN {
@@ -15090,7 +15146,7 @@ impl<'a> Checker<'a> {
             }
             let before = self.diagnostics.len();
             self.check_assignable(pos, want, actual, if in_loop { DIAG_FOR_IN_TARGET } else { DIAG_NOT_ASSIGNABLE });
-            self.finish_assignment(flow, want, actual, pos, before)?;
+            self.finish_assignment(flow, want, actual, pos, before == self.diagnostics.len())?;
         }
         Ok(rhs_flow)
     }

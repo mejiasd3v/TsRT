@@ -1693,7 +1693,7 @@ impl<'a> Binder<'a> {
             let dn = self.ast.node(decl);
             if dn.kind == NODE_VARIABLE_DECLARATION {
                 let dname = self.ast.node(dn.first_child);
-                if statement.is_none() && dname.kind != Kind::Identifier as u16 {
+                if statement.is_none() && dname.kind == NODE_ARRAY_BINDING_PATTERN {
                     decl = dn.next_sibling;
                     continue;
                 }
