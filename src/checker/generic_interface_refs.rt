@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+use super::*;
+
+impl<'a> Checker<'a> {
+    pub(super) fn has_generic_interface_ref(&self, ty: u32) -> bool {
+        ty >= TY_STRUCT_BASE
+            && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_GENERIC_INTERFACE_REF
+    }
+
+    pub(super) fn defer_generic_interface_ref(&mut self, symbol: u32, start: usize) -> u32 {
+        self.has_generic_interface_refs = true;
+        let scratch = self.tuple_scratch.len();
+        self.tuple_scratch.extend(self.bindings[start..].iter().map(|binding| binding.argument));
+        self.finish_generic_interface_ref(symbol, scratch)
+    }
+
+    fn finish_generic_interface_ref(&mut self, symbol: u32, scratch: usize) -> u32 {
+        let mut hash = (symbol ^ 0xb93c2281).wrapping_mul(0x01000193);
+        for &argument in &self.tuple_scratch[scratch..] {
+            hash = (hash ^ argument).wrapping_mul(0x01000193);
+        }
+        let result = self.intern_type_list(
+            STRUCT_GENERIC_INTERFACE_REF, scratch, self.tuple_scratch.len(), hash, 0, symbol,
+        );
+        self.tuple_scratch.truncate(scratch);
+        result
+    }
+
+    pub(super) fn substitute_generic_interface_ref(
+        &mut self, slot: StructType, start: usize, pos: u32, depth: u32,
+    ) -> Result<u32, CheckError> {
+        let scratch = self.tuple_scratch.len();
+        let from = slot.prop_start as usize;
+        for index in from..from + slot.prop_count as usize {
+            match self.substitute_type(self.type_list[index], start, pos, depth + 1) {
+                Ok(argument) => self.tuple_scratch.push(argument),
+                Err(error) => {
+                    self.tuple_scratch.truncate(scratch);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(self.finish_generic_interface_ref(slot.type_sym_id, scratch))
+    }
+
+    fn interface_reference_arguments(&self, pattern: StructType, actual: u32) -> Option<&[u32]> {
+        if self.has_generic_interface_ref(actual) {
+            let actual = self.struct_types[(actual - TY_STRUCT_BASE) as usize];
+            if actual.type_sym_id != pattern.type_sym_id || actual.prop_count != pattern.prop_count {
+                return None;
+            }
+            let start = actual.prop_start as usize;
+            return Some(&self.type_list[start..start + actual.prop_count as usize]);
+        }
+        let mut instances = self.instances.iter().filter(|entry| {
+            entry.symbol == pattern.type_sym_id && entry.result == actual && entry.args_count == pattern.prop_count
+        });
+        let first = instances.next()?;
+        let start = first.args_start as usize;
+        let arguments = &self.instance_args[start..start + first.args_count as usize];
+        if instances.any(|entry| {
+            let start = entry.args_start as usize;
+            self.instance_args[start..start + entry.args_count as usize] != *arguments
+        }) {
+            return None;
+        }
+        Some(arguments)
+    }
+
+    pub(super) fn equivalent_generic_interface_references(&mut self, a: u32, b: u32) -> bool {
+        let (reference, actual) = if self.has_generic_interface_ref(a) { (a, b) } else { (b, a) };
+        let reference = self.struct_types[(reference - TY_STRUCT_BASE) as usize];
+        let Some(arguments) = self.interface_reference_arguments(reference, actual) else {
+            return false;
+        };
+        let arguments = arguments.to_vec();
+        let start = reference.prop_start as usize;
+        arguments.iter().enumerate().all(|(index, &argument)| {
+            self.types_structurally_equal(self.type_list[start + index], argument)
+        })
+    }
+
+    pub(super) fn infer_generic_interface_ref(
+        &mut self, pattern: u32, actual: u32, bindings: usize, depth: u32, merge: bool,
+    ) -> bool {
+        if !self.has_generic_interface_ref(pattern) {
+            return false;
+        }
+        let pattern = self.struct_types[(pattern - TY_STRUCT_BASE) as usize];
+        let first = pattern.prop_start as usize;
+        let end = first + pattern.prop_count as usize;
+        if !self.type_list[first..end].iter().any(|&ty| self.matching_binding(ty, bindings).is_some()) {
+            return false;
+        }
+        let Some(arguments) = self.interface_reference_arguments(pattern, actual) else {
+            return false;
+        };
+        let arguments = arguments.to_vec();
+        for (index, argument) in arguments.into_iter().enumerate() {
+            self.infer_type_argument(self.type_list[first + index], argument, bindings, depth + 1, merge);
+        }
+        true
+    }
+
+    pub(super) fn wrapped_interface_argument(&self, pattern: u32, actual: u32, variable: u32) -> Option<u32> {
+        if !self.has_generic_interface_ref(pattern) {
+            return None;
+        }
+        let pattern = self.struct_types[(pattern - TY_STRUCT_BASE) as usize];
+        if pattern.prop_count != 1 || self.type_list[pattern.prop_start as usize] != variable {
+            return None;
+        }
+        let arguments = self.interface_reference_arguments(pattern, actual)?;
+        arguments.first().copied()
+    }
+
+    // Substituting a recursive reference only replaces its arguments. Its
+    // properties are materialized at a structural relation or property read.
+    pub(super) fn interface_reference_for_relation(&mut self, ty: u32) -> Option<u32> {
+        if !self.has_generic_interface_ref(ty) {
+            return Some(ty);
+        }
+        let reference = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        let symbol = reference.type_sym_id;
+        let info = &self.bound.symbols[symbol as usize];
+        let pos = info.name_start;
+        if self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED == 0 || self.struct_depth >= MAX_STRUCT_DEPTH {
+            self.conditionals.relation_error.get_or_insert(CheckError {
+                pos, reason: "recursive generic interface specialization",
+            });
+            return None;
+        }
+        let mut parameter = self.ast.node(declaration_head(self.ast, info.type_decl)).next_sibling;
+        let start = self.bindings.len();
+        let first = reference.prop_start as usize;
+        let result = (|| {
+            for index in first..first + reference.prop_count as usize {
+                let id = self.bound.decl_symbols[parameter as usize];
+                let ty = self.resolve_type_symbol(id)?;
+                self.bindings.push(TypeBinding { parameter: ty, argument: self.type_list[index] });
+                parameter = self.ast.node(parameter).next_sibling;
+            }
+            self.instantiate_bound_type_reference(symbol, self.type_sym_types[symbol as usize], start, pos, 0)
+        })();
+        self.bindings.truncate(start);
+        match result {
+            Ok(ty) => Some(ty),
+            Err(error) => {
+                self.conditionals.relation_error.get_or_insert(error);
+                None
+            }
+        }
+    }
+}

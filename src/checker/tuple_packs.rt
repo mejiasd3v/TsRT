@@ -117,17 +117,29 @@ impl<'a> Checker<'a> {
             return false;
         }
         let actual = self.call_target(actual);
-        let Some(signature) = self.callable_type(actual) else {
+        let Some(mut signature) = self.callable_type(actual) else {
             if self.overload_slot(actual).is_some() {
                 self.conditionals.inference_error = Some(CheckError { pos, reason: "conditional inference from an overload set" });
             }
             return true;
         };
-        if signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 || signature.kind == STRUCT_PACKED_CALLABLE {
+        if signature.kind == STRUCT_PACKED_CALLABLE {
             self.conditionals.inference_error = Some(CheckError {
-                pos, reason: "conditional capture of a generic parameter suffix",
+                pos, reason: "conditional capture of an unresolved parameter suffix",
             });
             return true;
+        }
+        if signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 {
+            match self.erase_signature_parameters(actual, signature, pos, TY_UNKNOWN) {
+                Ok(instantiated) => {
+                    self.conditionals.signature_instantiations.push((actual, instantiated));
+                    signature = self.callable_type(instantiated).unwrap();
+                }
+                Err(error) => {
+                    self.conditionals.inference_error = Some(error);
+                    return true;
+                }
+            }
         }
         let arity = CallArity::from_signature(signature);
         let first = pattern.prop_start as usize;

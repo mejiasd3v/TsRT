@@ -29,6 +29,7 @@ pub use unused::{
 };
 mod signatures;
 mod function_overloads;
+mod generic_interface_refs;
 mod spreads;
 mod observer;
 mod regexp;
@@ -159,6 +160,7 @@ const STRUCT_MAPPED: u8 = 21;
 const STRUCT_RECURSIVE_CONDITIONAL_REF: u8 = 22;
 const STRUCT_NON_PRIMITIVE: u8 = 23;
 const STRUCT_CAPTURED_PARAMETER_SUFFIX: u8 = 24;
+const STRUCT_GENERIC_INTERFACE_REF: u8 = 25;
 const STRUCT_STRING_MAPPING: u8 = 26;
 
 fn is_callable_type_kind(kind: u8) -> bool {
@@ -966,7 +968,7 @@ impl CheckedProgram {
             let idx = (ty - TY_STRUCT_BASE) as usize;
             if idx < self.struct_types.len() {
                 return match self.struct_types[idx].kind {
-                    STRUCT_OBJECT | STRUCT_CLASS_VALUE | STRUCT_NON_PRIMITIVE => TAG_OBJECT,
+                    STRUCT_OBJECT | STRUCT_CLASS_VALUE | STRUCT_NON_PRIMITIVE | STRUCT_GENERIC_INTERFACE_REF => TAG_OBJECT,
                     STRUCT_ARRAY => TAG_ARRAY,
                     STRUCT_UNION => TAG_UNION,
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
@@ -1788,6 +1790,7 @@ struct Checker<'a> {
     union_scratch: Vec<u32>,
     intersection_scratch: Vec<u32>,
     has_intersections: bool,
+    has_generic_interface_refs: bool,
     comparing_assertion: bool,
     tuple_scratch: Vec<u32>,
     tuple_pack_parts: Vec<TuplePackPart>,
@@ -1922,6 +1925,7 @@ impl<'a> Checker<'a> {
             union_scratch: Vec::new(),
             intersection_scratch: Vec::new(),
             has_intersections: false,
+            has_generic_interface_refs: false,
             comparing_assertion: false,
             tuple_scratch: Vec::new(),
             tuple_pack_parts: Vec::new(),
@@ -3658,27 +3662,50 @@ impl<'a> Checker<'a> {
     fn erase_comparison_signature(
         &mut self, ty: u32, signature: StructType, pos: u32,
     ) -> Result<u32, CheckError> {
+        // Comparability erases each signature's own parameters to any.
+        self.erase_signature_parameters(ty, signature, pos, TY_ANY)
+    }
+
+    fn erase_signature_parameters(
+        &mut self, ty: u32, signature: StructType, pos: u32, fallback: u32,
+    ) -> Result<u32, CheckError> {
         let count = signature.table_mask & CALLABLE_TYPE_COUNT_MASK;
         if count == 0 {
             return Ok(ty);
         }
-        // TypeScript's comparable relation erases each signature's own generic
-        // parameters to any. Assignment continues to check the original types.
         let bindings = self.bindings.len();
         let first = signature.prop_start as usize;
-        for i in first..first + count as usize {
-            self.bindings.push(TypeBinding { parameter: self.type_list[i], argument: TY_ANY });
-        }
         let scratch = self.callable_scratch.len();
-        for i in first + count as usize..first + signature.prop_count as usize {
-            let param = self.substitute_type(self.type_list[i], bindings, pos, 0)?;
-            self.callable_scratch.push(param);
-        }
-        let result = self.substitute_type(signature.type_sym_id, bindings, pos, 0)?;
-        let receiver = self.substitute_type(self.signature_receiver(signature), bindings, pos, 0)?;
-        let predicate = self.substitute_predicate(self.signature_predicate(signature), bindings, pos, 0)?;
+        let result = (|| {
+            for i in first..first + count as usize {
+                let parameter = self.type_list[i];
+                let constraint = self.type_parameter_constraint(parameter);
+                let argument = if fallback == TY_UNKNOWN && constraint != TY_UNRESOLVED {
+                    self.substitute_type(constraint, bindings, pos, 0)?
+                } else {
+                    fallback
+                };
+                self.bindings.push(TypeBinding { parameter, argument });
+            }
+            for i in first + count as usize..first + signature.prop_count as usize {
+                let parameter = self.substitute_type(self.type_list[i], bindings, pos, 0)?;
+                self.callable_scratch.push(parameter);
+            }
+            let result = self.substitute_type(signature.type_sym_id, bindings, pos, 0)?;
+            let receiver = self.substitute_type(self.signature_receiver(signature), bindings, pos, 0)?;
+            let predicate = self.substitute_predicate(self.signature_predicate(signature), bindings, pos, 0)?;
+            Ok((result, receiver, predicate))
+        })();
         self.bindings.truncate(bindings);
-        Ok(self.finish_callable_signature(scratch, signature.table_mask & !CALLABLE_TYPE_COUNT_MASK, result, receiver, predicate))
+        match result {
+            Ok((result, receiver, predicate)) => Ok(self.finish_callable_signature(
+                scratch, signature.table_mask & !CALLABLE_TYPE_COUNT_MASK, result, receiver, predicate,
+            )),
+            Err(error) => {
+                self.callable_scratch.truncate(scratch);
+                Err(error)
+            }
+        }
     }
 
     fn object_types_comparable(&mut self, target: u32, source: u32, pos: u32) -> Result<bool, CheckError> {
@@ -4297,6 +4324,10 @@ impl<'a> Checker<'a> {
     fn lookup_prop_on_type(&mut self, ty: u32, name: &[u8], hash: u64) -> Option<(u32, bool)> {
         if ty >= TY_STRUCT_BASE {
             let st = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            if st.kind == STRUCT_GENERIC_INTERFACE_REF {
+                let concrete = self.interface_reference_for_relation(ty)?;
+                return self.lookup_prop_on_type(concrete, name, hash);
+            }
             if st.kind == STRUCT_OBJECT {
                 if let Some((_, p)) = self.lookup_object_prop_with_hash(ty, name, hash) {
                     return Some((p.ty, p.is_optional()));
@@ -4682,6 +4713,19 @@ impl<'a> Checker<'a> {
         if self.check_conditional_relation(target, source) {
             return false;
         }
+        if self.has_generic_interface_refs
+            && (self.has_generic_interface_ref(target) || self.has_generic_interface_ref(source))
+        {
+            if self.equivalent_generic_interface_references(target, source) {
+                return true;
+            }
+            let (Some(target), Some(source)) = (
+                self.interface_reference_for_relation(target), self.interface_reference_for_relation(source),
+            ) else {
+                return false;
+            };
+            return self.is_assignable(target, source);
+        }
         if let Some((start, end)) = self.union_range(source) {
             let mut i = start;
             while i < end {
@@ -4807,7 +4851,7 @@ impl<'a> Checker<'a> {
             return true;
         }
         if let Some(want) = self.callable_type(target) {
-            let source = self.call_target(source);
+            let source = self.conditional_signature_for_relation(self.call_target(source));
             if let Some(got) = self.callable_type(source) {
                 return self.compare_callables(target, source, want, got, false);
             }
@@ -5874,6 +5918,9 @@ impl<'a> Checker<'a> {
         if slot.kind == STRUCT_RECURSIVE_CONDITIONAL_REF {
             return self.substitute_recursive_conditional_ref(ty, slot, start, pos, depth);
         }
+        if slot.kind == STRUCT_GENERIC_INTERFACE_REF {
+            return self.substitute_generic_interface_ref(slot, start, pos, depth);
+        }
         if slot.kind == STRUCT_CONDITIONAL_REST_CALLABLE {
             return self.substitute_conditional_rest(ty, start, pos, depth);
         }
@@ -6120,6 +6167,9 @@ impl<'a> Checker<'a> {
             if (self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE) != 0
                 && (self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED) == 0
             {
+                if self.interface_member {
+                    return Ok(self.defer_generic_interface_ref(symbol, start));
+                }
                 return Err(CheckError { pos, reason: "recursive generic interface specialization" });
             }
             let result = self.substitute_type(template, start, pos, depth)?;
@@ -9190,9 +9240,25 @@ impl<'a> Checker<'a> {
         Ok(self.finish_callable_signature(scratch, flags, ret, TY_UNRESOLVED, predicate))
     }
 
+    fn nullable_callable_context(&self, ty: u32) -> u32 {
+        let ty = self.method_without_optional(ty);
+        let Some((start, end)) = self.union_range(ty) else { return ty; };
+        let mut candidate = NONE;
+        for &arm in &self.type_list[start..end] {
+            if matches!(arm, TY_NULL | TY_UNDEFINED) {
+                continue;
+            }
+            if candidate != NONE || self.callable_type(self.call_target(arm)).is_none() {
+                return ty;
+            }
+            candidate = arm;
+        }
+        if candidate == NONE { ty } else { candidate }
+    }
+
     fn check_callable_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
         let pos = self.ast.node(id).data;
-        let context = self.method_without_optional(context);
+        let context = self.nullable_callable_context(context);
         if self.callable_cache.is_empty() {
             self.callable_cache.resize(self.ast.nodes.len(), None);
         }
@@ -9693,6 +9759,9 @@ impl<'a> Checker<'a> {
         if pattern < TY_STRUCT_BASE || actual == TY_ERROR || depth >= MAX_STRUCT_DEPTH {
             return;
         }
+        if self.has_generic_interface_refs && self.infer_generic_interface_ref(pattern, actual, start, depth, merge) {
+            return;
+        }
         if self.conditionals.tuple_rest_templates
             && (self.infer_tuple_rest_callable(pattern, actual, start, depth, merge)
                 || self.infer_conditional_packed_callable(pattern, actual, start, depth))
@@ -9826,12 +9895,35 @@ impl<'a> Checker<'a> {
                         // Multiple unconstrained candidates in one union have no unique inference.
                         variable = TY_UNRESOLVED;
                     }
-                } else if self.is_assignable(arm, actual) {
+                } else if (self.has_generic_interface_refs
+                    && self.infer_generic_interface_ref(arm, actual, start, depth, merge))
+                    || self.is_assignable(arm, actual)
+                {
                     return;
                 }
             }
             if variable != NONE && variable != TY_UNRESOLVED {
                 if let Some((actual_start, actual_end)) = self.union_range(actual) {
+                    if self.has_generic_interface_refs {
+                        let mut wrapped = NONE;
+                        for index in actual_start..actual_end {
+                            let candidate = self.type_list[index];
+                            let inner = (from..end).find_map(|arm| {
+                                self.wrapped_interface_argument(self.type_list[arm], candidate, variable)
+                            });
+                            if let Some(inner) = inner {
+                                // A matching wrapper provides higher-priority
+                                // evidence than the union's naked parameter.
+                                if wrapped == NONE || self.is_assignable(inner, wrapped) {
+                                    wrapped = inner;
+                                }
+                            }
+                        }
+                        if wrapped != NONE {
+                            self.infer_type_argument(variable, wrapped, start, depth + 1, merge);
+                            return;
+                        }
+                    }
                     let scratch = self.union_scratch.len();
                     let mut j = actual_start;
                     while j < actual_end {
@@ -10028,7 +10120,7 @@ impl<'a> Checker<'a> {
     fn check_inferred_callback(&mut self, id: u32, expected: u32, bindings: usize) -> Result<u32, CheckError> {
         let pos = self.ast.node(id).data;
         let want = self.substitute_type(expected, bindings, pos, 0)?;
-        if let Some(signature) = self.callable_type(self.method_without_optional(want)) {
+        if let Some(signature) = self.callable_type(self.call_target(self.nullable_callable_context(want))) {
             let (_, first) = callable_expression_head(self.ast, id);
             let (mut child, _) = self.skip_type_parameters(first);
             let mut index = 0usize;
@@ -10110,7 +10202,7 @@ impl<'a> Checker<'a> {
                 }
                 let inner = unwrap_parens(self.ast, arg);
                 let k = self.ast.node(inner).kind;
-                if is_callable_expression(k) && self.callable_type(self.method_without_optional(pattern)).is_some() {
+                if is_callable_expression(k) && self.callable_type(self.call_target(self.nullable_callable_context(pattern))).is_some() {
                     // Fixed inputs and the call site's expected result can determine
                     // contextual parameter types before the callback contributes its result.
                     self.args_buf.push((TY_UNRESOLVED, TY_UNRESOLVED));
@@ -14223,7 +14315,7 @@ impl<'a> Checker<'a> {
             || matches!(ty, TY_ANY | TY_ERROR | TY_EMPTY_ARRAY | TY_FUNCTION)
             || ty >= TY_STRUCT_BASE && {
                 let kind = self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind;
-                is_callable_type_kind(kind) || matches!(kind, STRUCT_OVERLOAD | STRUCT_CLASS_VALUE | STRUCT_NON_PRIMITIVE)
+                is_callable_type_kind(kind) || matches!(kind, STRUCT_OVERLOAD | STRUCT_CLASS_VALUE | STRUCT_NON_PRIMITIVE | STRUCT_GENERIC_INTERFACE_REF)
             }
     }
 

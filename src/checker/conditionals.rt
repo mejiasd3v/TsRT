@@ -47,6 +47,8 @@ pub(super) struct Conditionals {
     suspending: u32,
     steps: u32,
     pub(super) matching: Option<u32>,
+    pub(super) signature_instantiations: Vec<(u32, u32)>,
+    comparing_pattern: bool,
     pub(super) inference_error: Option<CheckError>,
     pub(super) relation_error: Option<CheckError>,
 }
@@ -504,12 +506,24 @@ impl<'a> Checker<'a> {
         result
     }
 
+    pub(super) fn conditional_signature_for_relation(&self, source: u32) -> u32 {
+        if self.conditionals.comparing_pattern {
+            if let Some((_, instantiated)) = self.conditionals.signature_instantiations.iter()
+                .rev().find(|&&(original, _)| original == source)
+            {
+                return *instantiated;
+            }
+        }
+        source
+    }
+
     fn conditional_input_pending(&self, input: u32, shape: ConditionalType, pattern: bool) -> Result<bool, CheckError> {
         if input < TY_STRUCT_BASE {
             return Ok(false);
         }
         let mut pending = vec![input];
         let mut seen = Vec::new();
+        let mut local_parameters = Vec::new();
         while let Some(ty) = pending.pop() {
             if ty == NONE || ty < TY_STRUCT_BASE || seen.contains(&ty) {
                 continue;
@@ -520,10 +534,23 @@ impl<'a> Checker<'a> {
             seen.push(ty);
             let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             let first = slot.prop_start as usize;
+            if is_callable_type_kind(slot.kind) {
+                let count = (slot.table_mask & CALLABLE_TYPE_COUNT_MASK) as usize;
+                for &parameter in &self.type_list[first..first + count] {
+                    local_parameters.push(parameter);
+                    let data = self.struct_types[(parameter - TY_STRUCT_BASE) as usize];
+                    pending.push(data.prop_start);
+                    pending.push(data.prop_count);
+                }
+                let receiver = usize::from(slot.kind == STRUCT_PACKED_CALLABLE);
+                pending.extend_from_slice(&self.type_list[first + count..first + slot.prop_count as usize + receiver]);
+                pending.push(slot.type_sym_id);
+                continue;
+            }
             match slot.kind {
                 STRUCT_TYPE_PARAMETER => {
-                    if !pattern || (ty != shape.distribute
-                        && !self.conditionals.inferred[shape.infer_start..shape.infer_end].contains(&ty))
+                    if !local_parameters.contains(&ty) && (!pattern || (ty != shape.distribute
+                        && !self.conditionals.inferred[shape.infer_start..shape.infer_end].contains(&ty)))
                     {
                         return Ok(true);
                     }
@@ -534,21 +561,13 @@ impl<'a> Checker<'a> {
                     pending.push(slot.prop_count);
                     pending.push(slot.type_sym_id);
                 }
-                STRUCT_RECURSIVE_CONDITIONAL_REF | STRUCT_CAPTURED_PARAMETER_SUFFIX => {
+                STRUCT_RECURSIVE_CONDITIONAL_REF | STRUCT_CAPTURED_PARAMETER_SUFFIX | STRUCT_GENERIC_INTERFACE_REF => {
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
-                }
-                STRUCT_PACKED_CALLABLE => {
-                    pending.extend_from_slice(&self.type_list[first..=first + slot.prop_count as usize]);
-                    pending.push(slot.type_sym_id);
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
                 STRUCT_STRING_MAPPING => pending.push(self.type_list[first]),
-                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD
-                | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE => {
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD => {
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
-                    if is_callable_type_kind(slot.kind) {
-                        pending.push(slot.type_sym_id);
-                    }
                 }
                 STRUCT_OBJECT => {
                     pending.extend(self.props[first..first + slot.prop_count as usize].iter().map(|property| property.ty));
@@ -654,7 +673,9 @@ impl<'a> Checker<'a> {
         if shape.distribute != NONE {
             self.bindings.push(TypeBinding { parameter: shape.distribute, argument: check });
         }
+        let instantiations = self.conditionals.signature_instantiations.len();
         let result = self.reduce_bound_conditional_arm(shape, check, bindings, start, depth);
+        self.conditionals.signature_instantiations.truncate(instantiations);
         self.bindings.truncate(start);
         result
     }
@@ -727,7 +748,11 @@ impl<'a> Checker<'a> {
             let when_false = self.substitute_type(shape.when_false, bindings, shape.pos, depth + 1)?;
             return Ok(self.union_of(when_true, when_false));
         }
-        let branch = if self.is_assignable(bound, check) { shape.when_true } else { shape.when_false };
+        let previous = self.conditionals.comparing_pattern;
+        self.conditionals.comparing_pattern = !self.conditionals.signature_instantiations.is_empty();
+        let matched = self.is_assignable(bound, check);
+        self.conditionals.comparing_pattern = previous;
+        let branch = if matched { shape.when_true } else { shape.when_false };
         self.substitute_type(branch, bindings, shape.pos, depth + 1)
     }
 
