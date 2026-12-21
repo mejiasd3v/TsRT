@@ -20,11 +20,11 @@ struct ConditionalType {
 }
 
 #[derive(Clone, Copy)]
-struct ConditionalRest {
-    tuple: u32,
-    receiver: u32,
-    result: u32,
-    pos: u32,
+pub(super) struct ConditionalRest {
+    pub(super) tuple: u32,
+    pub(super) receiver: u32,
+    pub(super) result: u32,
+    pub(super) pos: u32,
 }
 
 #[derive(Default)]
@@ -64,7 +64,7 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn conditional_rest_callable(&self, ty: u32) -> Option<ConditionalRest> {
+    pub(super) fn conditional_rest_callable(&self, ty: u32) -> Option<ConditionalRest> {
         let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
         (slot.kind == STRUCT_CONDITIONAL_REST_CALLABLE).then_some(ConditionalRest {
             tuple: slot.prop_start, receiver: slot.prop_count, result: slot.type_sym_id, pos: slot.table_offset,
@@ -77,6 +77,18 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn check_conditional_relation(&mut self, target: u32, source: u32) -> bool {
+        if self.conditionals.tuple_rest_templates {
+            if let Some(pack) = self.packed_callable_slot(target).or_else(|| self.packed_callable_slot(source)) {
+                self.conditionals.relation_error = Some(CheckError { pos: pack.table_offset, reason: "relation with an unresolved tuple rest signature" });
+                return true;
+            }
+        }
+        if !self.tuple_pack_parts.is_empty() {
+            if let Some(pack) = self.tuple_pack_slot(target).or_else(|| self.tuple_pack_slot(source)) {
+                self.conditionals.relation_error = Some(CheckError { pos: pack.table_offset, reason: "relation with an unresolved tuple pack" });
+                return true;
+            }
+        }
         if self.conditionals.types.is_empty() && !self.conditionals.tuple_rest_templates {
             return false;
         }
@@ -90,6 +102,13 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn require_reduced_conditional(&self, ty: u32, pos: u32) -> Result<u32, CheckError> {
+        if !self.tuple_pack_parts.is_empty() && (self.tuple_pack_slot(ty).is_some()
+            || self.union_range(ty).is_some_and(|(start, end)| {
+                self.type_list[start..end].iter().any(|&arm| self.tuple_pack_slot(arm).is_some())
+            }))
+        {
+            return Err(CheckError { pos, reason: "use of an unresolved tuple pack" });
+        }
         if ty < TY_STRUCT_BASE || (self.conditionals.types.is_empty() && !self.conditionals.tuple_rest_templates) {
             return Ok(ty);
         }
@@ -104,14 +123,18 @@ impl<'a> Checker<'a> {
     pub(super) fn tuple_rest_parameter(&mut self, parts: &parser::ParameterParts)
         -> Result<Option<u32>, CheckError>
     {
-        if parts.rest == NONE || (!self.has_generic_clauses && self.conditionals.active_infers.is_empty()
-            && self.conditionals.tuple_captures.is_empty())
-        {
+        if parts.rest == NONE {
             return Ok(None);
         }
         let mut annotation = parts.type_node;
         while self.ast.node(annotation).kind == NODE_PARENTHESIZED_TYPE {
             annotation = self.ast.node(annotation).first_child;
+        }
+        if self.ast.node(annotation).kind == NODE_TUPLE_TYPE {
+            return Ok(Some(self.resolve_type_node(parts.type_node)?));
+        }
+        if !self.has_generic_clauses && self.conditionals.active_infers.is_empty() && self.conditionals.tuple_captures.is_empty() {
+            return Ok(None);
         }
         if self.ast.node(annotation).kind == NODE_INFER_TYPE
             && self.conditionals.active_infers.iter().any(|&(node, _)| node == annotation)
@@ -148,9 +171,9 @@ impl<'a> Checker<'a> {
         Ok(None)
     }
 
-    fn has_tuple_rest_constraint(&self, ty: u32) -> bool {
+    pub(super) fn has_tuple_rest_constraint(&self, ty: u32) -> bool {
         let constraint = self.effective_constraint(ty);
-        self.is_struct_array(constraint) || self.tuple_range(constraint).is_some()
+        self.is_struct_array(constraint) || self.tuple_range(constraint).is_some() || self.tuple_pack_slot(constraint).is_some()
     }
 
     pub(super) fn defer_conditional_rest(&mut self, tuple: u32, receiver: u32, result: u32, pos: u32) -> u32 {
@@ -170,6 +193,18 @@ impl<'a> Checker<'a> {
         let tuple = self.substitute_type(template.tuple, start, pos, depth + 1)?;
         let receiver = self.substitute_type(template.receiver, start, pos, depth + 1)?;
         let result = self.substitute_type(template.result, start, pos, depth + 1)?;
+        if tuple == template.tuple && receiver == template.receiver && result == template.result {
+            return Ok(ty);
+        }
+        self.finish_tuple_rest_callable(tuple, receiver, result, template.pos)
+    }
+
+    pub(super) fn finish_tuple_rest_callable(&mut self, tuple: u32, receiver: u32, result: u32, pos: u32)
+        -> Result<u32, CheckError>
+    {
+        if tuple == TY_ERROR {
+            return Ok(TY_ERROR);
+        }
         if let Some((first, end)) = self.tuple_range(tuple) {
             let scratch = self.callable_scratch.len();
             self.callable_scratch.extend_from_slice(&self.type_list[first..end]);
@@ -181,14 +216,10 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(element);
             return Ok(self.finish_callable_with_receiver(scratch, REST_PARAMETER, result, receiver));
         }
-        if self.is_type_parameter(tuple) {
-            return Ok(if tuple == template.tuple && receiver == template.receiver && result == template.result {
-                ty
-            } else {
-                self.defer_conditional_rest(tuple, receiver, result, template.pos)
-            });
+        if self.is_type_parameter(tuple) || self.tuple_pack_slot(tuple).is_some() {
+            return Ok(self.defer_conditional_rest(tuple, receiver, result, pos));
         }
-        Err(CheckError { pos: template.pos, reason: "rest capture did not produce a fixed tuple or an array" })
+        Err(CheckError { pos, reason: "rest capture did not produce a fixed tuple or an array" })
     }
 
     fn capture_fixed_parameters(&mut self, signature: StructType, pos: u32) -> Result<u32, CheckError> {
@@ -399,7 +430,7 @@ impl<'a> Checker<'a> {
                         return Ok(true);
                     }
                 }
-                STRUCT_CONDITIONAL | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => return Ok(true),
+                STRUCT_CONDITIONAL | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_TUPLE_PACK => return Ok(true),
                 STRUCT_CONDITIONAL_REST_CALLABLE => {
                     pending.push(slot.prop_start);
                     pending.push(slot.prop_count);

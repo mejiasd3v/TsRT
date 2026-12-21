@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::parser::NODE_REST_TYPE;
+
+const DIAG_REST_ELEMENT_NOT_ARRAY: u32 = 2574;
+const MAX_TUPLE_PACK_ELEMENTS: usize = 512;
+
+#[derive(Clone, Copy)]
+pub(super) struct TuplePackPart {
+    pub(super) ty: u32,
+    pub(super) spread: bool,
+    pos: u32,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn tuple_pack_slot(&self, ty: u32) -> Option<StructType> {
+        let slot = *self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+        (slot.kind == STRUCT_TUPLE_PACK).then_some(slot)
+    }
+
+    pub(super) fn packed_callable_slot(&self, ty: u32) -> Option<StructType> {
+        let slot = *self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+        (slot.kind == STRUCT_PACKED_CALLABLE).then_some(slot)
+    }
+
+    pub(super) fn finish_packed_callable(
+        &mut self, scratch: usize, flags: u32, tuple: u32, receiver: u32, result: u32, pos: u32,
+    ) -> Result<Option<u32>, CheckError> {
+        if self.callable_scratch.len() == scratch {
+            return Ok(None);
+        }
+        if flags & OPTIONAL_PARAMETER_MASK != 0 {
+            return Err(CheckError { pos, reason: "optional prefix before a tuple rest parameter" });
+        }
+        if let Some((first, end)) = self.tuple_range(tuple) {
+            self.callable_scratch.extend_from_slice(&self.type_list[first..end]);
+            return Ok(Some(self.finish_callable_with_receiver(scratch, flags & !REST_PARAMETER, result, receiver)));
+        }
+        if !self.is_type_parameter(tuple) && self.tuple_pack_slot(tuple).is_none() {
+            return Err(CheckError { pos, reason: "open tuple rest parameter with a fixed prefix" });
+        }
+        self.conditionals.tuple_rest_templates = true;
+        let count = self.callable_scratch.len() - scratch + 1;
+        let ty = self.alloc_struct_slot(STRUCT_PACKED_CALLABLE, result);
+        let slot = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        slot.prop_start = self.type_list.len() as u32;
+        slot.prop_count = count as u32;
+        slot.table_mask = flags;
+        slot.table_offset = pos;
+        self.type_list.extend_from_slice(&self.callable_scratch[scratch..]);
+        self.type_list.push(tuple);
+        self.type_list.push(receiver);
+        self.callable_scratch.truncate(scratch);
+        Ok(Some(ty))
+    }
+
+    pub(super) fn substitute_packed_signature(
+        &mut self, sig: StructType, bindings: usize, pos: u32, depth: u32, instantiate: bool,
+    ) -> Result<u32, CheckError> {
+        let start = sig.prop_start as usize;
+        let end = start + sig.prop_count as usize;
+        let count = (sig.table_mask & CALLABLE_TYPE_COUNT_MASK) as usize;
+        let tuple = self.substitute_type(self.type_list[end - 1], bindings, pos, depth + 1)?;
+        if instantiate && self.tuple_range(tuple).is_none() {
+            return Err(CheckError { pos, reason: "tuple rest application requires a closed parameter tuple" });
+        }
+        let receiver = self.substitute_type(self.signature_receiver(sig), bindings, pos, depth + 1)?;
+        let result = self.substitute_type(sig.type_sym_id, bindings, pos, depth + 1)?;
+        let scratch = self.callable_scratch.len();
+        let mut flags = sig.table_mask;
+        if instantiate {
+            flags &= !CALLABLE_TYPE_COUNT_MASK;
+        } else {
+            for index in start..start + count {
+                let ty = self.type_list[index];
+                let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+                if self.substitute_type(slot.prop_start, bindings, pos, depth + 1)? != slot.prop_start
+                    || self.substitute_type(slot.prop_count, bindings, pos, depth + 1)? != slot.prop_count
+                {
+                    return Err(CheckError { pos, reason: "outer type depends on a packed signature parameter constraint" });
+                }
+                self.callable_scratch.push(ty);
+            }
+        }
+        for index in start + count..end - 1 {
+            let value = self.substitute_type(self.type_list[index], bindings, pos, depth + 1)?;
+            self.callable_scratch.push(value);
+        }
+        if let Some(callable) = self.finish_packed_callable(scratch, flags, tuple, receiver, result, sig.table_offset)? {
+            return Ok(callable);
+        }
+        self.finish_tuple_rest_callable(tuple, receiver, result, sig.table_offset)
+    }
+
+    fn infer_packed_call_arguments(
+        &mut self, signature: StructType, bindings: usize, supplied: usize, receiver: CallReceiver, pos: u32,
+    ) -> Result<(), CheckError> {
+        let shape_error = CheckError { pos, reason: "tuple rest inference requires a receiver with a prefix and suffix pack" };
+        let receiver_error = CheckError { pos: receiver.pos, reason: "tuple rest inference from an optional, open, overloaded or generic receiver" };
+        let wanted = self.signature_receiver(signature);
+        let construct = self.construct_target(wanted);
+        let (pattern, actual) = if construct != NONE {
+            (construct, self.construct_target(receiver.ty))
+        } else {
+            (self.call_target(wanted), self.call_target(receiver.ty))
+        };
+        let Some(pattern) = self.conditional_rest_callable(pattern) else {
+            return Err(shape_error);
+        };
+        let Some(parts) = self.tuple_pack_slot(pattern.tuple) else {
+            return Err(shape_error);
+        };
+        let rest = self.type_list[(signature.prop_start + signature.prop_count - 1) as usize];
+        let first = parts.prop_start as usize;
+        let [prefix, suffix] = &self.tuple_pack_parts[first..first + parts.prop_count as usize] else {
+            return Err(shape_error);
+        };
+        if !prefix.spread || !suffix.spread || prefix.ty != rest || suffix.ty == rest {
+            return Err(shape_error);
+        }
+        let Some(prefix_binding) = self.matching_binding(prefix.ty, bindings) else {
+            return Err(shape_error);
+        };
+        let Some(suffix_binding) = self.matching_binding(suffix.ty, bindings) else {
+            return Err(shape_error);
+        };
+        let Some(actual) = self.callable_type(actual) else {
+            return Err(receiver_error);
+        };
+        let arity = CallArity::from_signature(actual);
+        if arity.rest || arity.fixed != arity.required || actual.table_mask & CALLABLE_TYPE_COUNT_MASK != 0
+            || actual.kind == STRUCT_PACKED_CALLABLE || self.signature_predicate(actual).is_some()
+        {
+            return Err(receiver_error);
+        }
+
+        // The number of bound arguments selects the split. The receiver supplies
+        // their expected types and still participates in the ordinary call check.
+        let fixed = CallArity::from_signature(signature).fixed;
+        let split = supplied.saturating_sub(fixed).min(arity.fixed);
+        let first = actual.prop_start as usize;
+        let scratch = self.tuple_scratch.len();
+        self.tuple_scratch.extend_from_slice(&self.type_list[first..first + split]);
+        self.bindings[prefix_binding].argument = self.finish_tuple(scratch);
+        self.tuple_scratch.extend_from_slice(&self.type_list[first + split..first + arity.fixed]);
+        self.bindings[suffix_binding].argument = self.finish_tuple(scratch);
+        let receiver_type = self.signature_receiver(actual);
+        if pattern.receiver != TY_UNRESOLVED {
+            let receiver_type = if receiver_type == TY_UNRESOLVED { TY_UNKNOWN } else { receiver_type };
+            self.infer_type_argument(pattern.receiver, receiver_type, bindings, 0, false);
+        }
+        self.infer_type_argument(pattern.result, actual.type_sym_id, bindings, 0, false);
+        if self.bindings[bindings..].iter().any(|b| b.argument == TY_UNRESOLVED) {
+            return Err(shape_error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn specialize_packed_call(
+        &mut self, sig: StructType, mut argument: u32, count: u32, supplied: usize, receiver: CallReceiver, pos: u32,
+    ) -> Result<u32, CheckError> {
+        let type_count = sig.table_mask & CALLABLE_TYPE_COUNT_MASK;
+        if count != 0 && count != type_count {
+            return Err(CheckError { pos, reason: "tuple rest call requires all type arguments" });
+        }
+        let first = argument;
+        let bindings = self.bindings.len();
+        let result = (|| {
+            for index in 0..type_count {
+                let parameter = self.type_list[(sig.prop_start + index) as usize];
+                let ty = if count == 0 {
+                    TY_UNRESOLVED
+                } else {
+                    let resolved = self.resolve_type_node(argument)?;
+                    argument = self.ast.node(argument).next_sibling;
+                    resolved
+                };
+                self.bindings.push(TypeBinding { parameter, argument: ty });
+            }
+            if count == 0 {
+                self.infer_packed_call_arguments(sig, bindings, supplied, receiver, pos)?;
+            }
+            let before = self.diagnostics.len();
+            self.finalize_type_arguments(bindings, first, count, pos)?;
+            if self.diagnostics.len() == before {
+                self.substitute_packed_signature(sig, bindings, pos, 0, true)
+            } else {
+                Ok(TY_ERROR)
+            }
+        })();
+        self.bindings.truncate(bindings);
+        result
+    }
+
+    pub(super) fn resolve_tuple_pack(&mut self, mut node: u32, prefix: usize, pos: u32) -> Result<u32, CheckError> {
+        let mut parts: Vec<TuplePackPart> = self.tuple_scratch[prefix..].iter().map(|&ty| {
+            TuplePackPart { ty, spread: false, pos }
+        }).collect();
+        self.tuple_scratch.truncate(prefix);
+        while node != NONE {
+            let element = *self.ast.node(node);
+            let spread = element.kind == NODE_REST_TYPE;
+            let ty = self.resolve_type_node(if spread { element.first_child } else { node })?;
+            parts.push(TuplePackPart { ty, spread, pos: self.ast.first_token_start(node) });
+            node = element.next_sibling;
+        }
+        self.finish_tuple_pack(parts.as_slice(), pos)
+    }
+
+    pub(super) fn substitute_tuple_pack(&mut self, slot: StructType, bindings: usize, pos: u32, depth: u32)
+        -> Result<u32, CheckError>
+    {
+        let start = slot.prop_start as usize;
+        let mut parts = Vec::with_capacity(slot.prop_count as usize);
+        for index in start..start + slot.prop_count as usize {
+            let mut part = self.tuple_pack_parts[index];
+            part.ty = self.substitute_type(part.ty, bindings, pos, depth + 1)?;
+            parts.push(part);
+        }
+        self.finish_tuple_pack(parts.as_slice(), slot.table_offset)
+    }
+
+    fn finish_tuple_pack(&mut self, parts: &[TuplePackPart], pos: u32) -> Result<u32, CheckError> {
+        let scratch = self.tuple_scratch.len();
+        let mut pending = false;
+        for part in parts {
+            if !part.spread {
+                self.tuple_scratch.push(part.ty);
+            } else if let Some((start, end)) = self.tuple_range(part.ty) {
+                self.tuple_scratch.extend_from_slice(&self.type_list[start..end]);
+            } else if self.tuple_pack_slot(part.ty).is_some() || self.is_type_parameter(part.ty) && self.has_tuple_rest_constraint(part.ty) {
+                pending = true;
+            } else if self.is_struct_array(part.ty) || part.ty == TY_ANY {
+                self.tuple_scratch.truncate(scratch);
+                if parts.len() != 1 {
+                    return Err(CheckError { pos: part.pos, reason: "open rest among tuple elements" });
+                }
+                return Ok(if part.ty == TY_ANY { self.get_or_create_array_type(TY_ANY) } else { part.ty });
+            } else {
+                self.tuple_scratch.truncate(scratch);
+                if part.ty != TY_ERROR {
+                    self.error_at(part.pos, DIAG_REST_ELEMENT_NOT_ARRAY);
+                }
+                return Ok(TY_ERROR);
+            }
+            if self.tuple_scratch.len() - scratch > MAX_TUPLE_PACK_ELEMENTS || parts.len() > MAX_TUPLE_PACK_ELEMENTS {
+                self.tuple_scratch.truncate(scratch);
+                return Err(CheckError { pos, reason: "tuple pack element limit" });
+            }
+        }
+        if !pending {
+            return Ok(self.finish_tuple(scratch));
+        }
+        self.tuple_scratch.truncate(scratch);
+        let ty = self.alloc_struct_slot(STRUCT_TUPLE_PACK, NONE);
+        let slot = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        slot.prop_start = self.tuple_pack_parts.len() as u32;
+        slot.prop_count = parts.len() as u32;
+        slot.table_offset = pos;
+        self.tuple_pack_parts.extend_from_slice(parts);
+        Ok(ty)
+    }
+}

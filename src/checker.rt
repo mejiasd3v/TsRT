@@ -17,6 +17,7 @@
 
 mod classes;
 mod conditionals;
+mod tuple_packs;
 mod unused;
 
 pub use unused::{
@@ -36,6 +37,7 @@ use spreads::CallArgument;
 use signatures::{ObjectSignatures, NO_SIGNATURES};
 use function_overloads::{FunctionOverloads, DIAG_OVERLOAD_PARAMETER_INITIALIZER};
 use conditionals::Conditionals;
+use tuple_packs::TuplePackPart;
 
 use crate::binder::{
     ambient_declaration, callable_expression_head, declaration_head, hash_bytes, is_callable_expression, is_callable_scope,
@@ -143,9 +145,11 @@ const STRUCT_CONDITIONAL: u8 = 15;
 const STRUCT_CALLABLE_PREDICATE: u8 = 16;
 const STRUCT_CALLABLE_RECEIVER_PREDICATE: u8 = 17;
 const STRUCT_CONDITIONAL_REST_CALLABLE: u8 = 18;
+const STRUCT_TUPLE_PACK: u8 = 19;
+const STRUCT_PACKED_CALLABLE: u8 = 20;
 
 fn is_callable_type_kind(kind: u8) -> bool {
-    matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE)
+    matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
 }
 
 const METHOD_CALLABLE: u32 = 1 << 31;
@@ -1750,6 +1754,7 @@ struct Checker<'a> {
     has_intersections: bool,
     comparing_assertion: bool,
     tuple_scratch: Vec<u32>,
+    tuple_pack_parts: Vec<TuplePackPart>,
     callable_scratch: Vec<u32>,
     method_params: Vec<(u32, u32)>,
     method_param_floor: usize,
@@ -1878,6 +1883,7 @@ impl<'a> Checker<'a> {
             has_intersections: false,
             comparing_assertion: false,
             tuple_scratch: Vec::new(),
+            tuple_pack_parts: Vec::new(),
             callable_scratch: Vec::new(),
             method_params: Vec::new(),
             method_param_floor: 0,
@@ -3167,7 +3173,7 @@ impl<'a> Checker<'a> {
         if ty >= TY_STRUCT_BASE {
             let mut slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             slot.prop_count -= match slot.kind {
-                STRUCT_CALLABLE => 0,
+                STRUCT_CALLABLE | STRUCT_PACKED_CALLABLE => 0,
                 STRUCT_CALLABLE_RECEIVER => 1,
                 STRUCT_CALLABLE_PREDICATE => 2,
                 STRUCT_CALLABLE_RECEIVER_PREDICATE => 3,
@@ -3282,7 +3288,7 @@ impl<'a> Checker<'a> {
 
     // The slot returned by callable_type excludes the appended metadata from its arity.
     fn signature_receiver(&self, signature: StructType) -> u32 {
-        if matches!(signature.kind, STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_RECEIVER_PREDICATE) {
+        if matches!(signature.kind, STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE) {
             self.type_list[(signature.prop_start + signature.prop_count) as usize]
         } else {
             TY_UNRESOLVED
@@ -5649,6 +5655,12 @@ impl<'a> Checker<'a> {
         if slot.kind == STRUCT_CONDITIONAL_REST_CALLABLE {
             return self.substitute_conditional_rest(ty, start, pos, depth);
         }
+        if slot.kind == STRUCT_TUPLE_PACK {
+            return self.substitute_tuple_pack(slot, start, pos, depth);
+        }
+        if slot.kind == STRUCT_PACKED_CALLABLE {
+            return self.substitute_packed_signature(slot, start, pos, depth, false);
+        }
         if slot.kind == STRUCT_TYPE_PARAMETER {
             let mut i = start;
             while i < self.bindings.len() {
@@ -6385,6 +6397,11 @@ impl<'a> Checker<'a> {
             let scratch = self.tuple_scratch.len();
             let mut elem = n.first_child;
             while elem != NONE {
+                if self.ast.node(elem).kind == parser::NODE_REST_TYPE {
+                    let result = self.resolve_tuple_pack(elem, scratch, n.data);
+                    self.struct_depth -= 1;
+                    return result;
+                }
                 let ty = self.resolve_type_node(elem)?;
                 self.tuple_scratch.push(ty);
                 elem = self.ast.node(elem).next_sibling;
@@ -6687,8 +6704,8 @@ impl<'a> Checker<'a> {
             }
             self.add_parameter(&parameter, &mut arity);
             if let Some(tuple) = self.tuple_rest_parameter(&parameter)? {
-                if cur != first_param || type_params != 0 || method {
-                    return Err(CheckError { pos: self.ast.node(name).data, reason: "tuple rest signature with fixed or local generic parameters" });
+                if self.is_conditional_capture(tuple) && (cur != first_param || type_params != 0 || method) {
+                    return Err(CheckError { pos: self.ast.node(name).data, reason: "conditional capture with fixed or generic parameters" });
                 }
                 captured_rest = Some((tuple, self.ast.first_token_start(parameter.type_node)));
                 self.observe_parameter_type(cur, tuple);
@@ -6729,9 +6746,12 @@ impl<'a> Checker<'a> {
             if predicate.is_some() {
                 return Err(CheckError { pos, reason: "predicate on a tuple rest signature" });
             }
-            self.callable_scratch.truncate(scratch);
             self.method_params.truncate(names_start);
-            return Ok(self.defer_conditional_rest(tuple, receiver, ret, pos));
+            if let Some(signature) = self.finish_packed_callable(scratch, flags, tuple, receiver, ret, pos)? {
+                return Ok(signature);
+            }
+            self.callable_scratch.truncate(scratch);
+            return self.finish_tuple_rest_callable(tuple, receiver, ret, pos);
         }
         let ty = self.finish_callable_signature(scratch, flags, ret, receiver, predicate);
         self.method_params.truncate(names_start);
@@ -9222,7 +9242,7 @@ impl<'a> Checker<'a> {
             if spread != NONE && !valid_type_count {
                 return Err(CheckError { pos: self.ast.node(spread).data, reason: "spread call with mismatched type argument count" });
             }
-            if !self.collect_call_arguments(first_arg, spread, arity)? {
+            if !self.collect_call_arguments(first_arg, spread, arity, false)? {
                 self.direct_self_call = save_direct_self;
                 if generic_count != 0 {
                     return Ok(TY_ERROR);
@@ -10249,6 +10269,14 @@ impl<'a> Checker<'a> {
         if !self.callable_accepts_type_argument_count(sig, type_arg_count) {
             self.error_at(self.ast.first_token_start(first_type_arg), DIAG_WRONG_TYPE_ARG_COUNT);
             return Ok(TY_ERROR);
+        }
+        if sig.kind == STRUCT_PACKED_CALLABLE {
+            let specialized = self.specialize_packed_call(sig, first_type_arg, type_arg_count, supplied, receiver, pos)?;
+            if specialized == TY_ERROR {
+                return Ok(TY_ERROR);
+            }
+            let specialized = self.callable_type(specialized).unwrap();
+            return self.check_member_signature(specialized, nodes, NONE, 0, context, pos, receiver, permit_extra);
         }
         if !arity.accepts(supplied) {
             let parameters = (type_count == 0).then_some(CallParams {

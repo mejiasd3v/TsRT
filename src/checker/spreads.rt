@@ -71,7 +71,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn collect_call_arguments(
-        &mut self, first: u32, spread: u32, arity: CallArity,
+        &mut self, first: u32, spread: u32, arity: CallArity, requires_fixed_spread: bool,
     ) -> Result<bool, CheckError> {
         let start = self.arg_nodes_buf.len();
         let mut arg = first;
@@ -98,6 +98,10 @@ impl<'a> Checker<'a> {
             return Ok(true);
         }
         let argc = self.arg_nodes_buf.len() - start;
+        if requires_fixed_spread && self.is_struct_array(ty) {
+            self.arg_nodes_buf.truncate(start);
+            return Err(CheckError { pos: self.ast.node(spread).data, reason: "open array spread into a tuple pack" });
+        }
         let can_use_rest = arity.rest && argc >= arity.fixed;
         if can_use_rest && self.is_struct_array(ty) {
             // This entry checks the homogeneous element type. All fixed
@@ -173,7 +177,8 @@ impl<'a> Checker<'a> {
         let nodes = self.arg_nodes_buf.len();
         let generic = sig.table_mask & CALLABLE_TYPE_COUNT_MASK != 0;
         let arity = CallArity::from_signature(sig);
-        if !self.collect_call_arguments(first_arg, spread, arity)? {
+        // A homogeneous array cannot determine a pack's prefix length.
+        if !self.collect_call_arguments(first_arg, spread, arity, sig.kind == STRUCT_PACKED_CALLABLE)? {
             return Ok(if generic { TY_ERROR } else { sig.type_sym_id });
         }
         let required = self.signature_receiver(sig);

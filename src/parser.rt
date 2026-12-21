@@ -1442,14 +1442,12 @@ impl<'a> Parser<'a> {
         let pos = self.node_pos();
         let start = self.token_start();
         let rest = self.parse_optional(Kind::DotDotDotToken);
-        if rest {
-            self.require_type_semantics(start, "rest tuple element");
-        }
         let ty = self.parse_type();
         if self.error.is_some() {
             return NONE;
         }
         if rest {
+            self.guard_inferred_rest_type(ty);
             return self.alloc_node(NODE_REST_TYPE, 0, pos, self.node_pos(), ty, start);
         }
         if self.token != Kind::QuestionToken || self.has_preceding_line_break() {
