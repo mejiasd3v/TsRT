@@ -38,7 +38,15 @@ Generic overloads can infer a common callback parameter from earlier arguments, 
 
 Compound guards and comparisons with a nested call returning a literal can leave the result too broad. Missing or conflicting input types can still make the callback context unsupported. After a failed call, overloads with different required argument counts can give a different recovery type. A callback with too many parameters can miss TS7006 on an earlier parameter.
 
-Both builds passed 211 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. Logical fallbacks stop Compiler at `scanner.ts:354:35` and Compiler-Unions at `core.ts:2423:101`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+For object and array defaults such as `grid.rows || (grid.rows = load())`, the checker combines the truthy path with the assigned value. A write to a different property leaves the original property optional. A boolean guard can also produce a type parameter through `&&`. Some nested fallbacks and fresh object literals targeting several union arms remain unsupported.
+
+Literal fields and callback parameters in an object default use the target type or the left operand for context. An inferred default can omit optional members of the left type when written as a fresh literal. With strict null checks off, an inferred empty array property can miss TS7018.
+
+The checker compares unaugmented library arrays with `T[]` by element type and mutability. Tuple sources and augmented array interfaces can still give extra assignment errors. Optional mutable array targets can report TS2322 instead of TS4104.
+
+Callables can satisfy the global library `Function` interface. A user-supplied `Function` in a `noLib` project can still give an extra TS2322. Calling a value declared as `Function` can give an extra TS2349.
+
+Both builds passed 212 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. Loop assignments that change the narrowed type of an enum stop Compiler at `scanner.ts:1374:25` and Compiler-Unions at `scanner.ts:1441:29`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

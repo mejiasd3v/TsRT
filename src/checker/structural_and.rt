@@ -96,7 +96,7 @@ impl<'a> Checker<'a> {
             || self.union_range(right).is_some_and(|(start, end)| {
                 self.type_list[start..end].iter().any(|&arm| object_or_callback(arm))
             });
-        if !object && !right_object && !string {
+        if !object && !right_object && !string && !self.is_type_parameter(right) {
             return Ok(None);
         }
         let pos = self.ast.first_token_start(left_node);
@@ -166,8 +166,34 @@ impl<'a> Checker<'a> {
                 && self.bound.symbols[slot.type_sym_id as usize].flags & SYMBOL_INTERFACE != 0
     }
 
+    pub(super) fn check_fallback_operand(&mut self, id: u32, context: u32, left: u32) -> Result<u32, CheckError> {
+        let inner = unwrap_parens(self.ast, id);
+        if self.ast.node(inner).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+            // Without a target type the left operand supplies the context for
+            // literal members and callback parameters in the default.
+            let view = self.without_nullish(if context == TY_UNRESOLVED { left } else { context });
+            if self.is_struct_object(view) {
+                return self.check_object_literal(inner, view);
+            }
+        }
+        self.check_expr(id)
+    }
+
+    fn fallback_subtype(&mut self, target: u32, source: u32, literal: Option<u32>) -> bool {
+        if !self.is_predicate_subtype(target, source) {
+            return false;
+        }
+        // A fresh default may omit optional members but cannot introduce
+        // excess keys. A stored value must also have the optional members.
+        if let Some(id) = literal {
+            return self.fresh_object_excess(id, source, target, 0).is_none();
+        }
+        !self.is_struct_object(target) || !self.is_struct_object(source)
+            || self.count_missing_props(target, source, true) == 0
+    }
+
     pub(super) fn logical_fallback_type(
-        &mut self, left_id: u32, left: u32, right_id: u32, right: u32, contextual: Option<u32>,
+        &mut self, left_id: u32, left: u32, right_id: u32, right: u32, contextual: Option<u32>, context: u32,
     ) -> Option<u32> {
         if contextual.is_some() || self.callable_type(right).is_some() {
             let primary = contextual.unwrap_or_else(|| self.single_callable_context(left, false));
@@ -178,6 +204,51 @@ impl<'a> Checker<'a> {
                     self.join_inferred(primary, right)
                 });
             }
+        }
+        let primary = self.method_without_optional(left);
+        let alternative = self.method_without_optional(right);
+        if (self.is_logical_object(primary) || primary == TY_EMPTY_ARRAY)
+            && (self.is_logical_object(alternative) || right == TY_EMPTY_ARRAY || self.callable_type(right).is_some())
+        {
+            let left_inner = unwrap_parens(self.ast, left_id);
+            let token = self.ast.node(left_inner);
+            if matches!(token.kind, NODE_OBJECT_LITERAL_EXPRESSION | NODE_ARRAY_LITERAL_EXPRESSION) {
+                self.error_at(self.ast.first_token_start(left_id), DIAG_ALWAYS_TRUTHY);
+            }
+            let left_literal = token.kind == NODE_OBJECT_LITERAL_EXPRESSION;
+            let right_inner = unwrap_parens(self.ast, right_id);
+            let right_literal = self.ast.node(right_inner).kind == NODE_OBJECT_LITERAL_EXPRESSION;
+            let view = self.without_nullish(context);
+            // The anonymous {} type also includes falsy primitives. A named
+            // interface with no members still has object truthiness.
+            let empty = self.is_empty_object_shape(primary)
+                && self.struct_types[(primary - TY_STRUCT_BASE) as usize].type_sym_id == NONE;
+            let use_right = !self.opts.strict_null_checks || primary != left || empty;
+            if left_literal || use_right && right_literal {
+                if self.union_range(view).is_some() {
+                    return None;
+                }
+                if self.is_struct_object(view)
+                    && (left_literal && self.conditional_excess_property(left_id, left, view)
+                        || use_right && right_literal && (empty && !left_literal || self.is_assignable(view, primary))
+                            && self.conditional_excess_property(right_id, right, view))
+                {
+                    return Some(view);
+                }
+            }
+            if !use_right || primary == right {
+                return Some(primary);
+            }
+            // Fresh object literals keep distinct shapes during contextual checking.
+            if !(self.is_struct_object(view) && (left_literal || right_literal)) {
+                if self.fallback_subtype(primary, alternative, right_literal.then_some(right_inner)) {
+                    return Some(if alternative == right { primary } else { self.union_of(primary, TY_UNDEFINED) });
+                }
+                if self.fallback_subtype(right, primary, left_literal.then_some(left_inner)) {
+                    return Some(right);
+                }
+            }
+            return Some(self.join_inferred(primary, right));
         }
         if !matches!(right, TY_NUMBER | TY_BOOLEAN) {
             return None;

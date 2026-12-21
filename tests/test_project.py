@@ -497,6 +497,37 @@ const guard: string | undefined = find(items, (x: unknown) => typeof x === "stri
     assert DIAGNOSTIC.findall(check("loose.json", 2)) == [*failures, "source.ts(9,7): error TS2322"]
     assert DIAGNOSTIC.findall(check("base.json", 2)) == ["source.ts(5,7): error TS2322", *failures]
 
+    put(source, """\
+interface Entry { name: string; }
+interface Grid { rows?: ReadonlyArray<number>; }
+declare function load(): ReadonlyArray<number>;
+declare function fail(marker: Function): never;
+function check(marker?: Function): void { fail(marker || check); }
+function rows(grid: Grid): ReadonlyArray<number> {
+    grid.rows || (grid.rows = load());
+    return grid.rows;
+}
+declare const entry: Entry;
+declare const foreign: { count: number };
+const first: Entry = entry || foreign;
+const bad: string = rows({})[0];
+function select<T>(ready: boolean, value: T) {
+    const required: T = ready && value;
+    return required;
+}
+declare const grid: Grid;
+declare const values: number[];
+const list = grid.rows || values;
+const mutable: number[] = list;
+const firstRow: number = (grid.rows || [])[0];
+const readonlyRows: ReadonlyArray<number> = grid.rows || [];
+const strings: ReadonlyArray<string> = values;
+""")
+    failures = ["source.ts(13,7): error TS2322"]
+    arrays = ["source.ts(21,7): error TS4104", "source.ts(24,7): error TS2322"]
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == ["source.ts(12,7): error TS2322", *failures, *arrays]
+    assert DIAGNOSTIC.findall(check("base.json", 2)) == [*failures, "source.ts(15,11): error TS2322", *arrays]
+
 
 def check_unused_options(compiler, oracles, directory):
     put(directory / "base.json", '{"compilerOptions":{"noLib":true,"strict":true,'

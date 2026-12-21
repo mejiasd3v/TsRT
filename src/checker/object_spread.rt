@@ -143,7 +143,7 @@ impl<'a> Checker<'a> {
                     self.check_explicit_spread_property(context, source.property, source.pos);
                 }
             }
-            if self.diagnostics.len() == before && !self.report_fresh_object_spread_excess(object, result, context, 0) {
+            if self.diagnostics.len() == before && !self.report_fresh_object_spread_excess(object, result, context) {
                 self.check_assignable(pos, want, result, code);
             }
         }
@@ -159,7 +159,7 @@ impl<'a> Checker<'a> {
                 let value = unwrap_parens(self.ast, self.ast.node(member.first_child).next_sibling);
                 let view = self.intersection_object_context(expected).unwrap_or(expected);
                 if self.ast.node(value).kind == NODE_OBJECT_LITERAL_EXPRESSION
-                    && self.report_fresh_object_spread_excess(value, property.ty, view, 0)
+                    && self.report_fresh_object_spread_excess(value, property.ty, view)
                 {
                     return;
                 }
@@ -169,21 +169,33 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn report_fresh_object_spread_excess(
-        &mut self, object: u32, actual: u32, context: u32, depth: u32,
+        &mut self, object: u32, actual: u32, context: u32,
     ) -> bool {
+        if let Some(pos) = self.fresh_object_excess(object, actual, context, 0) {
+            self.error_at(pos, DIAG_EXCESS_PROPERTY);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn fresh_object_excess(
+        &self, object: u32, actual: u32, context: u32, depth: u32,
+    ) -> Option<u32> {
         if depth >= MAX_STRUCT_DEPTH || !self.is_struct_object(actual) || !self.is_struct_object(context)
             || self.is_empty_object_shape(context)
         {
-            return false;
+            return None;
         }
+        let spread = self.ast.node(object).flags & parser::NODE_FLAG_OBJECT_SPREAD != 0;
         let shape = self.struct_types[(actual - TY_STRUCT_BASE) as usize];
         let start = shape.prop_start as usize;
         for index in start..start + shape.prop_count as usize {
             let property = self.props[index];
             let member = property.node_id();
-            let Some(direct) = self.spread_literal_member_origin(object, member, 0) else {
-                continue;
-            };
+            let direct = if spread || depth > 0 {
+                let Some(explicit) = self.spread_literal_member_origin(object, member, 0) else { continue; };
+                explicit
+            } else { true };
             let name = self.ast.node(member).first_child;
             let mut storage = [0; 16];
             let key = self.property_key(property, &mut storage);
@@ -191,18 +203,17 @@ impl<'a> Checker<'a> {
                 if self.ast.node(member).kind == NODE_PROPERTY_ASSIGNMENT {
                     let value = unwrap_parens(self.ast, self.ast.node(name).next_sibling);
                     let expected = self.intersection_object_context(expected).unwrap_or(expected);
-                    if self.ast.node(value).kind == NODE_OBJECT_LITERAL_EXPRESSION
-                        && self.report_fresh_object_spread_excess(value, property.ty, expected, depth + 1)
-                    {
-                        return true;
+                    if self.ast.node(value).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                        if let Some(pos) = self.fresh_object_excess(value, property.ty, expected, depth + 1) {
+                            return Some(pos);
+                        }
                     }
                 }
             } else if direct {
-                self.error_at(self.ast.node(name).data, DIAG_EXCESS_PROPERTY);
-                return true;
+                return Some(self.ast.node(name).data);
             }
         }
-        false
+        None
     }
 
     fn spread_literal_member_origin(&self, object: u32, member: u32, depth: u32) -> Option<bool> {

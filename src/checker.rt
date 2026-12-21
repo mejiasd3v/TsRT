@@ -5081,7 +5081,7 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn count_missing_props(&mut self, target_obj: u32, source_ty: u32) -> u32 {
+    fn count_missing_props(&mut self, target_obj: u32, source_ty: u32, include_optional: bool) -> u32 {
         let st = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize];
         if st.kind != STRUCT_OBJECT {
             return 0;
@@ -5094,7 +5094,7 @@ impl<'a> Checker<'a> {
             let p = self.props[start + j];
             let mut storage = [0; 16];
             let name = self.property_key(p, &mut storage);
-            if !p.is_optional() && self.lookup_property_key(source_ty, name, p.hash).is_none() {
+            if (include_optional || !p.is_optional()) && self.lookup_property_key(source_ty, name, p.hash).is_none() {
                 missing += 1;
             }
             j += 1;
@@ -5530,6 +5530,9 @@ impl<'a> Checker<'a> {
             return result;
         }
         if self.is_struct_array(target) {
+            if let Some(array) = self.library_array_view(source) {
+                return self.is_assignable(target, array);
+            }
             if self.readonly_into_mutable(target, source) {
                 return false;
             }
@@ -5582,6 +5585,15 @@ impl<'a> Checker<'a> {
         }
         if self.is_struct_object(target) {
             let t_st = self.struct_types[(target - TY_STRUCT_BASE) as usize];
+            if let Some(array) = self.library_array_target(target, source) {
+                return self.is_assignable(array, source);
+            }
+            // Callable values inherit the global Function interface, including augmentations.
+            if (self.callable_type(source).is_some() || self.overload_slot(source).is_some())
+                && matches!(self.library_interface(target), Some((b"Function", _)))
+            {
+                return true;
+            }
             let indexes = self.indexes(target);
             let has_indexes = indexes.iter().any(|index| index.node != NONE);
             let signatures = self.object_signatures(target);
@@ -6057,6 +6069,7 @@ impl<'a> Checker<'a> {
         if self.is_assignable(want, got) {
             return;
         }
+        let want = self.library_array_target(want, got).unwrap_or(want);
         if self.readonly_into_mutable(self.effective_constraint(want), self.effective_constraint(got)) {
             self.error_at(pos, DIAG_READONLY_TO_MUTABLE);
             return;
@@ -6069,7 +6082,7 @@ impl<'a> Checker<'a> {
             && (self.is_struct_object(self.object_view(got)) || self.is_struct_array(got) || got == TY_EMPTY_ARRAY
                 || self.tuple_range(got).is_some())
         {
-            let missing = self.count_missing_props(want, got);
+            let missing = self.count_missing_props(want, got, false);
             if missing == 1 {
                 self.error_at(pos, DIAG_MISSING_PROPERTY);
                 return;
@@ -15395,11 +15408,15 @@ impl<'a> Checker<'a> {
                 });
             }
             let left_pos = self.ast.first_token_start(left_id);
-            let left = self.check_expr(left_id)?;
+            let or = op_kind == Kind::BarBarToken as u16;
+            let left = if or {
+                self.check_fallback_operand(left_id, context, TY_UNRESOLVED)?
+            } else {
+                self.check_expr(left_id)?
+            };
             let right_pos = self.ast.first_token_start(right_id);
             let flow_checkpoint = self.flow_facts.len();
             let and = op_kind == Kind::AmpersandAmpersandToken as u16;
-            let or = op_kind == Kind::BarBarToken as u16;
             let left_guard = if and || or { self.condition_guard(left_id)? } else { None };
             self.apply_condition_guard(left_id, left_guard, and);
             let fallback = if or && is_callable_expression(self.ast.node(unwrap_parens(self.ast, right_id)).kind) {
@@ -15411,6 +15428,8 @@ impl<'a> Checker<'a> {
             let right = if let Some(primary) = fallback {
                 let expected = if context == TY_UNRESOLVED { primary } else { context };
                 self.check_callable_expression(unwrap_parens(self.ast, right_id), expected)?
+            } else if or {
+                self.check_fallback_operand(right_id, context, left)?
             } else {
                 self.check_expr(right_id)?
             };
@@ -15438,7 +15457,7 @@ impl<'a> Checker<'a> {
                 self.remember_structural_and_guard(id, left_guard, right_id, result.evaluation, flow_checkpoint)?;
             }
             if cat == 6 {
-                self.join_short_circuit_writes(left_id, op_kind, flow_checkpoint);
+                self.join_short_circuit_writes(left_id, op_kind, flow_checkpoint, left_guard);
                 let code = if op_kind == Kind::QuestionQuestionToken as u16 { DIAG_NEVER_NULLISH } else { DIAG_ALWAYS_TRUTHY };
                 if self.report_regexp_truthiness(left_id, code) {
                     return Ok(if and { right } else { left });
@@ -15457,7 +15476,7 @@ impl<'a> Checker<'a> {
                 return Ok(TY_BOOLEAN);
             }
             if or {
-                if let Some(ty) = self.logical_fallback_type(left_id, left, right_id, right, fallback) {
+                if let Some(ty) = self.logical_fallback_type(left_id, left, right_id, right, fallback, context) {
                     return Ok(ty);
                 }
             }
@@ -16368,7 +16387,7 @@ impl<'a> Checker<'a> {
         self.record_flow_fact(key, ty, true);
     }
 
-    fn join_short_circuit_writes(&mut self, left: u32, op: u16, checkpoint: usize) {
+    fn join_short_circuit_writes(&mut self, left: u32, op: u16, checkpoint: usize, guard: Option<Guard>) {
         let left = unwrap_parens(self.ast, left);
         let left_kind = self.ast.node(left).kind;
         let and = op == Kind::AmpersandAmpersandToken as u16;
@@ -16393,7 +16412,12 @@ impl<'a> Checker<'a> {
             let mut fact = self.flow_facts[i];
             if fact.assignment && self.flow_fact_index(fact.key, checkpoint) == i as u32 {
                 if !always_rhs {
-                    let incoming = self.guard_value_type_before(fact.key, pos, checkpoint).unwrap_or(TY_ERROR);
+                    // The path that skips an || assignment already has a truthy left value.
+                    let incoming = if let Some(g) = guard.filter(|g| or && self.flow_fact_index(g.key, checkpoint) == i as u32) {
+                        g.when_true
+                    } else {
+                        self.guard_value_type_before(fact.key, pos, checkpoint).unwrap_or(TY_ERROR)
+                    };
                     fact.ty = self.union_of(fact.ty, incoming);
                 }
                 self.flow_joins.push(fact);
@@ -16582,7 +16606,7 @@ impl<'a> Checker<'a> {
             return false;
         }
         if object.flags & parser::NODE_FLAG_OBJECT_SPREAD != 0 {
-            return self.report_fresh_object_spread_excess(inner, ty, context, 0);
+            return self.report_fresh_object_spread_excess(inner, ty, context);
         }
         let target = self.struct_types[(context - TY_STRUCT_BASE) as usize];
         let indexes = self.indexes(context);
