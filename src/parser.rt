@@ -3701,9 +3701,6 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            if op == Kind::InstanceOfKeyword {
-                self.require_type_semantics(self.token_start(), "relational operator");
-            }
             let op_node = self.parse_token_node();
             let right = self.parse_binary_expression_or_higher(op_prec);
             if self.error.is_some() {

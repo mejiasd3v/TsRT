@@ -17,7 +17,7 @@ impl<'a> ObjectKey<'a> {
     }
 }
 
-fn symbol_key_hash(symbol: u32) -> u64 {
+pub(super) fn symbol_key_hash(symbol: u32) -> u64 {
     (symbol as u64).wrapping_mul(0x9e3779b97f4a7c15)
 }
 

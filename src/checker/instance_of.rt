@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+use super::*;
+use super::symbol_members::symbol_key_hash;
+
+const DIAG_INSTANCEOF_LEFT: u32 = 2358;
+const DIAG_INSTANCEOF_RIGHT: u32 = 2359;
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_instanceof_expression(&mut self, id: u32, left: u32, right: u32) -> Result<u32, CheckError> {
+        let subject = self.check_expr(left)?;
+        let constructor = self.check_expr(right)?;
+        let left_pos = self.ast.first_token_start(left);
+        let right_pos = self.ast.first_token_start(right);
+        if self.has_custom_instanceof(constructor)? {
+            return Err(CheckError { pos: right_pos, reason: "custom Symbol.hasInstance method" });
+        }
+        let left_ok = self.instanceof_subject(subject);
+        let right_ok = self.instanceof_constructor(constructor)?;
+        if !left_ok {
+            self.error_at(left_pos, DIAG_INSTANCEOF_LEFT);
+        }
+        if !right_ok {
+            self.error_at(right_pos, DIAG_INSTANCEOF_RIGHT);
+        }
+        let key = self.flow_key(left);
+        let receiver = self.ast.node(unwrap_parens(self.ast, left)).kind == Kind::ThisKeyword as u16;
+        if left_ok && right_ok && !matches!(subject, TY_ERROR | TY_NEVER)
+            && (receiver || key.is_some())
+        {
+            if let Some(asserted) = self.instanceof_result(constructor, right_pos)? {
+                let argument = PredicateArgument { node: left, asserted };
+                if let Some(guard) = self.predicate_condition_guard(argument)? {
+                    self.store_condition_guard(id, Ok(Guard { predicate: false, ..guard }));
+                }
+            }
+        }
+        Ok(TY_BOOLEAN)
+    }
+
+    fn instanceof_subject(&self, ty: u32) -> bool {
+        let ty = self.unwrap_no_infer(ty);
+        if matches!(ty, TY_ANY | TY_UNKNOWN | TY_NEVER | TY_ERROR) || self.is_type_parameter(ty) {
+            return true;
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().any(|&arm| self.instanceof_subject(arm));
+        }
+        if let Some(slot) = self.intersection(ty) {
+            let start = slot.prop_start as usize;
+            return self.type_list[start..start + slot.prop_count as usize].iter()
+                .any(|&part| self.instanceof_subject(part));
+        }
+        self.is_for_in_object(ty) || ty == TY_ERROR_CTOR
+    }
+
+    fn global_function_type(&mut self) -> Result<Option<u32>, CheckError> {
+        let Some(symbol) = self.bound.resolve_space(self.bytes, 0, b"Function", SYMBOL_TYPE) else {
+            return Ok(None);
+        };
+        self.resolve_type_symbol(symbol).map(Some)
+    }
+
+    fn instanceof_constructor(&mut self, ty: u32) -> Result<bool, CheckError> {
+        let ty = self.effective_constraint(ty);
+        if matches!(ty, TY_ANY | TY_NEVER | TY_ERROR | TY_ERROR_CTOR)
+            || !self.opts.strict_null_checks && is_nullish(ty)
+        {
+            return Ok(true);
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            for index in start..end {
+                if !self.instanceof_constructor(self.type_list[index])? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if self.has_callable_arm(ty) || self.construct_target(ty) != NONE {
+            return Ok(true);
+        }
+        if !self.is_for_in_object(ty) {
+            return Ok(false);
+        }
+        Ok(self.global_function_type()?.is_some_and(|function| self.is_assignable(function, ty)))
+    }
+
+    fn has_custom_instanceof(&mut self, ty: u32) -> Result<bool, CheckError> {
+        let ty = self.effective_constraint(ty);
+        if let Some((start, end)) = self.union_range(ty) {
+            for index in start..end {
+                if self.has_custom_instanceof(self.type_list[index])? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let ty = if self.has_generic_interface_refs { self.interface_reference_for_relation(ty).unwrap_or(ty) } else { ty };
+        let view = self.object_view(ty);
+        if !self.is_struct_object(view) {
+            return Ok(false);
+        }
+        let object = self.struct_types[(view - TY_STRUCT_BASE) as usize];
+        let start = object.prop_start as usize;
+        let end = start + object.prop_count as usize;
+        if !self.props[start..end].iter().any(|property| property.decl_node & SYMBOL_PROP_NAME != 0) {
+            return Ok(false);
+        }
+        let Some(symbol) = self.bound.resolve_space(self.bytes, 0, b"Symbol", SYMBOL_VALUE) else {
+            return Ok(false);
+        };
+        let ty = self.resolve_variable_symbol(symbol)?;
+        let Some(instance) = self.read_property(ty, b"hasInstance", hash_bytes(b"hasInstance")) else {
+            return Ok(false);
+        };
+        if !self.is_unique_symbol(instance) {
+            return Ok(false);
+        }
+        let key = ObjectKey::UniqueSymbol(instance);
+        let hash = symbol_key_hash(instance);
+        let Some((_, property)) = self.lookup_key_in_object(view, key, hash) else {
+            return Ok(false);
+        };
+        let builtin = self.global_function_type()?
+            .and_then(|function| self.lookup_key_in_object(self.object_view(function), key, hash));
+        Ok(builtin.is_none_or(|(_, builtin)| builtin.node_id() != property.node_id()))
+    }
+
+    fn instanceof_result(&mut self, ty: u32, pos: u32) -> Result<Option<u32>, CheckError> {
+        let ty = self.effective_constraint(ty);
+        if matches!(ty, TY_ANY | TY_NEVER | TY_ERROR) {
+            return Ok(None);
+        }
+        if ty == TY_ERROR_CTOR {
+            return Err(CheckError { pos, reason: "undeclared Error constructor in instanceof narrowing" });
+        }
+        if self.union_range(ty).is_some() {
+            return Err(CheckError { pos, reason: "union constructor in instanceof narrowing" });
+        }
+        if let Some(prototype) = self.read_property(ty, b"prototype", hash_bytes(b"prototype")) {
+            if !matches!(prototype, TY_ANY | TY_ERROR) {
+                return Ok(Some(prototype));
+            }
+        }
+        let target = self.construct_target(ty);
+        if target == NONE {
+            return Ok(None);
+        }
+        if let Some(signature) = self.callable_type(target) {
+            return self.instanceof_signature_result(signature, pos).map(Some);
+        }
+        let overload = self.struct_types[(target - TY_STRUCT_BASE) as usize];
+        let scratch = self.union_scratch.len();
+        let start = overload.prop_start as usize;
+        for index in start..start + overload.prop_count as usize {
+            let signature = self.callable_type(self.type_list[index])
+                .ok_or(CheckError { pos, reason: "constructor signature in instanceof narrowing" })?;
+            let result = self.instanceof_signature_result(signature, pos)?;
+            self.push_union_arm(result);
+        }
+        Ok(Some(self.finish_union(scratch)))
+    }
+
+    fn instanceof_signature_result(&self, signature: StructType, pos: u32) -> Result<u32, CheckError> {
+        if signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 {
+            return Err(CheckError { pos, reason: "generic constructor in instanceof narrowing" });
+        }
+        Ok(signature.type_sym_id)
+    }
+}

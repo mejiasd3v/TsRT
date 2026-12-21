@@ -44,6 +44,7 @@ mod deletion;
 mod exceptions;
 mod property_presence;
 mod labels;
+mod instance_of;
 use labels::LabelFrame;
 use deletion::{AccessChange, AccessMode};
 
@@ -13565,6 +13566,9 @@ impl<'a> Checker<'a> {
             if !self.opts.reject_extended_syntax {
                 if op_kind == Kind::InKeyword as u16 {
                     return self.check_in_expression(id, left_id, right_id);
+                }
+                if op_kind == Kind::InstanceOfKeyword as u16 {
+                    return self.check_instanceof_expression(id, left_id, right_id);
                 }
                 if op_kind == Kind::CommaToken as u16 {
                     if !self.discarded_comma_value(left_id) {
