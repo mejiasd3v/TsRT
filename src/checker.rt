@@ -1877,6 +1877,8 @@ struct Checker<'a> {
     signature_sets: Vec<ObjectSignatures>,
     interface_member: bool,
     has_receiver_methods: bool,
+    has_callback_receiver_types: bool,
+    interface_callback_first: u32,
     deferred_override_checks: Vec<(u32, u32, u32)>,
     prop_slots: Vec<u32>,
     prop_scratch: Vec<ObjectProp>,
@@ -2023,6 +2025,8 @@ impl<'a> Checker<'a> {
             signature_sets: Vec::new(),
             interface_member: false,
             has_receiver_methods: false,
+            has_callback_receiver_types: false,
+            interface_callback_first: NONE,
             deferred_override_checks: Vec::new(),
             prop_slots: Vec::new(),
             prop_scratch: Vec::new(),
@@ -3716,18 +3720,90 @@ impl<'a> Checker<'a> {
 
     fn member_with_receiver(&mut self, ty: u32, receiver: u32) -> u32 {
         let callable = self.method_without_optional(ty);
-        if let Some(signature) = self.callable_type(callable) {
-            if signature.type_sym_id == TY_THIS_RETURN {
+        let specialized = self.specialize_receiver_method(callable, receiver);
+        if callable != ty && specialized != callable {
+            self.union_of(specialized, TY_UNDEFINED)
+        } else if specialized == callable {
+            ty
+        } else {
+            specialized
+        }
+    }
+
+    fn callback_receiver_signature(&self, ty: u32) -> Option<StructType> {
+        let signature = self.callable_type(self.method_without_optional(ty))?;
+        let first = signature.prop_start as usize;
+        self.type_list[first..first + signature.prop_count as usize]
+            .contains(&TY_THIS_RETURN).then_some(signature)
+    }
+
+    fn specialize_callback_receiver(&mut self, ty: u32, receiver: u32) -> u32 {
+        let Some(signature) = self.callback_receiver_signature(ty) else {
+            return ty;
+        };
+        let scratch = self.callable_scratch.len();
+        let first = signature.prop_start as usize;
+        for i in first..first + signature.prop_count as usize {
+            let part = self.type_list[i];
+            self.callable_scratch.push(if part == TY_THIS_RETURN { receiver } else { part });
+        }
+        let constraint = self.signature_receiver(signature);
+        let predicate = self.signature_predicate(signature);
+        let specialized = self.finish_callable_signature(scratch, signature.table_mask, signature.type_sym_id, constraint, predicate);
+        if self.method_without_optional(ty) != ty {
+            self.union_of(specialized, TY_UNDEFINED)
+        } else {
+            specialized
+        }
+    }
+
+    fn specialize_receiver_method(&mut self, ty: u32, receiver: u32) -> u32 {
+        if self.has_callback_receiver_types {
+            if let Some(overload) = self.overload_slot(ty) {
+                let invocation = if overload.type_sym_id == NONE { NONE }
+                    else { self.specialize_receiver_method(overload.type_sym_id, receiver) };
+                let first = overload.prop_start as usize;
+                let mut changed = invocation != overload.type_sym_id;
                 let scratch = self.callable_scratch.len();
-                let start = signature.prop_start as usize;
-                let end = start + signature.prop_count as usize;
-                self.callable_scratch.extend_from_slice(&self.type_list[start..end]);
-                let constraint = self.signature_receiver(signature);
-                let specialized = self.finish_callable_with_receiver(scratch, signature.table_mask, receiver, constraint);
-                return if callable != ty { self.union_of(specialized, TY_UNDEFINED) } else { specialized };
+                for i in first..first + overload.prop_count as usize {
+                    let part = self.type_list[i];
+                    let specialized = self.specialize_receiver_method(part, receiver);
+                    changed |= specialized != part;
+                    self.callable_scratch.push(specialized);
+                }
+                if changed {
+                    return self.finish_overloads_with_invocation(scratch, overload.table_mask, invocation);
+                }
+                self.callable_scratch.truncate(scratch);
+                return ty;
             }
         }
-        ty
+        let Some(signature) = self.callable_type(ty) else {
+            return ty;
+        };
+        let first = signature.prop_start as usize;
+        let end = first + signature.prop_count as usize;
+        let mut ret = signature.type_sym_id;
+        let has_callbacks = self.has_callback_receiver_types && self.type_list[first..end]
+            .iter().any(|&part| self.callback_receiver_signature(part).is_some());
+        if ret != TY_THIS_RETURN && !has_callbacks {
+            return ty;
+        }
+        if ret == TY_THIS_RETURN {
+            ret = receiver;
+        }
+        let scratch = self.callable_scratch.len();
+        if has_callbacks {
+            for i in first..end {
+                let argument = self.specialize_callback_receiver(self.type_list[i], receiver);
+                self.callable_scratch.push(argument);
+            }
+        } else {
+            self.callable_scratch.extend_from_slice(&self.type_list[first..end]);
+        }
+        let constraint = self.signature_receiver(signature);
+        let predicate = self.signature_predicate(signature);
+        self.finish_callable_signature(scratch, signature.table_mask, ret, constraint, predicate)
     }
 
     fn boxed_type(&mut self, family: usize) -> u32 {
@@ -7503,6 +7579,7 @@ impl<'a> Checker<'a> {
         let mut arity = DeclaredArity::default();
         let mut captured_rest = None;
         let mut tuple_union_rest = NONE;
+        let mut has_callback_receiver = false;
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
             let parameter = self.ast.parameter_parts(cur);
             let name = parameter.name;
@@ -7534,7 +7611,26 @@ impl<'a> Checker<'a> {
                 captured_rest = Some((tuple, self.ast.first_token_start(parameter.type_node)));
                 self.observe_parameter_type(cur, tuple);
             } else {
-                let (value, ty) = self.declared_parameter_types(&parameter)?;
+                let annotation = self.ast.node(parameter.type_node);
+                let (value, ty) = if !method && first == self.interface_callback_first && annotation.kind == NODE_THIS_TYPE {
+                    if parameter.optional != NONE || parameter.rest != NONE {
+                        return Err(CheckError { pos: annotation.data, reason: "optional or rest callback receiver parameter" });
+                    }
+                    self.has_receiver_methods = true;
+                    self.has_callback_receiver_types = true;
+                    has_callback_receiver = true;
+                    (TY_THIS_RETURN, TY_THIS_RETURN)
+                } else if method && self.interface_member && annotation.kind == NODE_FUNCTION_TYPE {
+                    let saved = self.interface_callback_first;
+                    self.interface_callback_first = annotation.first_child;
+                    let result = self.declared_parameter_types(&parameter);
+                    self.interface_callback_first = saved;
+                    let (value, ty) = result?;
+                    has_callback_receiver |= self.callback_receiver_signature(ty).is_some();
+                    (value, ty)
+                } else {
+                    self.declared_parameter_types(&parameter)?
+                };
                 self.observe_parameter_type(cur, value);
                 self.callable_scratch.push(ty);
             }
@@ -7566,6 +7662,9 @@ impl<'a> Checker<'a> {
             self.resolve_type_node(cur)?
         };
         let mut flags = self.signature_flags(&arity, type_params, self.ast.first_token_start(cur))?;
+        if has_callback_receiver && (captured_rest.is_some() || tuple_union_rest != NONE) {
+            return Err(CheckError { pos: self.ast.first_token_start(first), reason: "callback receiver in a tuple rest signature" });
+        }
         if method {
             flags |= METHOD_CALLABLE;
         }
@@ -10752,6 +10851,17 @@ impl<'a> Checker<'a> {
     }
 
     fn unresolved_callback_input(&self, ty: u32, bindings: usize, pos: u32) -> Result<bool, CheckError> {
+        for binding in self.bindings.iter().skip(bindings) {
+            if binding.argument == TY_UNRESOLVED
+                && self.callback_input_references_parameter(ty, binding.parameter, pos)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn callback_input_references_parameter(&self, ty: u32, parameter: u32, pos: u32) -> Result<bool, CheckError> {
         let mut pending = vec![ty];
         let mut visited = Vec::new();
         while let Some(ty) = pending.pop() {
@@ -10766,17 +10876,22 @@ impl<'a> Checker<'a> {
             let start = slot.prop_start as usize;
             match slot.kind {
                 STRUCT_TYPE_PARAMETER => {
-                    if self.matching_binding(ty, bindings).is_some_and(|i| self.bindings[i].argument == TY_UNRESOLVED) {
+                    if ty == parameter {
                         return Ok(true);
                     }
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
                 STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE
                 | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING | STRUCT_NO_INFER => {
-                    pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
                     if is_callable_type_kind(slot.kind) {
+                        let count = (slot.table_mask & CALLABLE_TYPE_COUNT_MASK) as usize;
+                        if self.type_list[start..start + count].contains(&parameter) {
+                            // This parameter is bound by the nested signature.
+                            continue;
+                        }
                         pending.push(slot.type_sym_id);
                     }
+                    pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
                 }
                 STRUCT_OBJECT => {
                     pending.extend(self.props[start..start + slot.prop_count as usize].iter().map(|property| property.ty));
