@@ -39,6 +39,13 @@ pub(super) struct MappedType {
     optional: Modifier,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PendingArrayMap {
+    owner: u32,
+    target: u32,
+    mapped: MappedType,
+}
+
 impl<'a> Checker<'a> {
     pub(super) fn mapped_type(&self, ty: u32) -> Option<MappedType> {
         let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
@@ -120,8 +127,13 @@ impl<'a> Checker<'a> {
             let domain = self.ast.node(keys_node);
             let (keys, source) = if domain.kind == NODE_TYPE_OPERATOR && domain.flags == Kind::KeyOfKeyword as u16 {
                 let source = self.resolve_type_node(domain.first_child)?;
-                self.check_mapped_source(source, pos)?;
-                (self.keyof_type(source, key_pos, 0)?, source)
+                let keys = if self.is_struct_array(source) {
+                    TY_UNRESOLVED
+                } else {
+                    self.check_mapped_source(source, pos)?;
+                    self.keyof_type(source, key_pos, 0)?
+                };
+                (keys, source)
             } else {
                 let keys = self.resolve_type_node(keys_node)?;
                 let source = self.index_type_parts(self.effective_constraint(keys), STRUCT_KEYOF)
@@ -170,7 +182,9 @@ impl<'a> Checker<'a> {
         &mut self, mut mapped: MappedType, start: usize, pos: u32, depth: u32,
     ) -> Result<u32, CheckError> {
         mapped.source = self.substitute_type(mapped.source, start, pos, depth + 1)?;
-        self.check_mapped_source(mapped.source, pos)?;
+        if mapped.keys != TY_UNRESOLVED || !self.is_struct_array(mapped.source) {
+            self.check_mapped_source(mapped.source, pos)?;
+        }
         mapped.keys = self.substitute_type(mapped.keys, start, pos, depth + 1)?;
         mapped.value = match mapped.value {
             MappedValue::Type(value) => MappedValue::Type(self.substitute_type(value, start, pos, depth + 1)?),
@@ -184,14 +198,14 @@ impl<'a> Checker<'a> {
         if mapped.keys == TY_ERROR || mapped.source == TY_ERROR {
             return Ok(TY_ERROR);
         }
+        if mapped.keys == TY_UNRESOLVED && self.is_struct_array(mapped.source) {
+            return self.finish_array_key_map(mapped, pos);
+        }
         self.check_mapped_source(mapped.source, pos)?;
         if self.mapped_type_pending(mapped.keys) || self.mapped_type_pending(mapped.source)
             || matches!(mapped.value, MappedValue::Indexed(object) if self.mapped_type_pending(object))
         {
-            let ty = self.alloc_struct_slot(STRUCT_MAPPED, NONE);
-            self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start = self.mapped_types.len() as u32;
-            self.mapped_types.push(mapped);
-            return Ok(ty);
+            return Ok(self.defer_mapped_type(mapped));
         }
         let property_keys = self.property_key_type();
         if !self.is_assignable(property_keys, mapped.keys) {
@@ -247,6 +261,88 @@ impl<'a> Checker<'a> {
         })();
         self.prop_scratch.truncate(scratch);
         built
+    }
+
+    fn defer_mapped_type(&mut self, mapped: MappedType) -> u32 {
+        let ty = self.alloc_struct_slot(STRUCT_MAPPED, NONE);
+        self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_start = self.mapped_types.len() as u32;
+        self.mapped_types.push(mapped);
+        ty
+    }
+
+    pub(super) fn array_key_owner(&self, array: u32) -> Option<u32> {
+        let name: &[u8] = if self.readonly_sequence(array) { b"ReadonlyArray" } else { b"Array" };
+        self.bound.resolve_type(self.bytes, 0, name)
+            .filter(|&owner| self.bound.symbols[owner as usize].flags & SYMBOL_INTERFACE != 0)
+    }
+
+    fn finish_array_key_map(&mut self, mapped: MappedType, pos: u32) -> Result<u32, CheckError> {
+        if !matches!(mapped.value, MappedValue::Type(ty) if ty < TY_STRUCT_BASE) {
+            return Err(CheckError { pos, reason: "array key map requires a fixed primitive value type" });
+        }
+        let owner = self.array_key_owner(mapped.source)
+            .ok_or(CheckError { pos, reason: "array key map requires a declared array interface" })?;
+        let source = self.resolve_type_symbol(owner)?;
+        if source == TY_ERROR {
+            return Ok(source);
+        }
+        if self.sym_flags_ext[owner as usize] & EXT_IFACE_FINALIZED == 0 {
+            // The mapped property can contribute a key to its own array
+            // interface. Wait until all merged declarations have installed
+            // their keys and modifiers before constructing the mapped object.
+            let target = self.defer_mapped_type(mapped);
+            self.pending_array_maps.push(PendingArrayMap { owner, target, mapped });
+            return Ok(target);
+        }
+        let target = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+        self.materialize_array_key_map(mapped, source, target)?;
+        Ok(target)
+    }
+
+    pub(super) fn finish_pending_array_maps(&mut self, owner: u32, source: u32) -> Result<(), CheckError> {
+        let mut i = 0;
+        while i < self.pending_array_maps.len() {
+            if self.pending_array_maps[i].owner != owner {
+                i += 1;
+                continue;
+            }
+            let pending = self.pending_array_maps.swap_remove(i);
+            self.materialize_array_key_map(pending.mapped, source, pending.target)?;
+        }
+        Ok(())
+    }
+
+    fn materialize_array_key_map(&mut self, mapped: MappedType, source: u32, target: u32) -> Result<(), CheckError> {
+        let MappedValue::Type(value) = mapped.value else { unreachable!() };
+        let pos = self.ast.first_token_start(mapped.node);
+        let source_slot = self.struct_types[(source - TY_STRUCT_BASE) as usize];
+        if source_slot.prop_count as usize > MAX_MAPPED_PROPERTIES {
+            return Err(CheckError { pos, reason: "mapped property limit" });
+        }
+        let [string, mut number] = self.indexes(source);
+        if string.node != NONE || number.node == NONE {
+            return Err(CheckError { pos, reason: "array key map requires a numeric index signature only" });
+        }
+        let optional_value = self.union_of(value, TY_UNDEFINED);
+        number.ty = if mapped.optional.applies(false) { optional_value } else { value };
+        number.readonly = mapped.readonly.applies(number.readonly);
+
+        let scratch = self.prop_scratch.len();
+        let first = source_slot.prop_start as usize;
+        for i in first..first + source_slot.prop_count as usize {
+            let mut property = self.props[i];
+            let optional = mapped.optional.applies(property.is_optional());
+            let readonly = mapped.readonly.applies(property.is_readonly());
+            property.ty = if optional { optional_value } else { value };
+            property.decl_node &= !(READONLY_PROP | OPTIONAL_PROP);
+            if readonly { property.decl_node |= READONLY_PROP; }
+            if optional { property.decl_node |= OPTIONAL_PROP; }
+            self.prop_scratch.push(property);
+        }
+        self.struct_types[(target - TY_STRUCT_BASE) as usize].kind = STRUCT_OBJECT;
+        self.finalize_object_props(target, scratch);
+        self.store_indexes(target, [NO_INDEX, number]);
+        Ok(())
     }
 
     pub(super) fn mapped_key_name<'b>(&self, key: u32, storage: &'b mut [u8; 16]) -> Option<&'b [u8]>

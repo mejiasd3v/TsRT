@@ -54,7 +54,7 @@ use signatures::{ObjectSignatures, NO_SIGNATURES};
 use function_overloads::{FunctionOverloads, DIAG_OVERLOAD_PARAMETER_INITIALIZER};
 use readonly_sequences::{DIAG_READONLY_TO_MUTABLE, READONLY_ARRAY_FLAG, READONLY_TUPLE_MARKER};
 use conditionals::Conditionals;
-use mapped_types::MappedType;
+use mapped_types::{MappedType, PendingArrayMap};
 use tuple_packs::TuplePackPart;
 
 use crate::binder::{
@@ -448,9 +448,10 @@ impl ObjectProp {
 struct IndexSignature {
     ty: u32,
     node: u32,
+    readonly: bool,
 }
 
-const NO_INDEX: IndexSignature = IndexSignature { ty: TY_UNRESOLVED, node: NONE };
+const NO_INDEX: IndexSignature = IndexSignature { ty: TY_UNRESOLVED, node: NONE, readonly: false };
 const STRING_INDEX: usize = 0;
 const NUMBER_INDEX: usize = 1;
 const NO_INDEXES: [IndexSignature; 2] = [NO_INDEX; 2];
@@ -1824,6 +1825,7 @@ struct Checker<'a> {
     tuple_scratch: Vec<u32>,
     tuple_pack_parts: Vec<TuplePackPart>,
     mapped_types: Vec<MappedType>,
+    pending_array_maps: Vec<PendingArrayMap>,
     callable_scratch: Vec<u32>,
     method_params: Vec<(u32, u32)>,
     method_param_floor: usize,
@@ -1961,6 +1963,7 @@ impl<'a> Checker<'a> {
             tuple_scratch: Vec::new(),
             tuple_pack_parts: Vec::new(),
             mapped_types: Vec::new(),
+            pending_array_maps: Vec::new(),
             callable_scratch: Vec::new(),
             method_params: Vec::new(),
             method_param_floor: 0,
@@ -3231,7 +3234,7 @@ impl<'a> Checker<'a> {
                 && !array.is_some_and(|ty| {
                     let element = self.array_elem_type(ty);
                     self.types_structurally_equal(element, numeric.ty)
-                        || self.is_readonly_index(numeric) && self.is_predicate_subtype(numeric.ty, element)
+                        || numeric.readonly && self.is_predicate_subtype(numeric.ty, element)
                 }))
             {
                 return Err(CheckError { pos, reason: "intersection of index signatures" });
@@ -4757,7 +4760,7 @@ impl<'a> Checker<'a> {
         if eq && !self.object_indexes.is_empty() {
             for (a_index, b_index) in self.indexes(a).iter().zip(self.indexes(b).iter()) {
                 if (a_index.node == NONE) != (b_index.node == NONE)
-                    || (a_index.node != NONE && (self.is_readonly_index(*a_index) != self.is_readonly_index(*b_index)
+                    || (a_index.node != NONE && (a_index.readonly != b_index.readonly
                         || !self.types_structurally_equal(a_index.ty, b_index.ty)))
                 {
                     eq = false;
@@ -6901,10 +6904,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn is_readonly_index(&self, index: IndexSignature) -> bool {
-        self.member_name(index.node) != self.ast.node(index.node).first_child
-    }
-
     fn resolve_index_signature(
         &mut self,
         member: u32,
@@ -6924,7 +6923,7 @@ impl<'a> Checker<'a> {
         };
         let previous = indexes[kind];
         if previous.node == NONE {
-            indexes[kind] = IndexSignature { ty: value, node: member };
+            indexes[kind] = IndexSignature { ty: value, node: member, readonly: param != self.ast.node(member).first_child };
         } else if emit_diags {
             self.error_at(self.ast.first_token_start(previous.node), DIAG_DUPLICATE_INDEX);
             self.error_at(self.ast.first_token_start(member), DIAG_DUPLICATE_INDEX);
@@ -8219,7 +8218,7 @@ impl<'a> Checker<'a> {
         let value = self.alloc_struct_slot(STRUCT_OBJECT, symbol);
         self.finalize_object_props(value, props);
         if has_number && !const_enum {
-            self.store_indexes(value, [NO_INDEX, IndexSignature { ty: TY_STRING, node: decl }]);
+            self.store_indexes(value, [NO_INDEX, IndexSignature { ty: TY_STRING, node: decl, readonly: false }]);
         }
         self.current_scope = scope;
         let ty = self.finish_union(types);
@@ -8359,6 +8358,7 @@ impl<'a> Checker<'a> {
             self.store_indexes(obj_ty, indexes);
             self.store_object_signatures(obj_ty, signatures);
             self.sym_flags_ext[sym_id as usize] |= EXT_IFACE_FINALIZED;
+            self.finish_pending_array_maps(sym_id, obj_ty)?;
             let mut i = override_start;
             while i < self.deferred_override_checks.len() {
                 let (want, raw, pos) = self.deferred_override_checks[i];
@@ -12128,7 +12128,7 @@ impl<'a> Checker<'a> {
         }
         let index = self.indexes(ty)[kind];
         if index.node != NONE {
-            return Some((index.ty, self.is_readonly_index(index)));
+            return Some((index.ty, index.readonly));
         }
         None
     }
@@ -12210,7 +12210,7 @@ impl<'a> Checker<'a> {
                             readonly = self.has_readonly_property(arm, key, hash);
                         } else {
                             let index = self.index_for_name(self.indexes(arm), key);
-                            readonly = index.node != NONE && self.is_readonly_index(index);
+                            readonly = index.node != NONE && index.readonly;
                         }
                     }
                     if let Some(ty) = self.read_named_access(arm, key, hash, arm_change) {

@@ -151,6 +151,10 @@ impl<'a> Checker<'a> {
         }
         let ty = self.effective_constraint(ty);
         let ty = if self.has_generic_interface_refs { self.interface_reference_for_relation(ty)? } else { ty };
+        if self.is_struct_array(ty) {
+            let property = self.sequence_symbol_property(ty, key, hash)?;
+            return Some((property.ty, property.is_optional()));
+        }
         let view = self.object_view(ty);
         if view < TY_STRUCT_BASE {
             return None;
@@ -179,12 +183,51 @@ impl<'a> Checker<'a> {
         Some(ty)
     }
 
+    fn sequence_symbol_property(&mut self, sequence: u32, key: ObjectKey<'_>, hash: u64) -> Option<ObjectProp> {
+        let owner = self.array_key_owner(sequence)?;
+        let decl = self.bound.symbols[owner as usize].type_decl;
+        let name = declaration_head(self.ast, decl);
+        let pos = self.ast.node(name).data;
+        let first = self.ast.node(name).next_sibling;
+        if self.skip_type_parameters(first).1 != 1 {
+            return None;
+        }
+        let resolved = (|| {
+            let template = self.resolve_type_symbol(owner)?;
+            if self.sym_flags_ext[owner as usize] & EXT_IFACE_FINALIZED == 0 {
+                return Ok(None);
+            }
+            let Some((_, mut property)) = self.lookup_key_in_object(template, key, hash) else {
+                return Ok(None);
+            };
+            let parameter = self.resolve_type_symbol(self.bound.decl_symbols[first as usize])?;
+            let scratch = self.bindings.len();
+            self.bindings.push(TypeBinding { parameter, argument: self.array_elem_type(sequence) });
+            let specialized = self.substitute_type(property.ty, scratch, pos, 0);
+            self.bindings.truncate(scratch);
+            property.ty = specialized?;
+            Ok(Some(property))
+        })();
+        match resolved {
+            Ok(property) => property,
+            Err(error) => {
+                self.conditionals.relation_error.get_or_insert(error);
+                None
+            }
+        }
+    }
+
     fn has_readonly_symbol_property(&self, base: u32, key: ObjectKey<'_>, hash: u64) -> bool {
         let base = self.effective_constraint(base);
         if let Some((start, end)) = self.union_range(base) {
             return self.type_list[start..end].iter().any(|&arm| self.has_readonly_symbol_property(arm, key, hash));
         }
-        let view = self.object_view(base);
+        let view = if self.is_struct_array(base) {
+            let Some(owner) = self.array_key_owner(base) else { return false };
+            self.type_sym_types[owner as usize]
+        } else {
+            self.object_view(base)
+        };
         view >= TY_STRUCT_BASE && self.lookup_key_in_object(view, key, hash)
             .is_some_and(|(_, property)| property.is_readonly())
     }

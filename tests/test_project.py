@@ -47,6 +47,97 @@ def put(path, text):
     path.write_bytes(text.encode())
 
 
+def check_array_key_mapping(compiler, oracles, directory):
+    libraries = directory / "libraries"
+    put(libraries / "lib.es5.d.ts", GLOBALS + """\
+declare const iterate: unique symbol;
+declare const flags: unique symbol;
+
+interface Array<T> {
+    length: number;
+    [index: number]: T;
+    [iterate](): T;
+}
+interface Array<T> {
+    readonly [flags]: { [K in keyof any[]]?: boolean };
+    fix(value: T): T;
+}
+interface ReadonlyArray<T> {
+    readonly length: number;
+    readonly [index: number]: T;
+    [iterate](): T;
+}
+interface ReadonlyArray<T> {
+    readonly [flags]: { [K in keyof readonly any[]]?: boolean };
+}
+
+""")
+    native_options = {"strict": True, "target": "es2026", "lib": ["es5"], "types": []}
+    oracle_options = {"strict": True, "target": "es2026", "noLib": True, "types": []}
+    put(directory / "native.json", json.dumps({
+        "compilerOptions": native_options, "files": ["main.ts"],
+    }))
+    put(directory / "reference.json", json.dumps({
+        "compilerOptions": oracle_options, "files": ["libraries/lib.es5.d.ts", "main.ts"],
+    }))
+    for source, status in (
+        ("""\
+declare const array: number[];
+declare const readArray: readonly number[];
+const found: number = array[iterate]();
+const foundReadonly: number = readArray[iterate]();
+const access = array[flags];
+const read = readArray[flags];
+const mappedLength: boolean | undefined = access.length;
+const fix: boolean | undefined = access.fix;
+const numeric: boolean | undefined = access[0];
+const symbol: boolean | undefined = access[iterate];
+const mappedSelf: boolean | undefined = access[flags];
+const readonlyNumeric: boolean | undefined = read[0];
+const readonlyLength: boolean | undefined = read.length;
+const readonlyNamedMethod: boolean | undefined = read[iterate];
+
+access.length = true;
+access[0] = true;
+access[iterate] = true;
+read[iterate] = true;
+
+type WriteFlags = { -readonly [K in keyof readonly any[]]-?: boolean };
+declare const writable: WriteFlags;
+const required: boolean = writable.length;
+const indexRequired: boolean = writable[3];
+writable.length = false;
+writable[0] = false;
+""", 0),
+        ("""\
+declare const unrelated: unique symbol;
+declare const array: number[];
+declare const readArray: readonly number[];
+const active = array[flags];
+const read = readArray[flags];
+const required: boolean = active.length;
+active.length = "bad";
+active[2] = 2;
+active[iterate] = 3;
+active.unknownName;
+active[unrelated];
+array[flags] = {};
+read.length = false;
+read[3] = true;
+
+type FixedFlags = { readonly [K in keyof any[]]+?: boolean };
+declare const fixed: FixedFlags;
+fixed.length = false;
+fixed[3] = true;
+fixed[iterate] = true;
+""", 2),
+    ):
+        put(directory / "main.ts", source)
+        native = run(compiler, directory, "-p", "native.json", *FLAGS, libs=libraries)
+        for oracle in oracles:
+            compare(native, run(oracle, directory, "-p", "reference.json", *FLAGS), status)
+
+
 def check_declaration_policy(compiler, oracles, directory):
     put(directory / "tsconfig.json", '{"compilerOptions":{"noLib":true,"skipLibCheck":true},"files":["globals.d.ts","src/main.ts"]}')
     put(directory / "globals.d.ts", GLOBALS)
@@ -468,6 +559,7 @@ def main():
         skipped = run(compiler, project, "-p", ".", *FLAGS, "--skipLibCheck", "false", "--skipDefaultLibCheck", libs=libraries)
         assert skipped.returncode == 0 and skipped.stdout == skipped.stderr == "", skipped
 
+        check_array_key_mapping(compiler, oracles, root / "array-mapping")
         check_declaration_policy(compiler, oracles, root / "declaration-policy")
         check_conditional_infer_usage(compiler, oracles, root / "conditional-infer-usage")
         check_strictness_overrides(compiler, oracles, root / "strictness-overrides")
