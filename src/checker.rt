@@ -39,6 +39,7 @@ mod generic_interface_merge;
 mod array_bindings;
 mod spreads;
 mod object_spread;
+mod structural_and;
 mod observer;
 mod regexp;
 mod deletion;
@@ -14285,6 +14286,14 @@ impl<'a> Checker<'a> {
             if (and || or) && self.condition_guards.get(id as usize).is_none_or(|guard| guard.is_none()) {
                 self.preserve_in_condition_guard(id, left_id, right_id, left_guard, and, flow_checkpoint)?;
             }
+            let structural_and = if and {
+                self.check_structural_and(left_id, left, right_id, right)?
+            } else {
+                None
+            };
+            if let Some(result) = structural_and {
+                self.remember_structural_and_guard(id, left_guard, right_id, result.evaluation, flow_checkpoint)?;
+            }
             if cat == 6 {
                 self.join_short_circuit_writes(left_id, op_kind, flow_checkpoint);
                 let code = if op_kind == Kind::QuestionQuestionToken as u16 { DIAG_NEVER_NULLISH } else { DIAG_ALWAYS_TRUTHY };
@@ -14303,6 +14312,9 @@ impl<'a> Checker<'a> {
                     self.error_at(left_pos, DIAG_COMPARISON_UNINTENTIONAL);
                 }
                 return Ok(TY_BOOLEAN);
+            }
+            if let Some(result) = structural_and {
+                return Ok(result.ty);
             }
             if cat == 6 && !self.opts.strict_null_checks && (is_nullish(left) || is_nullish(right)) {
                 return Ok(self.check_loose_nullish_logic(left_id, left, right, op_kind));

@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct StructuralAnd {
+    pub ty: u32,
+    pub evaluation: Option<bool>,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_structural_and(
+        &mut self, left_id: u32, left: u32, right_id: u32, right: u32,
+    ) -> Result<Option<StructuralAnd>, CheckError> {
+        let left_node = unwrap_parens(self.ast, left_id);
+        let left_kind = self.ast.node(left_node).kind;
+        let left = match left_kind {
+            k if k == Kind::TrueKeyword as u16 => TY_TRUE,
+            k if k == Kind::FalseKeyword as u16 => TY_FALSE,
+            _ => left,
+        };
+        let mut object = false;
+        let mut truthy = false;
+        let mut falsy = 0u32;
+        let range = self.union_range(left);
+        let (start, end) = range.unwrap_or((0, 1));
+        for index in start..end {
+            let arm = if range.is_some() { self.type_list[index] } else { left };
+            if self.is_logical_object(arm) {
+                object = true;
+                truthy = true;
+            } else if arm == TY_BOOLEAN {
+                truthy = true;
+                falsy |= 1 << TY_FALSE;
+            } else if arm == TY_TRUE {
+                truthy = true;
+            } else if arm == TY_FALSE || is_nullish(arm) {
+                falsy |= 1 << arm;
+            } else {
+                return Ok(None);
+            }
+        }
+        let right_object = self.is_logical_object(right)
+            || self.union_range(right).is_some_and(|(start, end)| {
+                self.type_list[start..end].iter().any(|&arm| self.is_logical_object(arm))
+            });
+        if !object && !right_object {
+            return Ok(None);
+        }
+        let pos = self.ast.first_token_start(left_node);
+        if matches!(left_kind, NODE_OBJECT_LITERAL_EXPRESSION | NODE_ARRAY_LITERAL_EXPRESSION) {
+            self.error_at(pos, DIAG_ALWAYS_TRUTHY);
+        } else if left_kind == Kind::NullKeyword as u16 || left_kind == Kind::Identifier as u16
+            && self.node_bytes(left_node) == UNDEFINED_VALUE_NAME
+            && self.bound.resolve(self.bytes, self.current_scope, UNDEFINED_VALUE_NAME).is_none()
+        {
+            self.error_at(pos, DIAG_ALWAYS_FALSY);
+        }
+        let literal = unwrap_parens(self.ast, right_id);
+        let kind = self.ast.node(literal).kind;
+        if truthy && (is_string_literal_expression(kind)
+            || matches!(kind, k if k == Kind::NumericLiteral as u16
+                || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16)
+            || kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(literal).is_some())
+        {
+            return Err(CheckError { pos: self.ast.first_token_start(right_id), reason: "logical operator literal widening" });
+        }
+        let scratch = self.union_scratch.len();
+        if truthy {
+            self.push_union_arm(right);
+        }
+        for ty in [TY_FALSE, TY_UNDEFINED, TY_NULL, TY_WIDENING_UNDEFINED, TY_WIDENING_NULL] {
+            if falsy & (1 << ty) != 0 {
+                self.push_union_arm(ty);
+            }
+        }
+        let ty = self.finish_union(scratch);
+        let evaluation = if !truthy { Some(false) } else if falsy == 0 { Some(true) } else { None };
+        Ok(Some(StructuralAnd { ty, evaluation }))
+    }
+
+    fn is_logical_object(&self, ty: u32) -> bool {
+        ty >= TY_STRUCT_BASE && matches!(
+            self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind,
+            STRUCT_OBJECT | STRUCT_ARRAY | STRUCT_TUPLE,
+        )
+    }
+
+    pub(super) fn remember_structural_and_guard(
+        &mut self, id: u32, left: Option<Guard>, right: u32, evaluation: Option<bool>, checkpoint: usize,
+    ) -> Result<(), CheckError> {
+        if self.condition_guards.get(id as usize).is_some_and(|guard| guard.is_some()) {
+            return Ok(());
+        }
+        let selected = match left {
+            Some(guard) => guard,
+            None => {
+                if evaluation == Some(false) {
+                    return Ok(());
+                }
+                let Some(guard) = self.condition_guard(right)? else {
+                    return Ok(());
+                };
+                guard
+            }
+        };
+        if self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment && fact.key.symbol == selected.key.symbol) {
+            return Ok(());
+        }
+        let Some(incoming) = self.guard_value_type_before(selected.key, self.ast.first_token_start(id), checkpoint) else {
+            return Ok(());
+        };
+        let no = if evaluation == Some(true) && left.is_none() { selected.when_false } else { incoming };
+        self.store_condition_guard(id, Ok(Guard { when_false: no, ..selected }));
+        Ok(())
+    }
+}
