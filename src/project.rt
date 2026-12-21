@@ -446,6 +446,9 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
             continue;
         }
         if policy.skips(file.kind) {
+            if diagnostic.code == checker::DIAG_UNIQUE_READONLY_PROPERTY {
+                continue;
+            }
             return Err(source_error(file, cwd, pos, "checker cannot defer this declaration diagnostic"));
         }
         let (line, column) = scanner::line_and_column(file.text.as_bytes(), pos as usize);

@@ -20,6 +20,7 @@ mod conditionals;
 mod mapped_types;
 mod string_intrinsics;
 mod no_infer;
+mod unique_symbols;
 mod tuple_packs;
 mod tuple_rest_signatures;
 mod readonly_sequences;
@@ -41,6 +42,7 @@ use deletion::{AccessChange, AccessMode};
 pub use observer::check_conformance;
 
 pub(crate) use spreads::DIAG_SPREAD_NEEDS_TUPLE_OR_REST;
+pub(crate) use unique_symbols::DIAG_UNIQUE_READONLY_PROPERTY;
 use spreads::CallArgument;
 
 use signatures::{ObjectSignatures, NO_SIGNATURES};
@@ -166,6 +168,7 @@ const STRUCT_GENERIC_INTERFACE_REF: u8 = 25;
 const STRUCT_STRING_MAPPING: u8 = 26;
 const STRUCT_NO_INFER: u8 = 27;
 const STRUCT_TUPLE_UNION_CALLABLE: u8 = 28;
+const STRUCT_UNIQUE_SYMBOL: u8 = 29;
 
 fn is_callable_type_kind(kind: u8) -> bool {
     matches!(kind, STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
@@ -802,6 +805,7 @@ fn typeof_label_from_bytes(value: &[u8]) -> Option<u32> {
 #[inline]
 fn is_type_node_kind(kind: u16) -> bool {
     kind == parser::NODE_TYPE_REFERENCE
+        || kind == parser::NODE_TYPE_QUERY
         || kind == NODE_TYPE_LITERAL
         || kind == parser::NODE_MAPPED_TYPE
         || kind == NODE_ARRAY_TYPE
@@ -977,6 +981,7 @@ impl CheckedProgram {
                     STRUCT_UNION => TAG_UNION,
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
                     STRUCT_STRING_MAPPING if self.struct_types[idx].type_sym_id == TY_STRING => TAG_STRING,
+                    STRUCT_UNIQUE_SYMBOL => TAG_SYMBOL,
                     STRUCT_TYPE_PARAMETER => TAG_TYPE_PARAMETER,
                     STRUCT_TUPLE => TAG_TUPLE,
                     STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD => TAG_CALLABLE,
@@ -2672,6 +2677,9 @@ impl<'a> Checker<'a> {
             }
             if slot.kind == STRUCT_STRING_MAPPING && slot.type_sym_id == TY_STRING {
                 return TY_STRING;
+            }
+            if slot.kind == STRUCT_UNIQUE_SYMBOL {
+                return TY_SYMBOL;
             }
         }
         non_widening_nullish(ty)
@@ -6526,6 +6534,9 @@ impl<'a> Checker<'a> {
         if k == parser::NODE_INFER_TYPE {
             return self.resolve_infer_type(id);
         }
+        if k == parser::NODE_TYPE_QUERY {
+            return self.resolve_query_type(id);
+        }
         if k == NODE_THIS_TYPE {
             if self.interface_member {
                 return Err(CheckError { pos: n.data, reason: "polymorphic this outside a direct method return" });
@@ -6574,6 +6585,10 @@ impl<'a> Checker<'a> {
         }
         if k == NODE_INDEXED_ACCESS_TYPE || k == NODE_TYPE_OPERATOR {
             let pos = self.ast.first_token_start(id);
+            if k == NODE_TYPE_OPERATOR && n.flags == Kind::UniqueKeyword as u16 {
+                self.error_at(pos, unique_symbols::DIAG_UNIQUE_DECLARATION_ONLY);
+                return Ok(TY_ERROR);
+            }
             if k == NODE_TYPE_OPERATOR && n.flags == Kind::ReadonlyKeyword as u16 {
                 return self.resolve_readonly_operator(n.first_child, pos);
             }
@@ -7162,7 +7177,11 @@ impl<'a> Checker<'a> {
             let mut storage = [0; 16];
             let bytes = self.property_name(property, &mut storage);
             let (annotation, optional) = self.property_annotation(name_id);
-            property.ty = self.resolve_member_type(node.kind, annotation, optional, false)?;
+            property.ty = if node.kind == NODE_PROPERTY_SIGNATURE && self.unique_annotation(annotation) {
+                self.unique_property_type(property, member, optional, true)
+            } else {
+                self.resolve_member_type(node.kind, annotation, optional, false)?
+            };
             property.decl_node |= optional;
             if let Some(i) = self.find_prop_in_scratch(scratch, self.prop_scratch.len(), bytes, property.hash) {
                 let prev_id = self.prop_scratch[i].node_id();
@@ -7542,6 +7561,8 @@ impl<'a> Checker<'a> {
     ) -> Result<(), CheckError> {
         let name_id = declaration_head(self.ast, decl_id);
         let owner = self.bound.decl_symbols[decl_id as usize];
+        let global_symbol_constructor = self.node_bytes(name_id) == b"SymbolConstructor"
+            && self.bound.resolve_type(self.bytes, 0, b"SymbolConstructor") == Some(owner);
         let family = if self.has_box_augmentations {
             self.box_symbols.iter().position(|&symbol| symbol == owner)
         } else {
@@ -7587,7 +7608,24 @@ impl<'a> Checker<'a> {
             let mut storage = [0; 16];
             let pname_bytes = self.property_name(property, &mut storage);
             let phash = property.hash;
-            let pty = self.resolve_member_type(mn.kind, ptype_id, optional, true)?;
+            let explicit_unique = mn.kind == NODE_PROPERTY_SIGNATURE && self.unique_annotation(ptype_id);
+            let mut pty = if explicit_unique {
+                TY_SYMBOL
+            } else {
+                self.resolve_member_type(mn.kind, ptype_id, optional, true)?
+            };
+            // Older library declarations can merge a plain symbol property into the global constructor.
+            if explicit_unique || global_symbol_constructor && mn.kind == NODE_PROPERTY_SIGNATURE && pty == TY_SYMBOL {
+                let canonical = self.find_prop_in_scratch_fast(scratch_start, scratch_map, pname_bytes, phash)
+                    .filter(|&i| self.prop_decl_scratch[decl_scratch_start + i - scratch_start] != NONE)
+                    .map(|i| self.prop_scratch[i])
+                    .filter(|prior| self.ast.node(prior.node_id()).kind == NODE_PROPERTY_SIGNATURE
+                        && (self.unique_annotation(self.property_annotation(self.member_name(prior.node_id())).0)
+                            || global_symbol_constructor && self.is_unique_symbol(prior.ty)))
+                    .map(ObjectProp::node_id)
+                    .unwrap_or(member);
+                pty = self.unique_property_type(property, canonical, optional, explicit_unique);
+            }
             property.ty = pty;
             property.decl_node |= optional;
             if let Some(family) = family {
@@ -8756,7 +8794,7 @@ impl<'a> Checker<'a> {
         if type_id != NONE {
             let save_scope = self.current_scope;
             self.current_scope = scope;
-            let ann = self.parse_annotation(type_id)?;
+            let ann = self.declared_variable_type(type_id, value_decl, sym_id)?;
             self.current_scope = save_scope;
             self.sym_types[sym_id as usize] = ann;
             if init_id == NONE && !ambient {
@@ -13460,6 +13498,7 @@ impl<'a> Checker<'a> {
 
     fn check_inferred_initializer(&mut self, id: u32, pos: u32, symbol: u32, in_order: bool) -> Result<u32, CheckError> {
         let ty = self.check_initializer_expression(id, pos)?;
+        let ty = self.inferred_unique_symbol(id, symbol, ty);
         if self.opts.strict_null_checks || !self.needs_widening(ty) {
             return Ok(ty);
         }
@@ -13602,7 +13641,7 @@ impl<'a> Checker<'a> {
                     self.sym_flags_ext[sym_id as usize] |= EXT_IS_CONST;
                 }
                 let ann_ty = if type_id != NONE {
-                    Some(self.parse_annotation(type_id)?)
+                    Some(self.declared_variable_type(type_id, decl_id, sym_id)?)
                 } else {
                     None
                 };
@@ -13770,6 +13809,13 @@ impl<'a> Checker<'a> {
         want: u32,
         pos: u32,
     ) -> Result<(), CheckError> {
+        if self.declared_unique_initializer(symbol, init, want) {
+            let got = self.check_expr(init)?;
+            if got != TY_SYMBOL {
+                self.check_assignable(pos, want, got, DIAG_NOT_ASSIGNABLE);
+            }
+            return Ok(());
+        }
         let before = self.diagnostics.len();
         let got = self.check_expr_assignable_to(init, want, pos, DIAG_NOT_ASSIGNABLE)?;
         if self.diagnostics.len() == before {

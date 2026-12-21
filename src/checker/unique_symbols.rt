@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::binder::SYMBOL_FUNCTION_SCOPED_VARIABLE;
+
+pub(crate) const DIAG_UNIQUE_READONLY_PROPERTY: u32 = 1330;
+const DIAG_UNIQUE_CONST_VARIABLE: u32 = 1332;
+pub(super) const DIAG_UNIQUE_DECLARATION_ONLY: u32 = 1335;
+
+impl<'a> Checker<'a> {
+    pub(super) fn unique_annotation(&self, mut annotation: u32) -> bool {
+        while self.ast.node(annotation).kind == NODE_PARENTHESIZED_TYPE {
+            annotation = self.ast.node(annotation).first_child;
+        }
+        let node = self.ast.node(annotation);
+        node.kind == NODE_TYPE_OPERATOR && node.flags == Kind::UniqueKeyword as u16
+    }
+
+    pub(super) fn is_unique_symbol(&self, ty: u32) -> bool {
+        self.struct_types.get(ty.wrapping_sub(TY_STRUCT_BASE) as usize)
+            .is_some_and(|slot| slot.kind == STRUCT_UNIQUE_SYMBOL)
+    }
+
+    fn intern_unique_symbol(&mut self, declaration: u32) -> u32 {
+        let scratch = self.tuple_scratch.len();
+        let hash = (declaration ^ u32::from(STRUCT_UNIQUE_SYMBOL)).wrapping_mul(0x9E3779B1);
+        self.intern_type_list(STRUCT_UNIQUE_SYMBOL, scratch, scratch, hash, 0, declaration)
+    }
+
+    pub(super) fn unique_property_type(&mut self, property: ObjectProp, canonical: u32, optional: u32, explicit: bool) -> u32 {
+        if explicit && !property.is_readonly() {
+            let pos = self.ast.first_token_start(self.member_name(property.node_id()));
+            self.error_at(pos, DIAG_UNIQUE_READONLY_PROPERTY);
+            return if optional != 0 { self.union_of(TY_SYMBOL, TY_UNDEFINED) } else { TY_SYMBOL };
+        }
+        let ty = self.intern_unique_symbol(canonical);
+        if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty }
+    }
+
+    pub(super) fn declared_variable_type(&mut self, annotation: u32, declaration: u32, symbol: u32)
+        -> Result<u32, CheckError>
+    {
+        if !self.unique_annotation(annotation) {
+            return self.parse_annotation(annotation);
+        }
+        let (name, _, _) = split_var_decl(self.ast, declaration);
+        if self.sym_flags_ext[symbol as usize] & EXT_IS_CONST == 0 {
+            self.error_at(self.ast.first_token_start(name), DIAG_UNIQUE_CONST_VARIABLE);
+            return Ok(TY_ERROR);
+        }
+        Ok(self.intern_unique_symbol(declaration))
+    }
+
+    pub(super) fn resolve_query_type(&mut self, id: u32) -> Result<u32, CheckError> {
+        let node = *self.ast.node(id);
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: node.data, reason: "cyclic or deeply nested type query" });
+        }
+        self.struct_depth += 1;
+        let result = self.resolve_query_name(node.first_child, node.data, 0);
+        self.struct_depth -= 1;
+        result
+    }
+
+    fn resolve_query_name(&mut self, name: u32, pos: u32, depth: u32) -> Result<u32, CheckError> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "type query name depth exceeded" });
+        }
+        let node = *self.ast.node(name);
+        if node.kind == NODE_QUALIFIED_NAME {
+            if let Some(symbol) = self.resolve_qualified_name(name, SYMBOL_VALUE, depth, false)? {
+                return self.query_symbol_type(symbol, pos);
+            }
+            let left = self.resolve_query_name(node.first_child, pos, depth + 1)?;
+            if left == TY_ERROR || left == TY_ANY {
+                return Ok(left);
+            }
+            let member = self.ast.node(node.first_child).next_sibling;
+            let bytes = self.node_bytes(member);
+            if let Some(ty) = self.read_property(left, bytes, hash_bytes(bytes)) {
+                return Ok(ty);
+            }
+            self.error_at(self.ast.node(member).data, DIAG_PROPERTY_MISSING_ON_TYPE);
+            return Ok(TY_ERROR);
+        }
+        let bytes = self.node_bytes(name);
+        if let Some(symbol) = self.bound.resolve_space(self.bytes, self.current_scope, bytes, SYMBOL_VALUE) {
+            return self.query_symbol_type(symbol, pos);
+        }
+        if bytes == UNDEFINED_VALUE_NAME {
+            return Ok(TY_UNDEFINED);
+        }
+        self.error_at(node.data, DIAG_CANNOT_FIND_NAME);
+        Ok(TY_ERROR)
+    }
+
+    fn query_symbol_type(&mut self, symbol: u32, pos: u32) -> Result<u32, CheckError> {
+        let flags = self.bound.symbols[symbol as usize].flags;
+        if flags & SYMBOL_FUNCTION != 0 {
+            return self.function_value(symbol);
+        }
+        if flags & SYMBOL_CLASS != 0 {
+            self.resolve_class(symbol)?;
+            return Ok(self.sym_types[symbol as usize]);
+        }
+        if flags & (SYMBOL_FUNCTION_SCOPED_VARIABLE | SYMBOL_BLOCK_SCOPED_VARIABLE) != 0 {
+            let ty = self.sym_types[symbol as usize];
+            if ty == TY_RESOLVING {
+                return Err(CheckError { pos, reason: "cyclic type query" });
+            }
+            if ty == TY_UNRESOLVED
+                && self.ast.node(self.bound.symbols[symbol as usize].value_decl).kind != NODE_VARIABLE_DECLARATION
+            {
+                return Err(CheckError { pos, reason: "type query of an unresolved binding" });
+            }
+            return self.resolve_variable_symbol(symbol);
+        }
+        Err(CheckError { pos, reason: "type query of a namespace or enum" })
+    }
+
+    pub(super) fn symbol_initializer(&self, id: u32) -> bool {
+        let call = self.ast.node(unwrap_parens(self.ast, id));
+        if call.kind != NODE_CALL_EXPRESSION {
+            return false;
+        }
+        let callee = unwrap_parens(self.ast, call.first_child);
+        let expression = self.ast.node(callee);
+        let name = if expression.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            let property = self.ast.node(expression.first_child).next_sibling;
+            if self.node_bytes(property) != b"for" {
+                return false;
+            }
+            expression.first_child
+        } else {
+            callee
+        };
+        if self.ast.node(name).kind != Kind::Identifier as u16 || self.node_bytes(name) != b"Symbol" {
+            return false;
+        }
+        let global = self.bound.resolve(self.bytes, 0, b"Symbol");
+        global.is_some() && self.bound.resolve(self.bytes, self.current_scope, b"Symbol") == global
+    }
+
+    pub(super) fn inferred_unique_symbol(&mut self, init: u32, symbol: u32, ty: u32) -> u32 {
+        if ty == TY_SYMBOL && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0 && self.symbol_initializer(init) {
+            return self.intern_unique_symbol(self.bound.symbols[symbol as usize].value_decl);
+        }
+        if self.is_unique_symbol(ty) { TY_SYMBOL } else { ty }
+    }
+
+    pub(super) fn declared_unique_initializer(&self, symbol: u32, init: u32, ty: u32) -> bool {
+        self.is_unique_symbol(ty)
+            && self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id == self.bound.symbols[symbol as usize].value_decl
+            && self.symbol_initializer(init)
+    }
+}

@@ -1078,10 +1078,10 @@ impl<'a> Parser<'a> {
         }
         let pos = self.node_pos();
         let start = self.token_start();
-        if operator == Kind::UniqueKeyword {
-            self.require_type_semantics(start, "type operator");
-        }
         self.next_token();
+        if operator == Kind::UniqueKeyword && self.token != Kind::SymbolKeyword {
+            return self.set_error(self.token_start(), "expected symbol");
+        }
         let child = self.parse_type_operator_or_higher(allow_conditional);
         if self.error.is_some() {
             return NONE;
@@ -1259,7 +1259,6 @@ impl<'a> Parser<'a> {
         if self.token == Kind::ImportKeyword && self.peek_token().0 == Kind::OpenParenToken {
             return self.set_error(self.token_start(), "typeof import type");
         }
-        self.require_type_semantics(start, "type query");
         let name = self.parse_identifier_name();
         if self.error.is_some() {
             return NONE;
@@ -1269,6 +1268,7 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         if self.token == Kind::LessThanToken && !self.has_preceding_line_break() {
+            self.require_type_semantics(start, "type query");
             self.parse_type_arguments(name, false);
             if self.error.is_some() {
                 return NONE;
