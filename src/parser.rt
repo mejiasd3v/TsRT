@@ -623,6 +623,8 @@ enum StatementContext {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParameterContext {
     Implementation,
+    FunctionDeclaration,
+    AmbientFunctionDeclaration,
     ObjectMethod,
     AmbientFunction,
     MethodSignature,
@@ -2538,7 +2540,7 @@ impl<'a> Parser<'a> {
         self.link_child(&mut first, &mut last, name);
 
         let ambient = inherited_ambient || modifiers.declare;
-        let context = if ambient { ParameterContext::AmbientFunction } else { ParameterContext::Implementation };
+        let context = if ambient { ParameterContext::AmbientFunctionDeclaration } else { ParameterContext::FunctionDeclaration };
         self.parse_function_signature(&mut first, &mut last, context);
         if self.error.is_some() {
             return NONE;
@@ -2628,7 +2630,8 @@ impl<'a> Parser<'a> {
             return;
         }
         let mut allow_this = matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType
-            | ParameterContext::ObjectSignature | ParameterContext::ObjectMethod);
+            | ParameterContext::ObjectSignature | ParameterContext::ObjectMethod
+            | ParameterContext::FunctionDeclaration | ParameterContext::AmbientFunctionDeclaration);
         loop {
             let rest = self.token == Kind::DotDotDotToken;
             let param = self.parse_parameter(context, allow_this);
@@ -2746,7 +2749,9 @@ impl<'a> Parser<'a> {
             if optional {
                 return self.set_error(self.token_start(), "optional parameter initializer");
             }
-            if !matches!(context, ParameterContext::Implementation | ParameterContext::ObjectMethod) {
+            if !matches!(context, ParameterContext::Implementation | ParameterContext::ObjectMethod
+                | ParameterContext::FunctionDeclaration)
+            {
                 return self.set_error(self.token_start(), "parameter initializer requires an implementation");
             }
             self.next_token();

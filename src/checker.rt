@@ -526,7 +526,7 @@ struct CheckedCallable {
 }
 
 #[derive(Clone, Copy)]
-struct ObjectMethodReceiver {
+struct FunctionReceiver {
     fn_id: u32,
     ty: u32,
     declared: u32,
@@ -534,6 +534,7 @@ struct ObjectMethodReceiver {
 }
 
 pub struct CheckedProgram {
+    declared_function_receivers: Vec<u32>,
     conformance_parameter_types: Vec<u32>,
     conformance_type_exclusions: Vec<bool>,
     pub sym_types: Vec<u32>,
@@ -1078,6 +1079,15 @@ impl CheckedProgram {
         }
     }
 
+    fn observed_function_receiver(&self, function: u32) -> Result<u8, &'static str> {
+        let ty = self.declared_function_receivers.get(function as usize).copied().unwrap_or(TY_UNRESOLVED);
+        let tag = self.tag_of_type(ty);
+        if !is_observable_tag(tag) {
+            return Err("unsupported receiver type projection");
+        }
+        Ok(tag)
+    }
+
     /// Dump checked declarations in AST preorder:
     /// `<declaration_kind> <name_pos> <name_end> <type_tag>\n`.
     pub fn dump(
@@ -1142,6 +1152,14 @@ impl CheckedProgram {
                     while child != NONE {
                         let cn = &nodes[child as usize];
                         if cn.kind == NODE_PARAMETER {
+                            if kind == NODE_FUNCTION_DECLARATION && cn.flags & parser::NODE_FLAG_PARAMETER_THIS != 0 {
+                                let function = sym_fn_id[decl_symbols[cur as usize] as usize];
+                                let tag = self.observed_function_receiver(function)?;
+                                let pname = ast.node(declaration_head(ast, child));
+                                push_check_row(out, NODE_PARAMETER as u64, pname.pos as u64, pname.end as u64, tag as u64);
+                                child = cn.next_sibling;
+                                continue;
+                            }
                             let psym_id = decl_symbols[child as usize];
                             if psym_id == NONE {
                                 if bound.binding_group_id(child).is_some() {
@@ -1325,6 +1343,18 @@ impl CheckedProgram {
                     while child != NONE {
                         let cn = &nodes[child as usize];
                         if cn.kind == NODE_PARAMETER {
+                            if kind == NODE_FUNCTION_DECLARATION && cn.flags & parser::NODE_FLAG_PARAMETER_THIS != 0 {
+                                let function = sym_fn_id[decl_symbols[cur as usize] as usize];
+                                let tag = self.observed_function_receiver(function)?;
+                                let pname = ast.node(declaration_head(ast, child));
+                                t = t.wrapping_add(1);
+                                push_field(&mut c, NODE_PARAMETER as u64);
+                                push_field(&mut c, pname.pos as u64);
+                                push_field(&mut c, pname.end as u64);
+                                push_field(&mut c, tag as u64);
+                                child = cn.next_sibling;
+                                continue;
+                            }
                             let psym_id = decl_symbols[child as usize];
                             if psym_id == NONE {
                                 if bound.binding_group_id(child).is_some() {
@@ -1881,7 +1911,8 @@ struct Checker<'a> {
     private_object_shapes: Vec<u64>,
     anonymous_classes: Vec<(u32, u32)>,
     class_receivers: Vec<(u32, u32)>,
-    object_method_receivers: Vec<ObjectMethodReceiver>,
+    object_method_receivers: Vec<FunctionReceiver>,
+    declared_function_receivers: Vec<u32>,
     params: Vec<ParamInfo>,
     args_buf: Vec<(u32, u32)>,
     diagnostics: Vec<CheckDiagnostic>,
@@ -2024,6 +2055,7 @@ impl<'a> Checker<'a> {
             anonymous_classes: Vec::new(),
             class_receivers: Vec::new(),
             object_method_receivers: Vec::new(),
+            declared_function_receivers: Vec::new(),
             params: Vec::with_capacity(fn_cap * 2),
             args_buf: Vec::with_capacity(16),
             diagnostics: Vec::new(),
@@ -2156,7 +2188,7 @@ impl<'a> Checker<'a> {
         } else {
             (id, NONE)
         };
-        if self.ast.node(base).kind == Kind::ThisKeyword as u16 && self.object_method_receiver().is_some() {
+        if self.ast.node(base).kind == Kind::ThisKeyword as u16 && self.current_function_receiver().is_some() {
             return Some(FlowKey { property, ..self.receiver_flow_key() });
         }
         if self.current_scope == NONE || self.ast.node(base).kind != Kind::Identifier as u16 {
@@ -2298,7 +2330,7 @@ impl<'a> Checker<'a> {
         let ty = if fact != NONE {
             self.flow_facts[fact as usize].ty
         } else if key.symbol as usize == self.sym_types.len() {
-            if let Some(receiver) = self.object_method_receiver() {
+            if let Some(receiver) = self.current_function_receiver() {
                 receiver.ty
             } else {
                 self.class_receiver(pos).ok()?
@@ -3764,7 +3796,6 @@ impl<'a> Checker<'a> {
         }
         let bindings = self.bindings.len();
         let first = signature.prop_start as usize;
-        let scratch = self.callable_scratch.len();
         let result = (|| {
             for i in first..first + count as usize {
                 let parameter = self.type_list[i];
@@ -3776,7 +3807,20 @@ impl<'a> Checker<'a> {
                 };
                 self.bindings.push(TypeBinding { parameter, argument });
             }
-            for i in first + count as usize..first + signature.prop_count as usize {
+            self.instantiate_signature(signature, bindings, pos)
+        })();
+        self.bindings.truncate(bindings);
+        result
+    }
+
+    fn instantiate_signature(
+        &mut self, signature: StructType, bindings: usize, pos: u32,
+    ) -> Result<u32, CheckError> {
+        let count = (signature.table_mask & CALLABLE_TYPE_COUNT_MASK) as usize;
+        let first = signature.prop_start as usize;
+        let scratch = self.callable_scratch.len();
+        let result = (|| {
+            for i in first + count..first + signature.prop_count as usize {
                 let parameter = self.substitute_type(self.type_list[i], bindings, pos, 0)?;
                 self.callable_scratch.push(parameter);
             }
@@ -3785,7 +3829,6 @@ impl<'a> Checker<'a> {
             let predicate = self.substitute_predicate(self.signature_predicate(signature), bindings, pos, 0)?;
             Ok((result, receiver, predicate))
         })();
-        self.bindings.truncate(bindings);
         let flags = signature.table_mask & !CALLABLE_TYPE_COUNT_MASK;
         match result {
             Ok((result, _, _)) if signature.kind == STRUCT_TUPLE_UNION_CALLABLE => {
@@ -5354,7 +5397,77 @@ impl<'a> Checker<'a> {
         got: StructType,
         equal: bool,
     ) -> bool {
+        if !equal && want.table_mask & CALLABLE_TYPE_COUNT_MASK == 0
+            && got.table_mask & CALLABLE_TYPE_COUNT_MASK != 0
+            && self.signature_receiver(got) != TY_UNRESOLVED
+        {
+            return self.compare_generic_receiver_function(target, source, want, got);
+        }
         self.compare_callable_shapes(target, source, want, got, equal, false, false)
+    }
+
+    fn compare_generic_receiver_function(
+        &mut self, target: u32, source: u32, wanted: StructType, offered: StructType,
+    ) -> bool {
+        let count = (offered.table_mask & CALLABLE_TYPE_COUNT_MASK) as usize;
+        let want_arity = CallArity::from_signature(wanted);
+        let got_arity = CallArity::from_signature(offered);
+        if got_arity.required > want_arity.limit() || self.struct_depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
+        if self.coinductive_pairs.contains(&(target, source)) {
+            return true;
+        }
+        self.coinductive_pairs.push((target, source));
+        self.struct_depth += 1;
+        let start = self.bindings.len();
+        let first = offered.prop_start as usize;
+        for i in first..first + count {
+            self.bindings.push(TypeBinding { parameter: self.type_list[i], argument: TY_UNRESOLVED });
+        }
+        let receiver = self.signature_receiver(wanted);
+        if receiver != TY_UNRESOLVED {
+            self.infer_type_argument(self.signature_receiver(offered), receiver, start, 0, false);
+        }
+        for i in 0..want_arity.shared_parameters(got_arity) {
+            let from = self.type_list[first + count + got_arity.parameter_index(i)];
+            let to = self.type_list[wanted.prop_start as usize + want_arity.parameter_index(i)];
+            self.infer_type_argument(from, to, start, 0, true);
+        }
+        if wanted.type_sym_id != TY_VOID {
+            self.infer_type_argument(offered.type_sym_id, wanted.type_sym_id, start, 0, false);
+        }
+        let specialized = self.specialize_receiver_assignment(offered, start);
+        self.bindings.truncate(start);
+        self.struct_depth -= 1;
+        let assignable = match specialized {
+            Ok(Some(ty)) => self.compare_callable_shapes(target, ty, wanted, self.callable_type(ty).unwrap(), false, false, false),
+            Ok(None) => false,
+            Err(error) => {
+                self.conditionals.relation_error.get_or_insert(error);
+                false
+            }
+        };
+        self.coinductive_pairs.pop();
+        assignable
+    }
+
+    fn specialize_receiver_assignment(&mut self, signature: StructType, start: usize) -> Result<Option<u32>, CheckError> {
+        let pos = self.ast.first_token_start(self.struct_types[(self.bindings[start].parameter - TY_STRUCT_BASE) as usize].table_offset);
+        for i in start..self.bindings.len() {
+            let binding = self.bindings[i];
+            if binding.argument == TY_UNRESOLVED {
+                return Ok(None);
+            }
+            let constraint = self.type_parameter_constraint(binding.parameter);
+            if constraint != TY_UNRESOLVED {
+                let constraint = self.substitute_type(constraint, start, pos, 0)?;
+                if !self.is_assignable(constraint, binding.argument) {
+                    return Ok(None);
+                }
+            }
+        }
+        self.instantiate_signature(signature, start, pos).map(Some)
     }
 
     fn compare_callable_shapes(
@@ -8568,6 +8681,11 @@ impl<'a> Checker<'a> {
             return Ok((self.parse_annotation(annotation)?, None));
         }
         let (first_parameter, _) = self.skip_type_parameters(first);
+        let first_parameter = if self.explicit_receiver_parameter(first_parameter) {
+            self.ast.node(first_parameter).next_sibling
+        } else {
+            first_parameter
+        };
         let predicate = self.check_type_predicate(annotation, first_parameter, param_start as usize, false)?;
         Ok((TY_BOOLEAN, predicate))
     }
@@ -8673,13 +8791,27 @@ impl<'a> Checker<'a> {
         self.type_list[(context.prop_start + type_count) as usize + arity.parameter_index(index)]
     }
 
+    fn explicit_receiver_parameter(&self, node: u32) -> bool {
+        node != NONE && self.ast.node(node).kind == NODE_PARAMETER
+            && self.ast.node(node).flags & parser::NODE_FLAG_PARAMETER_THIS != 0
+    }
+
     fn collect_callable_parameters(
         &mut self, first: u32, context: Option<StructType>, ambient: bool,
-    ) -> Result<(u32, u32, u32, DeclaredArity, bool), CheckError> {
+    ) -> Result<(u32, u32, u32, DeclaredArity, bool, u32), CheckError> {
         let mut arity = DeclaredArity::default();
         let mut binding_params = false;
         let (mut cur, type_param_count) = self.skip_type_parameters(first);
         self.prepare_type_parameters(first, type_param_count)?;
+        let receiver = if self.explicit_receiver_parameter(cur) {
+            let parameter = self.ast.parameter_parts(cur);
+            let receiver = self.resolve_type_node(parameter.type_node)?;
+            self.observe_parameter_type(cur, receiver);
+            cur = self.ast.node(cur).next_sibling;
+            receiver
+        } else {
+            TY_UNRESOLVED
+        };
         let param_start = self.params.len() as u32;
         // A parameter annotation can resolve a class and insert other
         // callables. Reserve this signature's contiguous parameter range.
@@ -8756,7 +8888,7 @@ impl<'a> Checker<'a> {
             }
             cur = self.ast.node(cur).next_sibling;
         }
-        Ok((cur, type_param_count, param_start, arity, binding_params))
+        Ok((cur, type_param_count, param_start, arity, binding_params, receiver))
     }
 
     fn collect_functions_in_list(&mut self, first_stmt: u32, stop: u32) -> Result<(), CheckError> {
@@ -8799,7 +8931,7 @@ impl<'a> Checker<'a> {
                     self.current_scope = fn_scope;
                 }
                 let first = self.ast.node(name_id).next_sibling;
-                let (mut cur, type_param_count, param_start, arity, binding_params) =
+                let (mut cur, type_param_count, param_start, arity, binding_params, receiver) =
                     self.collect_callable_parameters(first, None, bodyless)?;
                 if signature {
                     for i in param_start..param_start + arity.count {
@@ -8858,6 +8990,10 @@ impl<'a> Checker<'a> {
                     has_circular_diag: false,
                     default_state: if !bodyless && (arity.defaults || binding_params) { PARAM_DEFAULT_PENDING } else { 0 },
                 });
+                if receiver != TY_UNRESOLVED {
+                    self.declared_function_receivers.resize(fn_id as usize + 1, TY_UNRESOLVED);
+                    self.declared_function_receivers[fn_id as usize] = receiver;
+                }
                 if grouped {
                     self.record_function_overload(fn_sym, fn_id as usize);
                 }
@@ -9518,7 +9654,7 @@ impl<'a> Checker<'a> {
             self.object_method_receivers.iter().find(|receiver| receiver.fn_id == fn_id as u32)
                 .map_or(TY_UNRESOLVED, |receiver| receiver.declared)
         } else {
-            TY_UNRESOLVED
+            self.declared_function_receiver(fn_id as u32)
         };
         Ok(self.finish_callable_signature(scratch, flags, ret, receiver, predicate))
     }
@@ -9566,7 +9702,7 @@ impl<'a> Checker<'a> {
         if self.callable_depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "callable expression nesting depth exceeded" });
         }
-        let (name, mut first) = if object_receiver.is_some() {
+        let (name, first) = if object_receiver.is_some() {
             let name = self.ast.node(id).first_child;
             (name, self.ast.node(name).next_sibling)
         } else {
@@ -9600,16 +9736,7 @@ impl<'a> Checker<'a> {
         if scope == NONE {
             return Err(CheckError { pos, reason: "missing callable expression binding scope" });
         }
-        let mut declared_receiver = TY_UNRESOLVED;
-        if object_receiver.is_some() && self.ast.node(first).kind == NODE_PARAMETER
-            && self.ast.node(first).flags & parser::NODE_FLAG_PARAMETER_THIS != 0
-        {
-            let parameter = self.ast.parameter_parts(first);
-            declared_receiver = self.resolve_type_node(parameter.type_node)?;
-            self.observe_parameter_type(first, declared_receiver);
-            first = self.ast.node(first).next_sibling;
-        }
-        let (mut child, type_count, param_start, arity, binding_params) =
+        let (mut child, type_count, param_start, arity, binding_params, declared_receiver) =
             self.collect_callable_parameters(first, signature, false)?;
         let mut annotation = NONE;
         let mut ret = TY_UNRESOLVED;
@@ -9655,7 +9782,7 @@ impl<'a> Checker<'a> {
         let lexical_receiver = if self.ast.node(id).kind == parser::NODE_ARROW_FUNCTION
             && self.default_fn == NONE
         {
-            self.object_method_receiver()
+            self.current_function_receiver()
         } else {
             None
         };
@@ -9668,11 +9795,11 @@ impl<'a> Checker<'a> {
             } else {
                 (receiver, inferred)
             };
-            self.object_method_receivers.push(ObjectMethodReceiver {
+            self.object_method_receivers.push(FunctionReceiver {
                 fn_id: index as u32, ty, declared: declared_receiver, inferred,
             });
         } else if let Some(receiver) = lexical_receiver {
-            self.object_method_receivers.push(ObjectMethodReceiver { fn_id: index as u32, ..receiver });
+            self.object_method_receivers.push(FunctionReceiver { fn_id: index as u32, ..receiver });
         }
         if symbol != NONE {
             self.sym_fn_id[symbol as usize] = index as u32;
@@ -9925,6 +10052,16 @@ impl<'a> Checker<'a> {
             });
         };
 
+        let (callee_ty, fn_id) = if fn_id != NONE && self.declared_function_receiver(fn_id) != TY_UNRESOLVED {
+            let callable = if is_direct_self && fn_id == self.current_fn_id {
+                self.callable_value(fn_id as usize, TY_NEVER, false)?
+            } else {
+                self.function_type(fn_id as usize)?
+            };
+            (callable, NONE)
+        } else {
+            (callee_ty, fn_id)
+        };
         self.require_reduced_conditional(callee_ty, outer_callee_pos)?;
         let result = if fn_id != NONE {
             let fid = fn_id as usize;
@@ -10515,7 +10652,9 @@ impl<'a> Checker<'a> {
         }
         if type_arg_count == 0 {
             if let Some((required, actual)) = receiver {
-                if actual.ty != TY_VOID && actual.ty != TY_UNRESOLVED {
+                let bare_parameter = self.is_type_parameter(required)
+                    && self.type_parameter_constraint(required) == TY_UNRESOLVED;
+                if actual.ty != TY_UNRESOLVED && (actual.ty != TY_VOID || bare_parameter) {
                     // Inferring from an overloaded callable uses its last signature.
                     // Receiver assignment below still sees the complete callable.
                     let mut offered = actual.ty;
@@ -11111,8 +11250,16 @@ impl<'a> Checker<'a> {
         index.ty
     }
 
-    fn object_method_receiver(&self) -> Option<ObjectMethodReceiver> {
+    fn declared_function_receiver(&self, fn_id: u32) -> u32 {
+        self.declared_function_receivers.get(fn_id as usize).copied().unwrap_or(TY_UNRESOLVED)
+    }
+
+    fn current_function_receiver(&self) -> Option<FunctionReceiver> {
         let owner = if self.default_fn != NONE { self.default_fn } else { self.current_fn_id };
+        let declared = self.declared_function_receiver(owner);
+        if declared != TY_UNRESOLVED {
+            return Some(FunctionReceiver { fn_id: owner, declared, ty: declared, inferred: false });
+        }
         self.object_method_receivers.iter().find(|receiver| receiver.fn_id == owner).copied()
     }
 
@@ -12175,10 +12322,10 @@ impl<'a> Checker<'a> {
                 return self.check_namespace_member(namespace, prop_bytes, prop_node.data, writing, None);
             }
         }
-        let obj_ty = if !self.object_method_receivers.is_empty()
+        let obj_ty = if (!self.object_method_receivers.is_empty() || !self.declared_function_receivers.is_empty())
             && self.ast.node(unwrap_parens(self.ast, obj_id)).kind == Kind::ThisKeyword as u16
         {
-            if let Some(binding) = self.object_method_receiver()
+            if let Some(binding) = self.current_function_receiver()
                 .filter(|binding| binding.inferred && self.default_fn == NONE)
             {
                 if self.lookup_object_prop_with_hash(binding.ty, prop_bytes, hash_bytes(prop_bytes))
@@ -13369,7 +13516,7 @@ impl<'a> Checker<'a> {
         let n = *self.ast.node(id);
         let k = n.kind;
         if k == Kind::ThisKeyword as u16 {
-            let receiver = if let Some(receiver) = self.object_method_receiver() {
+            let receiver = if let Some(receiver) = self.current_function_receiver() {
                 if self.default_fn != NONE && receiver.declared == TY_UNRESOLVED
                     && self.ast.node(self.functions[self.default_fn as usize].node_id).kind == NODE_METHOD_DECLARATION
                 {
@@ -15554,6 +15701,7 @@ impl<'a> Checker<'a> {
         self.ingest_bind_diagnostics()?;
         if self.ast.root == NONE {
             return Ok(CheckedProgram {
+                declared_function_receivers: self.declared_function_receivers,
                 conformance_parameter_types: self.conformance_parameter_types,
                 conformance_type_exclusions: Vec::new(),
                 sym_types: self.sym_types,
@@ -15611,6 +15759,7 @@ impl<'a> Checker<'a> {
         }
         let conformance_type_exclusions = self.conformance_type_exclusions();
         Ok(CheckedProgram {
+            declared_function_receivers: self.declared_function_receivers,
             conformance_parameter_types: self.conformance_parameter_types,
             conformance_type_exclusions,
             sym_types: self.sym_types,
