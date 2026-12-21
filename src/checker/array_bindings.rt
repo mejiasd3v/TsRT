@@ -65,7 +65,7 @@ impl<'a> Checker<'a> {
                     return Ok(TY_ERROR);
                 }
             }
-        } else if !matches!(source, TY_ANY | TY_NEVER | TY_EMPTY_ARRAY | TY_ERROR) && self.tuple_range(source).is_none()
+        } else if !matches!(source, TY_ANY | TY_NEVER | TY_EMPTY_ARRAY | TY_ERROR) && self.contextual_tuple_range(source).is_none()
             && !self.is_struct_array(source) && self.literal_base(source) != TY_STRING
         {
             if source >= TY_STRUCT_BASE && self.literal_base(source) == source {
@@ -100,8 +100,11 @@ impl<'a> Checker<'a> {
             }
             return Some(self.finish_union(scratch));
         }
-        if let Some((start, end)) = self.tuple_range(source) {
-            return (index < end - start).then(|| self.type_list[start + index]);
+        if let Some((start, end)) = self.contextual_tuple_range(source) {
+            if index < end - start {
+                return Some(self.fixed_tuple_element(source, index, start));
+            }
+            return self.intersection(source).and_then(|_| self.read_array_element(source));
         }
         if self.is_struct_array(source) {
             return Some(self.array_elem_type(source));

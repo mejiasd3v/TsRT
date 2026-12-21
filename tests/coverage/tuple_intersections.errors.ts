@@ -1,0 +1,34 @@
+interface Entry { tag: string; }
+interface Leaf extends Entry { value: number; }
+type View = readonly [Leaf] & { readonly [i: number]: Entry; readonly length: number };
+declare const view: View;
+declare const leaf: Leaf;
+declare const entry: Entry;
+declare const index: number;
+view[0] = leaf;
+view[index] = leaf;
+view.length = 1;
+const wrong: View[number] = entry;
+const extra: [string] & { pos: number } = ["a"];
+const badKey: [string] & { 0: "ok" } = ["bad"];
+const short: [string, number] & (number | string)[] = ["a"];
+const badArray: [string] & number[] = ["a"];
+declare let mutable: Entry[] & readonly [Leaf];
+mutable[0] = leaf;
+mutable[1] = entry;
+const wide: Leaf | undefined = mutable.pop();
+declare const disjoint: [string] & number[];
+const numeric: never = disjoint[index];
+const fixed: number = disjoint[0];
+type Handler = [(x: number) => void] & { kind: 1 };
+const missingTag: Handler = [x => { const bad: string = x; }];
+const mismatch: [number, string] & { kind: 1 } = [1, 2];
+type Tagged<T> = [T] & { kind: 1 };
+const excess: Tagged<{ a: number }> = [{ a: 1, b: 2 }];
+const badProperty: Tagged<{ a: number }> = [{ a: "x" }];
+const nested: Tagged<{ a: number }[]> = [[{ a: 1, b: 2 }]];
+const callback: Tagged<{ f: (x: number) => void }> = [{ f: x => { const s: string = x; } }];
+const badResult: Tagged<{ f: (x: number) => string }> = [{ f: x => x }];
+const missing: Tagged<{ a: number }> = [{}];
+declare const source: { a: string };
+const badSpread: Tagged<{ a: number }> = [{ ...source }];

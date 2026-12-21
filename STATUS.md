@@ -10,7 +10,9 @@ Recursive generic specialization remains limited. A recursive property that lead
 
 An `as` or angle-bracket assertion can report a false TS2352 when a nested object literal matches a member of the target union.
 
-Both builds passed 195 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Compiler reaches a tuple intersection at `utilities.ts:1448:112`. Compiler-Unions reaches recursive generic specialization at `types.ts:1513:54`. Neither qualifies for whole-project timing. [Recursive project measurements and reproduction](bench/RECURSIVE.md)
+An intersection can refine an object or array with one fixed tuple. Explicit positions and `length` retain their declared types. Other numeric reads use the combined index signatures. Distinct tuples of equal length and multiple array constituents remain unsupported. The checker also handles equivalent inherited callbacks and forward function references in selected `typeof` annotations.
+
+Both builds passed 199 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Compiler completes function signature collection and reaches a logical operator union at `performance.ts:5:65`. Compiler-Unions reaches recursive generic specialization at `types.ts:1513:54`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

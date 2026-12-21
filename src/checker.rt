@@ -494,7 +494,7 @@ struct IndexSignature {
 }
 
 const NO_INDEX: IndexSignature = IndexSignature { ty: TY_UNRESOLVED, node: NONE, readonly: false };
-const BUILTIN_STRING_INDEX: u32 = NONE - 1;
+const BUILTIN_INDEX: u32 = NONE - 1;
 const STRING_INDEX: usize = 0;
 const NUMBER_INDEX: usize = 1;
 const SYMBOL_INDEX: usize = 2;
@@ -3230,6 +3230,21 @@ impl<'a> Checker<'a> {
             .find(|&part| self.is_struct_array(part))
     }
 
+    fn intersection_tuple(&self, slot: StructType) -> Option<u32> {
+        let start = slot.prop_start as usize;
+        self.type_list[start..start + slot.prop_count as usize].iter().copied()
+            .find(|&part| self.tuple_range(part).is_some())
+    }
+
+    fn contextual_tuple_range(&self, ty: u32) -> Option<(usize, usize)> {
+        let tuple = if let Some(slot) = self.intersection(ty) {
+            self.intersection_tuple(slot)?
+        } else {
+            ty
+        };
+        self.tuple_range(tuple)
+    }
+
     fn intersection_object_context(&self, ty: u32) -> Option<u32> {
         let slot = self.intersection(ty)?;
         let first = slot.prop_start as usize;
@@ -3329,6 +3344,9 @@ impl<'a> Checker<'a> {
                 TY_NULL
             });
         }
+        // Sequence overloads such as pop() select the first applicable signature.
+        // Preserve the relative order of an array and a tuple across interning.
+        let first_sequence = parts.iter().copied().find(|&part| self.is_struct_array(part) || self.tuple_range(part).is_some());
         self.intersection_scratch[start..end].sort_unstable();
         let mut primitive = NONE;
         let mut count = start;
@@ -3369,17 +3387,33 @@ impl<'a> Checker<'a> {
         }) {
             return Ok(TY_NEVER);
         }
-        let mut arrays = 0;
-        if (start..count - usize::from(primitive != NONE)).any(|i| {
+        let mut array = None;
+        let mut tuple = None;
+        for i in start..count - usize::from(primitive != NONE) {
             let part = self.intersection_scratch[i];
-            arrays += usize::from(self.is_struct_array(part));
-            part != self.non_primitive && !self.is_struct_object(part)
-                && !self.is_type_parameter(part) && !self.is_struct_array(part)
-        }) {
-            return Err(CheckError { pos, reason: "unsupported intersection constituent" });
+            if let Some((first, end)) = self.tuple_range(part) {
+                if let Some((_, len)) = tuple {
+                    if len != end - first {
+                        return Ok(TY_NEVER);
+                    }
+                    return Err(CheckError { pos, reason: "overlapping fixed tuples in intersection" });
+                }
+                tuple = Some((i, end - first));
+            } else if self.is_struct_array(part) {
+                if array.replace(i).is_some() {
+                    return Err(CheckError { pos, reason: "intersection of incompatible array constituents" });
+                }
+            } else if part != self.non_primitive && !self.is_struct_object(part) && !self.is_type_parameter(part) {
+                return Err(CheckError { pos, reason: "unsupported intersection constituent" });
+            }
         }
-        if arrays > 1 || (arrays != 0 && primitive != NONE) {
+        if first_sequence.is_some() && primitive != NONE {
             return Err(CheckError { pos, reason: "intersection of incompatible array constituents" });
+        }
+        if let (Some(a), Some((t, _))) = (array, tuple) {
+            if first_sequence != Some(self.intersection_scratch[a.min(t)]) {
+                self.intersection_scratch.swap(a, t);
+            }
         }
         self.intersection_scratch.truncate(count);
         let mut hash = 0xc07b963du32;
@@ -3451,8 +3485,20 @@ impl<'a> Checker<'a> {
 
     fn collect_intersection_indexes(&mut self, slot: StructType, pos: u32) -> Result<IndexSignatures, CheckError> {
         let array = self.intersection_array(slot);
+        let tuple = self.intersection_tuple(slot);
         let first = slot.prop_start as usize;
         let mut merged = NO_INDEXES;
+        // A tuple's fixed keys are named properties. Other numeric reads, including
+        // out-of-range literals, use the intersection of the numeric indexes.
+        if let Some(tuple) = tuple {
+            let mut element = self.read_array_element(tuple).unwrap();
+            let mut readonly = self.readonly_sequence(tuple);
+            if let Some(array) = array {
+                element = self.intersect_property_types(element, self.array_elem_type(array), pos)?;
+                readonly &= self.readonly_sequence(array);
+            }
+            merged[NUMBER_INDEX] = IndexSignature { ty: element, node: BUILTIN_INDEX, readonly };
+        }
         for i in first..first + slot.prop_count as usize {
             let part = self.type_list[i];
             if !self.is_struct_object(part) {
@@ -3462,7 +3508,7 @@ impl<'a> Checker<'a> {
                 if index.node == NONE {
                     continue;
                 }
-                if let Some(array) = array {
+                if let Some(array) = array.filter(|_| tuple.is_none()) {
                     let element = self.array_elem_type(array);
                     if kind != NUMBER_INDEX || !self.types_structurally_equal(element, index.ty)
                         && !(index.readonly && self.is_predicate_subtype(index.ty, element))
@@ -3530,6 +3576,29 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        if let Some(tuple) = self.intersection_tuple(slot) {
+            let info = self.struct_types[(tuple - TY_STRUCT_BASE) as usize];
+            let readonly_length = self.readonly_sequence(tuple)
+                && self.intersection_array(slot).is_none_or(|array| self.readonly_sequence(array));
+            for i in scratch..self.prop_scratch.len() {
+                let property = self.prop_scratch[i];
+                let mut storage = [0; 16];
+                let ObjectKey::Text(name) = self.property_key(property, &mut storage) else { continue };
+                let (fixed, readonly) = if name == b"length" {
+                    (info.table_mask, readonly_length)
+                } else if let Some(index) = numeric_property_position(name).filter(|&n| n < info.prop_count as usize) {
+                    (self.type_list[info.prop_start as usize + index], self.readonly_sequence(tuple))
+                } else {
+                    continue;
+                };
+                let ty = self.intersect_property_types(property.ty, fixed, pos)?;
+                if ty == TY_NEVER && property.ty != TY_NEVER && self.literal_base(fixed) != fixed {
+                    return Ok(false);
+                }
+                self.prop_scratch[i].ty = ty;
+                self.prop_scratch[i].decl_node &= !(OPTIONAL_PROP | if readonly { 0 } else { READONLY_PROP });
+            }
+        }
         Ok(true)
     }
 
@@ -3537,8 +3606,21 @@ impl<'a> Checker<'a> {
         if a == b {
             return Ok(a);
         }
+        // Two generic bases can instantiate the same inherited callback separately.
+        if let (Some(left), Some(right)) = (self.callable_type(a), self.callable_type(b)) {
+            if left.table_mask == right.table_mask && self.types_structurally_equal(a, b) {
+                return Ok(a);
+            }
+        }
         let left = self.union_range(a);
         let right = self.union_range(b);
+        // A member already present in the union absorbs it, even for large enum domains.
+        if left.is_some_and(|(start, end)| self.type_list[start..end].contains(&b)) {
+            return Ok(b);
+        }
+        if right.is_some_and(|(start, end)| self.type_list[start..end].contains(&a)) {
+            return Ok(a);
+        }
         if left.is_some() || right.is_some() {
             let left_len = left.map_or(1, |(start, end)| end - start);
             let right_len = right.map_or(1, |(start, end)| end - start);
@@ -4723,7 +4805,7 @@ impl<'a> Checker<'a> {
             }
         }
         if self.opts.implicit_string_index && family == BOX_STRING && indexes[NUMBER_INDEX].node == NONE {
-            indexes[NUMBER_INDEX] = IndexSignature { ty: TY_STRING, node: BUILTIN_STRING_INDEX, readonly: true };
+            indexes[NUMBER_INDEX] = IndexSignature { ty: TY_STRING, node: BUILTIN_INDEX, readonly: true };
         }
         indexes
     }
@@ -4814,6 +4896,20 @@ impl<'a> Checker<'a> {
                 }
                 if st.type_sym_id != NONE {
                     return self.lookup_prop_on_type(st.type_sym_id, name, hash);
+                }
+                if let Some(tuple) = self.intersection_tuple(st) {
+                    if let Some(array) = self.intersection_array(st) {
+                        if let Some(method) = self.array_sequence_method(array, name) {
+                            let Some(other) = self.array_sequence_method(tuple, name) else {
+                                return Some((method, false));
+                            };
+                            let start = st.prop_start as usize;
+                            let array_first = self.type_list[start..start + st.prop_count as usize].iter()
+                                .find(|&&part| part == tuple || part == array) == Some(&array);
+                            return Some((self.merge_overloads(method, other, array_first), false));
+                        }
+                    }
+                    return self.lookup_prop_on_type(tuple, name, hash);
                 }
                 if let Some(array) = self.intersection_array(st) {
                     return self.lookup_prop_on_type(array, name, hash);
@@ -9722,9 +9818,10 @@ impl<'a> Checker<'a> {
             TY_UNRESOLVED
         };
         let param_start = self.params.len() as u32;
-        // A parameter annotation can resolve a class and insert other
-        // callables. Reserve this signature's contiguous parameter range.
-        if self.has_classes {
+        // Resolving a class or a forward typeof can insert other callables.
+        // Reserve this signature's contiguous parameter range first.
+        let reserve = self.has_classes || !self.opts.reject_extended_syntax;
+        if reserve {
             let mut parameter = cur;
             while parameter != NONE && self.ast.node(parameter).kind == NODE_PARAMETER {
                 self.params.push(ParamInfo {
@@ -9799,7 +9896,7 @@ impl<'a> Checker<'a> {
                 default_flow: if group.is_some() { body_ty } else { TY_UNRESOLVED },
                 known_parameter_type: parameter.type_node != NONE || contextual != TY_UNRESOLVED,
             };
-            if self.has_classes {
+            if reserve {
                 self.params[(param_start + arity.count - 1) as usize] = param;
             } else {
                 self.params.push(param);
@@ -9833,6 +9930,11 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let is_dup_decl = self.has_multiple_decls_of_kind(fn_sym, NODE_FUNCTION_DECLARATION);
+                if !is_dup_decl && self.sym_fn_id[fn_sym as usize] != NONE {
+                    // This declaration and its nested functions were collected by a type query.
+                    stmt = sn.next_sibling;
+                    continue;
+                }
                 let grouped = signature || is_dup_decl && self.has_function_signature_declaration(fn_sym);
                 if is_dup_decl && !grouped && self.opts.reject_duplicate_functions {
                     return Err(CheckError {
@@ -9849,6 +9951,8 @@ impl<'a> Checker<'a> {
                     self.current_scope = fn_scope;
                 }
                 let first = self.ast.node(name_id).next_sibling;
+                let previous = self.sym_types[fn_sym as usize];
+                self.sym_types[fn_sym as usize] = TY_RESOLVING;
                 let (mut cur, type_param_count, param_start, arity, binding_params, receiver) =
                     self.collect_callable_parameters(first, None, bodyless)?;
                 if signature {
@@ -9887,6 +9991,7 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let fn_id = self.functions.len() as u32;
+                self.sym_types[fn_sym as usize] = previous;
                 if self.sym_fn_id[fn_sym as usize] == NONE {
                     self.sym_fn_id[fn_sym as usize] = fn_id;
                 }
@@ -10545,12 +10650,31 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn declared_function_id(&mut self, symbol: u32) -> Result<u32, CheckError> {
+        if self.sym_fn_id[symbol as usize] == NONE {
+            let sym = &self.bound.symbols[symbol as usize];
+            let decl = sym.value_decl;
+            if self.opts.reject_extended_syntax || self.struct_depth >= MAX_STRUCT_DEPTH
+                || self.sym_types[symbol as usize] == TY_RESOLVING
+                || decl == NONE || self.ast.node(decl).kind != NODE_FUNCTION_DECLARATION
+                || self.bound.decl_symbols[decl as usize] != symbol
+                || self.has_multiple_decls_of_kind(symbol, NODE_FUNCTION_DECLARATION)
+            {
+                return Err(CheckError { pos: sym.name_pos, reason: "unresolved forward function signature" });
+            }
+            self.struct_depth += 1;
+            self.collect_functions_in_list(decl, self.ast.node(decl).next_sibling)?;
+            self.struct_depth -= 1;
+        }
+        Ok(self.sym_fn_id[symbol as usize])
+    }
+
     fn function_value(&mut self, symbol: u32) -> Result<u32, CheckError> {
         if let Some(group) = self.function_overload_group(symbol) {
             return self.function_overload_type(group);
         }
-        let fn_id = self.sym_fn_id[symbol as usize] as usize;
-        self.function_type(fn_id)
+        let fn_id = self.declared_function_id(symbol)?;
+        self.function_type(fn_id as usize)
     }
 
     fn function_type(&mut self, fn_id: usize) -> Result<u32, CheckError> {
@@ -10959,7 +11083,7 @@ impl<'a> Checker<'a> {
                 inner_pos
             };
             let fid = if ty == TY_FUNCTION {
-                self.sym_fn_id[sym_id as usize]
+                self.declared_function_id(sym_id)?
             } else {
                 if ty == TY_UNKNOWN {
                     let code = if is_paren_callee {
@@ -12943,13 +13067,13 @@ impl<'a> Checker<'a> {
     }
 
     fn has_tuple_arm(&self, ty: u32) -> bool {
-        if self.tuple_range(ty).is_some() {
+        if self.contextual_tuple_range(ty).is_some() {
             return true;
         }
         if let Some((start, end)) = self.union_range(ty) {
             let mut i = start;
             while i < end {
-                if self.tuple_range(self.type_list[i]).is_some() {
+                if self.contextual_tuple_range(self.type_list[i]).is_some() {
                     return true;
                 }
                 i += 1;
@@ -12958,9 +13082,20 @@ impl<'a> Checker<'a> {
         false
     }
 
+    fn fixed_tuple_element(&self, ty: u32, index: usize, first: usize) -> u32 {
+        if let Some(slot) = self.intersection(ty) {
+            let mut storage = [0; 16];
+            let key = decimal_property_name(index as u64, &mut storage);
+            if let Some((_, property)) = self.lookup_object_prop_with_hash(slot.table_mask, key, hash_bytes(key)) {
+                return property.ty;
+            }
+        }
+        self.type_list[first + index]
+    }
+
     fn tuple_element_context(&mut self, target: u32, index: usize, actual_len: usize) -> u32 {
-        if let Some((start, end)) = self.tuple_range(target) {
-            return if index < end - start { self.type_list[start + index] } else { TY_UNRESOLVED };
+        if let Some((start, end)) = self.contextual_tuple_range(target) {
+            return if index < end - start { self.fixed_tuple_element(target, index, start) } else { TY_UNRESOLVED };
         }
         if let Some((start, end)) = self.union_range(target) {
             let scratch = self.union_scratch.len();
@@ -12968,9 +13103,9 @@ impl<'a> Checker<'a> {
             let mut i = start;
             while i < end {
                 let arm = self.type_list[i];
-                if let Some((first, last)) = self.tuple_range(arm) {
+                if let Some((first, last)) = self.contextual_tuple_range(arm) {
                     if last - first == actual_len && index < actual_len {
-                        self.push_union_arm(self.type_list[first + index]);
+                        self.push_union_arm(self.fixed_tuple_element(arm, index, first));
                         found = true;
                     }
                 } else if self.is_struct_array(arm) {
@@ -13004,6 +13139,51 @@ impl<'a> Checker<'a> {
         self.contextual_tuple(id, target, Some((diag_pos, code)))
     }
 
+    // Contextually checked literals may return their target type even on failure.
+    // Follow only literal assignment sites, never an independent callback body.
+    fn elaborated_literal_error(&self, mut expr: u32, error: &CheckDiagnostic) -> bool {
+        if !matches!(error.code, DIAG_NOT_ASSIGNABLE | DIAG_EXCESS_PROPERTY | DIAG_MISSING_PROPERTY
+            | DIAG_MISSING_PROPERTIES | DIAG_NO_COMMON_PROPERTIES | DIAG_READONLY_TO_MUTABLE)
+        {
+            return false;
+        }
+        loop {
+            let node = self.ast.node(unwrap_non_null(self.ast, expr));
+            if node.kind == parser::NODE_ARROW_FUNCTION {
+                return self.inferred_arrow_body(node.first_child)
+                    .is_some_and(|body| self.ast.first_token_start(body) == error.pos);
+            }
+            if !matches!(node.kind, NODE_ARRAY_LITERAL_EXPRESSION | NODE_OBJECT_LITERAL_EXPRESSION) {
+                return false;
+            }
+            if self.ast.first_token_start(expr) == error.pos {
+                return true;
+            }
+            let mut child = node.first_child;
+            while child != NONE && self.ast.node(child).end <= error.pos {
+                child = self.ast.node(child).next_sibling;
+            }
+            if child == NONE || self.ast.node(child).pos > error.pos {
+                return false;
+            }
+            if node.kind == NODE_ARRAY_LITERAL_EXPRESSION {
+                if self.ast.first_token_start(child) == error.pos {
+                    return true;
+                }
+                expr = child;
+            } else {
+                let member = self.ast.node(child);
+                if self.ast.node(member.first_child).data == error.pos {
+                    return true;
+                }
+                if member.kind != NODE_PROPERTY_ASSIGNMENT {
+                    return false;
+                }
+                expr = self.ast.node(member.first_child).next_sibling;
+            }
+        }
+    }
+
     fn contextual_tuple(
         &mut self, id: u32, target: u32, assignment: Option<(u32, u32)>,
     ) -> Result<u32, CheckError> {
@@ -13019,12 +13199,14 @@ impl<'a> Checker<'a> {
                 elem = self.ast.node(elem).next_sibling;
             }
         }
-        let before = self.diagnostics.len();
+        let intersection = self.intersection(target).is_some();
+        let mut element_error = false;
         let scratch = self.tuple_scratch.len();
         let mut elem = first;
         let mut i = 0usize;
         while elem != NONE {
             let context = self.tuple_element_context(target, i, len);
+            let before = self.diagnostics.len();
             let actual = if context == TY_UNRESOLVED {
                 self.check_expr(elem)?
             } else {
@@ -13035,13 +13217,21 @@ impl<'a> Checker<'a> {
                     self.check_conditional_value(elem, context)?
                 }
             };
+            // An error inside an otherwise assignable callback does not account
+            // for a missing property on the intersection's object part.
+            if assignment.is_some() && self.diagnostics.len() != before
+                && (!intersection || context != TY_UNRESOLVED && (!self.is_assignable(context, actual)
+                    || self.diagnostics[before..].iter().any(|d| self.elaborated_literal_error(elem, d))))
+            {
+                element_error = true;
+            }
             self.tuple_scratch.push(actual);
             elem = self.ast.node(elem).next_sibling;
             i += 1;
         }
         let actual = self.finish_tuple(scratch);
         if let Some((pos, code)) = assignment {
-            if target != TY_UNRESOLVED && before == self.diagnostics.len() {
+            if target != TY_UNRESOLVED && !element_error {
                 self.check_assignable(pos, target, actual, code);
             }
         }
@@ -13178,19 +13368,24 @@ impl<'a> Checker<'a> {
         Ok(got)
     }
 
+    fn inferred_arrow_body(&self, first: u32) -> Option<u32> {
+        let (mut child, _) = self.skip_type_parameters(first);
+        while self.ast.node(child).kind == NODE_PARAMETER {
+            child = self.ast.node(child).next_sibling;
+        }
+        let arrow = self.ast.node(child);
+        (arrow.kind == Kind::EqualsGreaterThanToken as u16 && self.ast.node(arrow.next_sibling).kind != NODE_BLOCK)
+            .then_some(arrow.next_sibling)
+    }
+
     fn check_callable_assignment(&mut self, expr: u32, pos: u32, want: u32, got: u32, code: u32) {
         if self.is_assignable(want, got) {
             return;
         }
         if self.ast.node(expr).kind == parser::NODE_ARROW_FUNCTION {
             if let (Some(target), Some(source)) = (self.callable_type(self.method_without_optional(want)), self.callable_type(got)) {
-                let (mut child, _) = self.skip_type_parameters(self.ast.node(expr).first_child);
-                while self.ast.node(child).kind == NODE_PARAMETER {
-                    child = self.ast.node(child).next_sibling;
-                }
-                if self.ast.node(child).kind == Kind::EqualsGreaterThanToken as u16 {
-                    let body = self.ast.node(child).next_sibling;
-                    if self.ast.node(body).kind != NODE_BLOCK && target.type_sym_id != TY_VOID
+                if let Some(body) = self.inferred_arrow_body(self.ast.node(expr).first_child) {
+                    if target.type_sym_id != TY_VOID
                         && (target.table_mask | source.table_mask) & CALLABLE_TYPE_COUNT_MASK == 0
                         && !self.is_assignable(target.type_sym_id, source.type_sym_id)
                     {
@@ -13549,6 +13744,20 @@ impl<'a> Checker<'a> {
         let ty = self.effective_constraint(ty);
         if let Some((start, end)) = self.union_range(ty) {
             return self.type_list[start..end].iter().any(|&arm| self.has_readonly_property(arm, name, hash));
+        }
+        if let Some(slot) = self.intersection(ty) {
+            if let Some(tuple) = self.intersection_tuple(slot) {
+                if let Some((_, property)) = self.lookup_object_prop_with_hash(slot.table_mask, name, hash) {
+                    return property.is_readonly();
+                }
+                if numeric_property_position(name).is_some() {
+                    return self.readonly_sequence(tuple);
+                }
+                if name == b"length" {
+                    return self.readonly_sequence(tuple)
+                        && self.intersection_array(slot).is_none_or(|array| self.readonly_sequence(array));
+                }
+            }
         }
         if name == b"length" && (self.literal_base(ty) == TY_STRING || self.boxed_family(ty) == Some(BOX_STRING)
             || self.readonly_sequence_access(ty))
@@ -14188,6 +14397,9 @@ impl<'a> Checker<'a> {
         }
         if self.has_intersections {
             if let Some(slot) = self.intersection(ty) {
+                if self.intersection_tuple(slot).is_some() {
+                    return Some(self.indexes(ty)[NUMBER_INDEX].ty);
+                }
                 if let Some(array) = self.intersection_array(slot) {
                     return Some(self.array_elem_type(array));
                 }

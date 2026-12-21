@@ -67,6 +67,9 @@ impl<'a> Checker<'a> {
             return self.type_list[start..end].iter().any(|&arm| self.readonly_sequence(self.effective_constraint(arm)));
         }
         if let Some(slot) = self.intersection(ty) {
+            if self.intersection_tuple(slot).is_some() {
+                return self.indexes(ty)[NUMBER_INDEX].readonly;
+            }
             return self.intersection_array(slot).is_some_and(|part| self.readonly_sequence(part));
         }
         self.readonly_sequence(ty)
@@ -118,12 +121,22 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn guard_readonly_array_method(&self, ty: u32, name: &[u8], pos: u32) -> Result<(), CheckError> {
-        if self.readonly_sequence_access(ty) && matches!(name,
+        if matches!(name,
             b"concat" | b"every" | b"filter" | b"find" | b"findIndex" | b"findLast" | b"findLastIndex"
             | b"flat" | b"flatMap" | b"forEach" | b"map" | b"reduce" | b"reduceRight" | b"some"
             | b"entries" | b"keys" | b"values" | b"toReversed" | b"toSorted" | b"toSpliced" | b"with"
         ) {
-            return Err(CheckError { pos, reason: "readonly array method" });
+            if let Some(slot) = self.intersection(self.effective_constraint(ty)) {
+                if self.intersection_tuple(slot).is_some() {
+                    if self.lookup_object_prop_with_hash(slot.table_mask, name, hash_bytes(name)).is_some() {
+                        return Ok(());
+                    }
+                    return Err(CheckError { pos, reason: "tuple intersection array method" });
+                }
+            }
+            if self.readonly_sequence_access(ty) {
+                return Err(CheckError { pos, reason: "readonly array method" });
+            }
         }
         Ok(())
     }
