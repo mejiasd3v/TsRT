@@ -94,12 +94,12 @@ impl<'a> Checker<'a> {
                 self.save_label_exit(index, pos);
             }
         } else {
-            let frame = self.loop_frames.iter_mut().rfind(|frame| frame.id == loop_id && frame.fn_id == self.current_fn_id)
+            let index = self.loop_frames.iter().rposition(|frame| frame.id == loop_id && frame.fn_id == self.current_fn_id)
                 .ok_or(CheckError { pos, reason: "labeled iteration target is outside the active loop body" })?;
             if continuing {
-                frame.continues |= self.reachable;
+                self.loop_frames[index].continues |= self.reachable;
             } else {
-                frame.breaks |= self.reachable;
+                self.save_loop_exit(index, pos);
             }
         }
         self.reachable = false;

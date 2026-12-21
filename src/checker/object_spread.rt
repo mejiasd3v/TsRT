@@ -172,7 +172,7 @@ impl<'a> Checker<'a> {
         &mut self, object: u32, actual: u32, context: u32, depth: u32,
     ) -> bool {
         if depth >= MAX_STRUCT_DEPTH || !self.is_struct_object(actual) || !self.is_struct_object(context)
-            || self.is_empty_spread_shape(context)
+            || self.is_empty_object_shape(context)
         {
             return false;
         }
@@ -258,9 +258,9 @@ impl<'a> Checker<'a> {
                     return Ok(None);
                 } else if shape == NONE {
                     shape = arm;
-                } else if self.is_empty_spread_shape(arm) {
+                } else if self.is_empty_object_shape(arm) {
                     optional = true;
-                } else if self.is_empty_spread_shape(shape) {
+                } else if self.is_empty_object_shape(shape) {
                     optional = true;
                     shape = arm;
                 } else {
@@ -288,7 +288,7 @@ impl<'a> Checker<'a> {
         Ok(None)
     }
 
-    fn is_empty_spread_shape(&self, ty: u32) -> bool {
+    pub(super) fn is_empty_object_shape(&self, ty: u32) -> bool {
         self.is_struct_object(ty) && self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_count == 0
             && self.indexes(ty).iter().all(|index| index.node == NONE)
             && self.object_signatures(ty) == NO_SIGNATURES

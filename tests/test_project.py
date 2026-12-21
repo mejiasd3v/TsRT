@@ -452,6 +452,35 @@ const withNone: Match | Choice = on() && choice;
         "source.ts(21,7): error TS2322", "source.ts(25,7): error TS2322",
     ]
 
+    put(libraries / "lib.es5.d.ts", GLOBALS + """\
+interface ReadonlyArray<T> {
+    readonly length: number;
+    readonly [index: number]: T;
+    each(visit: (item: T) => void): void;
+}
+""")
+    put(source, """\
+declare function isList(x: any): x is ReadonlyArray<{}>;
+function flatten<T>(value: T | ReadonlyArray<T>) {
+    if (isList(value)) {
+        const list: ReadonlyArray<T> = value;
+        const wrong: number = list[0];
+    } else {
+        const element: T = value;
+        const wrong: string = element;
+    }
+}
+function bounds<T, U extends T, V extends void>(t: T, u: U, v: V) {
+    const a: {} = t;
+    const b: {} = u;
+    const c: {} = v;
+}
+""")
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == [
+        "source.ts(5,15): error TS2322", "source.ts(8,15): error TS2322",
+        "source.ts(14,11): error TS2322",
+    ]
+
 
 def check_unused_options(compiler, oracles, directory):
     put(directory / "base.json", '{"compilerOptions":{"noLib":true,"strict":true,'

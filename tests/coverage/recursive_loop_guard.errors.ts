@@ -13,3 +13,26 @@ function ancestor(source: Root, node: Link) {
         node = node.parent;
     }
 }
+
+interface Entry { message: string; next?: Entry; }
+function chain(text: string | Entry | undefined) {
+    while (text) {
+        const name = typeof text === "string" ? text : text.message;
+        const wrong: number = name;
+        text = typeof text === "string" ? undefined : text.next;
+        const bad: string = text;
+    }
+}
+
+function choose(x: number | boolean | string, flag: boolean) {
+    stop: while (typeof x !== "number") {
+        if (flag) {
+            x = 1;
+            break stop;
+        }
+        x = "no";
+        break;
+    }
+    const ok: number | string = x;
+    const bad: string = x;
+}

@@ -170,6 +170,7 @@ const STRUCT_OVERLOAD: u8 = 8;
 const STRUCT_INTERSECTION: u8 = 9;
 const STRUCT_ENUM_MEMBER: u8 = 10;
 const STRUCT_KEYOF: u8 = 11;
+const STRING_KEYOF: u32 = 1; // Extract<keyof T, string> for a generic for-in variable
 const STRUCT_INDEXED_ACCESS: u8 = 12;
 const REFINED_INDEX_ACCESS: u32 = 1;
 const STRUCT_CLASS_VALUE: u8 = 13;
@@ -1540,6 +1541,7 @@ struct LoopFrame {
     body_start: u32,
     body_end: u32,
     breaks: bool,
+    exits: Vec<FlowFact>,
     continues: bool,
 }
 
@@ -2379,6 +2381,9 @@ impl<'a> Checker<'a> {
         if self.is_type_parameter(arm) || self.guard_arm_matches(arm, target, loose, typeof_test) {
             return arm;
         }
+        if !typeof_test && self.for_in_key_matches_literal(arm, target) {
+            return arm;
+        }
         if typeof_test && target == TY_NULL && arm == self.non_primitive {
             return arm;
         }
@@ -2815,7 +2820,13 @@ impl<'a> Checker<'a> {
         // permits any at a nested property or element even when that domain is wider.
         let previous = self.relation;
         self.relation = TypeRelation::PredicateSubtype;
-        let result = self.is_assignable(target, source);
+        // Compare specializations of the same library array by element type.
+        // Comparing the methods too can lose the narrower generic constituent.
+        let result = match (self.library_array_element(target), self.library_array_element(source)) {
+            (Some(to), Some(from)) if self.struct_types[(target - TY_STRUCT_BASE) as usize].type_sym_id
+                == self.struct_types[(source - TY_STRUCT_BASE) as usize].type_sym_id => self.is_assignable(to, from),
+            _ => self.is_assignable(target, source),
+        };
         self.relation = previous;
         result
     }
@@ -2875,6 +2886,9 @@ impl<'a> Checker<'a> {
             let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             if slot.kind == STRUCT_LITERAL {
                 return slot.table_mask;
+            }
+            if slot.kind == STRUCT_KEYOF && slot.table_mask == STRING_KEYOF {
+                return TY_STRING;
             }
             if slot.kind == STRUCT_STRING_MAPPING && slot.type_sym_id == TY_STRING {
                 return TY_STRING;
@@ -3026,6 +3040,14 @@ impl<'a> Checker<'a> {
         let object = self.type_list[slot.prop_start as usize];
         let key = if kind == STRUCT_INDEXED_ACCESS { self.type_list[slot.prop_start as usize + 1] } else { TY_UNRESOLVED };
         Some((object, key, slot.type_sym_id))
+    }
+
+    // A generic key may equal a string literal, but that does not make
+    // the literal assignable to the key or replace the key's generic type.
+    fn for_in_key_matches_literal(&self, key: u32, literal: u32) -> bool {
+        self.has_indexed_types && self.index_type_parts(key, STRUCT_KEYOF).is_some()
+            && self.literal_base(key) == TY_STRING
+            && (self.string_literal_bytes(literal).is_some() || self.generated_string_bytes(literal).is_some())
     }
 
     fn numeric_literal_number(&self, id: u32) -> Option<f64> {
@@ -4124,7 +4146,9 @@ impl<'a> Checker<'a> {
         if left != right && self.is_type_parameter(left) && self.is_type_parameter(right) {
             return Ok(self.same_type_parameter(left, right));
         }
-        if self.types_overlap(left, right) {
+        if self.types_overlap(left, right) || self.for_in_key_matches_literal(left, right)
+            || self.for_in_key_matches_literal(right, left)
+        {
             return Ok(true);
         }
         if let Some((start, end)) = self.union_range(left) {
@@ -5136,6 +5160,9 @@ impl<'a> Checker<'a> {
             return self.same_type_parameter(a, b);
         }
         if sa.kind == STRUCT_KEYOF || sa.kind == STRUCT_INDEXED_ACCESS {
+            if sa.kind == STRUCT_KEYOF && sa.table_mask != sb.table_mask {
+                return false;
+            }
             if self.struct_depth >= MAX_STRUCT_DEPTH {
                 return false;
             }
@@ -5433,7 +5460,8 @@ impl<'a> Checker<'a> {
                 self.struct_depth -= 1;
                 return assignable;
             }
-            return false;
+            return bound == TY_UNRESOLVED && !self.opts.strict_null_checks && self.is_empty_object_shape(target)
+                && self.struct_types[(target - TY_STRUCT_BASE) as usize].table_offset != NONE;
         }
         if self.has_string_mappings {
             if let Some(result) = self.string_mapping_relation(target, source) {
@@ -5635,12 +5663,19 @@ impl<'a> Checker<'a> {
         }
         self.struct_depth += 1;
         let result = if let (Some((to, _, _)), Some((from, _, _))) = (target_keyof, source_keyof) {
-            self.is_assignable(from, to)
+            (self.literal_base(target) != TY_STRING || self.literal_base(source) == TY_STRING)
+                && self.is_assignable(from, to)
+        } else if let (Some((to, to_key, _)), Some((from, from_key, _))) = (target_access, source_access) {
+            // T[Extract<keyof T, string>] is assignable to T[keyof T].
+            self.index_type_parts(to_key, STRUCT_KEYOF).is_some()
+                && self.index_type_parts(from_key, STRUCT_KEYOF).is_some()
+                && self.types_structurally_equal(to, from) && self.is_assignable(to_key, from_key)
         } else if let Some((object, _, pos)) = target_keyof {
             let key_bound = self.type_parameter_constraint(source);
             if key_bound != TY_UNRESOLVED {
                 self.is_assignable(target, key_bound)
             } else if source_access.is_none() && !self.is_type_parameter(source)
+                && self.literal_base(target) != TY_STRING
                 && self.effective_constraint(object) != object
             {
                 let constraint = self.effective_constraint(object);
@@ -5649,12 +5684,12 @@ impl<'a> Checker<'a> {
                 false
             }
         } else if source_keyof.is_some() {
-            let keys = self.property_key_type();
+            let keys = if self.literal_base(source) == TY_STRING { TY_STRING } else { self.property_key_type() };
             self.is_assignable(target, keys)
         } else if let Some((object, key, _)) = source_access {
             let key = self.effective_constraint(key);
             let object = self.effective_constraint(object);
-            if self.is_type_parameter(object) || self.is_type_parameter(key) || target_access.is_some() {
+            if self.is_type_parameter(object) || self.is_type_parameter(key) {
                 false
             } else {
                 self.indexed_upper_bound(object, key).is_some_and(|ty| self.is_assignable(target, ty))
@@ -6682,7 +6717,17 @@ impl<'a> Checker<'a> {
             let (object, key, _) = self.index_type_parts(ty, slot.kind).unwrap();
             let actual_object = self.substitute_type(object, start, pos, depth + 1)?;
             if slot.kind == STRUCT_KEYOF {
-                return if actual_object == object { Ok(ty) } else { self.keyof_type(actual_object, pos, depth + 1) };
+                if actual_object == object {
+                    return Ok(ty);
+                }
+                let keys = self.keyof_type(actual_object, pos, depth + 1)?;
+                if slot.table_mask != STRING_KEYOF {
+                    return Ok(keys);
+                }
+                if self.index_type_parts(keys, STRUCT_KEYOF).is_some() {
+                    return Ok(self.deferred_index_type(STRUCT_KEYOF, actual_object, TY_UNRESOLVED, pos, STRING_KEYOF));
+                }
+                return Ok(self.partition_guard(keys, TY_STRING, false, true).0);
             }
             let actual_key = self.substitute_type(key, start, pos, depth + 1)?;
             if slot.table_mask == REFINED_INDEX_ACCESS && self.conditional_substitution_suspended() {
@@ -7227,7 +7272,30 @@ impl<'a> Checker<'a> {
             return Ok(TY_ERROR);
         }
         if key == TY_NEVER {
-            return Ok(TY_NEVER);
+            // A generic for-in key can reduce to never. TypeScript still
+            // selects applicable index signatures, with string as fallback.
+            if object == TY_ANY {
+                return Ok(TY_ANY);
+            }
+            if let Some((start, end)) = self.union_range(object) {
+                let scratch = self.union_scratch.len();
+                for i in start..end {
+                    let value = self.indexed_type_set(self.type_list[i], key, pos, key_pos, depth + 1)?;
+                    self.push_union_arm(value);
+                }
+                return Ok(self.finish_union(scratch));
+            }
+            if let Some(element) = self.read_array_element(object) {
+                return Ok(element);
+            }
+            let indexes = self.indexes(object);
+            let number = indexes[NUMBER_INDEX];
+            let symbol = indexes[SYMBOL_INDEX];
+            if number.node != NONE && symbol.node != NONE {
+                return self.intersect_property_types(number.ty, symbol.ty, pos);
+            }
+            return Ok([number, symbol, indexes[STRING_INDEX]].iter()
+                .find(|index| index.node != NONE).map_or(TY_NEVER, |index| index.ty));
         }
         if self.is_type_parameter(object) || self.is_type_parameter(key)
             || self.index_type_parts(key, STRUCT_KEYOF).is_some()
@@ -11966,6 +12034,7 @@ impl<'a> Checker<'a> {
                 } else {
                     let inferred = if self.has_string_mappings && self.string_mapping(pattern).is_some()
                         || self.has_no_infer && self.no_infer_operand(pattern).is_some()
+                        || self.has_indexed_types && self.index_type_parts(pattern, STRUCT_KEYOF).is_some()
                     {
                         self.contextual_literal(arg, inferred, want)?
                     } else {
@@ -14241,6 +14310,9 @@ impl<'a> Checker<'a> {
         if modifying && self.union_range(base_ty).is_some() {
             return Err(CheckError { pos: base_pos, reason: "read-modify-write through a union receiver" });
         }
+        if base_ty == TY_ANY || base_ty == TY_ERROR {
+            return Ok(base_ty);
+        }
         if self.has_indexed_types && self.index_type_parts(self.effective_constraint(idx_ty), STRUCT_KEYOF).is_some() {
             if mode == AccessMode::Delete {
                 return Err(CheckError { pos: idx_pos, reason: "delete through a generic indexed key" });
@@ -14249,9 +14321,6 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos: idx_pos, reason: "write through a generic indexed key" });
             }
             return self.indexed_type_set(base_ty, idx_ty, base_pos, idx_pos, 0);
-        }
-        if base_ty == TY_ANY || base_ty == TY_ERROR {
-            return Ok(base_ty);
         }
         if base_ty == TY_UNKNOWN {
             let code = if !self.opts.strict_null_checks {
@@ -14618,8 +14687,15 @@ impl<'a> Checker<'a> {
         if want != TY_ERROR && flow.is_none() && self.active_loop() {
             // An indexed write on an array or any receiver cannot invalidate
             // a narrowing if neither the receiver nor its properties have one.
+            let mut receiver = node.first_child;
+            if element_receiver == TY_ANY {
+                receiver = unwrap_parens(self.ast, receiver);
+                if matches!(self.ast.node(receiver).kind, NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION) {
+                    receiver = self.ast.assertion_operand(receiver);
+                }
+            }
             if (element_receiver != TY_ANY && !self.is_struct_array(element_receiver))
-                || !self.flow_key(node.first_child).is_some_and(|key| key.property == NONE && !self.has_active_flow(key.symbol))
+                || !self.flow_key(receiver).is_some_and(|key| key.property == NONE && !self.has_active_flow(key.symbol))
             {
                 return Err(CheckError { pos, reason: "untracked assignment target in a loop" });
             }
@@ -16838,6 +16914,21 @@ impl<'a> Checker<'a> {
         self.loop_frames.last().map(|frame| frame.fn_id) == Some(self.current_fn_id)
     }
 
+    fn save_loop_exit(&mut self, index: usize, pos: u32) {
+        if !self.reachable {
+            return;
+        }
+        let frame = &mut self.loop_frames[index];
+        if self.ast.node(frame.id).kind == NODE_WHILE_STATEMENT {
+            let entry = frame.entry;
+            let prior = frame.breaks;
+            let mut exits = core::mem::take(&mut frame.exits);
+            self.merge_control_exit(&mut exits, 0, entry, prior, pos);
+            self.loop_frames[index].exits = exits;
+        }
+        self.loop_frames[index].breaks = true;
+    }
+
     fn check_loop_write(&mut self, key: FlowKey, assigned: u32, pos: u32) -> Result<(), CheckError> {
         for i in (0..self.loop_frames.len()).rev() {
             let frame = &self.loop_frames[i];
@@ -16850,14 +16941,19 @@ impl<'a> Checker<'a> {
             {
                 continue;
             }
-            // This checker visits each loop once. Writes that change an incoming fact
-            // need a fixed point across the entry and back edges.
+            // A checked assignment to a subset of the full declared union
+            // cannot widen the while header. A narrowed entry needs a fixed point.
             let entry = frame.entry;
             let entry_pos = frame.entry_pos;
+            let is_while = self.ast.node(frame.id).kind == NODE_WHILE_STATEMENT;
             let before = self.guard_value_type_before(key, entry_pos, entry);
             // The entry type has already expanded deferred member aliases.
             // Compare the same representation on the back edge.
-            if before != Some(assigned) && before != Some(self.resolved_member_union(assigned)) {
+            if before != Some(assigned) && before != Some(self.resolved_member_union(assigned))
+                && !(is_while && key.property == NONE && before.is_some_and(|ty| {
+                    self.union_range(ty).is_some() && self.sym_types.get(key.symbol as usize) == Some(&ty)
+                }))
+            {
                 return Err(CheckError { pos, reason: "loop assignment changes entry flow type" });
             }
             if key.property == NONE && self.has_property_flow {
@@ -17010,14 +17106,19 @@ impl<'a> Checker<'a> {
         let inner_source = self.ast.node(unwrap_parens(self.ast, rhs));
         let actual = if in_loop {
             let object = self.without_nullish(source);
-            if !self.is_for_in_object(object) {
+            let generic = self.is_type_parameter(object);
+            if !generic && !self.is_for_in_object(object) {
                 self.error_at(rhs_pos, DIAG_FOR_IN_OBJECT);
             } else if list != NONE && object != source {
                 if let Some(key) = self.flow_key(rhs) {
                     self.record_flow(key, object);
                 }
             }
-            TY_STRING
+            if generic {
+                self.deferred_index_type(STRUCT_KEYOF, object, TY_UNRESOLVED, rhs_pos, STRING_KEYOF)
+            } else {
+                TY_STRING
+            }
         } else if inner_source.kind == NODE_ARRAY_LITERAL_EXPRESSION && inner_source.first_child == NONE {
             TY_NEVER
         } else if source != TY_NULL && source != TY_UNDEFINED && self.report_nullish_operand(rhs, source) {
@@ -17096,6 +17197,7 @@ impl<'a> Checker<'a> {
             body_start: body_node.pos,
             body_end: body_node.end,
             breaks: false,
+            exits: Vec::new(),
             continues: false,
         });
         let mut condition_kind = Kind::TrueKeyword as u16;
@@ -17109,8 +17211,7 @@ impl<'a> Checker<'a> {
         self.check_statement(body)?;
         let frame = self.loop_frames.last().unwrap();
         let reaches_back_edge = self.reachable || frame.continues;
-        // The loop's accepted writes preserve incoming facts. Body-local facts
-        // do not survive continue, break or normal fallthrough.
+        // Back edges preserve the header. Break exits were saved separately.
         self.rewind_flow(start);
         self.reachable = reaches_back_edge;
         if increment != NONE {
@@ -17121,12 +17222,21 @@ impl<'a> Checker<'a> {
             condition_kind = self.check_condition(condition)?;
             guard = self.condition_guard(condition)?;
         }
-        let frame = self.loop_frames.pop().unwrap();
+        let mut frame = self.loop_frames.pop().unwrap();
         self.rewind_flow(if iteration { after_initializer } else { start });
         let condition_exit = condition_kind != Kind::TrueKeyword as u16 && (!is_do || reaches_back_edge);
         self.reachable = was_reachable && (iteration || condition_exit || frame.breaks);
         if condition_exit && !frame.breaks {
             self.apply_guard(guard, false);
+        } else if frame.breaks && node.kind == NODE_WHILE_STATEMENT {
+            if condition_exit {
+                self.apply_guard(guard, false);
+                self.merge_control_exit(&mut frame.exits, 0, start, true, node.end);
+                self.rewind_flow(start);
+            }
+            for fact in frame.exits {
+                self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+            }
         }
         self.current_scope = save_scope;
         Ok(())
@@ -17211,7 +17321,7 @@ impl<'a> Checker<'a> {
         }
         if kind == NODE_BREAK_STATEMENT {
             if self.active_loop() && self.loop_frames.last().unwrap().switch_depth == self.switch_frames.len() {
-                self.loop_frames.last_mut().unwrap().breaks |= self.reachable;
+                self.save_loop_exit(self.loop_frames.len() - 1, sn.data);
                 self.reachable = false;
                 return Ok(());
             }
