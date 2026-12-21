@@ -3,6 +3,20 @@
 use super::*;
 
 impl<'a> Checker<'a> {
+    pub(super) fn implied_array_binding_type(&mut self, pattern: u32) -> u32 {
+        let scratch = self.tuple_scratch.len();
+        let mut element = self.ast.node(pattern).first_child;
+        while element != NONE {
+            let name = self.ast.binding_element_parts(element).name;
+            if name != NONE {
+                self.error_at(self.ast.node(name).data, DIAG_IMPLICIT_ANY_BINDING);
+            }
+            self.tuple_scratch.push(TY_ANY);
+            element = self.ast.node(element).next_sibling;
+        }
+        self.finish_tuple(scratch)
+    }
+
     pub(super) fn check_array_binding(
         &mut self, pattern: u32, source: u32, typed: bool, assigned: u32,
     ) -> Result<(), CheckError> {

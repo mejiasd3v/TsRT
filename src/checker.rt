@@ -8977,7 +8977,12 @@ impl<'a> Checker<'a> {
             if group.is_some() {
                 binding_params = true;
                 if parameter.rest != NONE {
-                    return Err(CheckError { pos, reason: "rest object binding parameter" });
+                    let reason = if self.ast.node(parameter.name).kind == parser::NODE_ARRAY_BINDING_PATTERN {
+                        "rest array binding parameter"
+                    } else {
+                        "rest object binding parameter"
+                    };
+                    return Err(CheckError { pos, reason });
                 }
                 if !ambient && parameter.optional != NONE {
                     self.error_at(pos, DIAG_OPTIONAL_BINDING_PARAMETER);
@@ -8991,7 +8996,11 @@ impl<'a> Checker<'a> {
                 };
                 (if parameter.optional != NONE { argument } else { contextual }, argument)
             } else if group.is_some() && parameter.type_node == NONE && parameter.initializer == NONE {
-                let body = self.implied_binding_type(parameter.name, 0)?;
+                let body = if self.ast.node(parameter.name).kind == parser::NODE_ARRAY_BINDING_PATTERN {
+                    self.implied_array_binding_type(parameter.name)
+                } else {
+                    self.implied_binding_type(parameter.name, 0)?
+                };
                 let argument = if parameter.optional != NONE { self.union_of(body, TY_UNDEFINED) } else { body };
                 (body, argument)
             } else {
@@ -9687,7 +9696,7 @@ impl<'a> Checker<'a> {
         if body_scope != NONE {
             for i in start..end {
                 let param = self.params[i];
-                if self.ast.node(param.name_node).kind == NODE_OBJECT_BINDING_PATTERN {
+                if matches!(self.ast.node(param.name_node).kind, NODE_OBJECT_BINDING_PATTERN | parser::NODE_ARRAY_BINDING_PATTERN) {
                     self.check_binding_body_shadowing(param.name_node, body_scope)?;
                 } else if self.bound.lookup(self.bytes, body_scope, self.node_bytes(param.name_node)).is_some() {
                     return Err(CheckError { pos: self.ast.node(param.name_node).data, reason: "body declaration shadowing a default parameter scope" });
@@ -14582,14 +14591,25 @@ impl<'a> Checker<'a> {
                 if self.binding_pattern_has_default(param.name_node, 0) {
                     return Err(CheckError { pos, reason: "inferred whole parameter default combined with binding defaults" });
                 }
-                body = self.check_expr(initializer)?;
-                if self.ast.node(unwrap_parens(self.ast, initializer)).kind == NODE_OBJECT_LITERAL_EXPRESSION {
-                    fresh = initializer;
-                }
+                let expression = unwrap_parens(self.ast, initializer);
+                body = if self.ast.node(param.name_node).kind == parser::NODE_ARRAY_BINDING_PATTERN
+                    && self.ast.node(expression).kind == NODE_ARRAY_LITERAL_EXPRESSION
+                {
+                    self.contextual_tuple(expression, TY_UNRESOLVED, None)?
+                } else {
+                    if self.ast.node(expression).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                        fresh = initializer;
+                    }
+                    self.check_expr(initializer)?
+                };
                 self.params[index].ty = self.union_of(body, TY_UNDEFINED);
             }
         }
-        self.check_object_binding(param.name_node, body, fresh, param.known_parameter_type, TY_UNRESOLVED, 0)?;
+        if self.ast.node(param.name_node).kind == parser::NODE_ARRAY_BINDING_PATTERN {
+            self.check_array_binding(param.name_node, body, param.known_parameter_type, TY_UNRESOLVED)?;
+        } else {
+            self.check_object_binding(param.name_node, body, fresh, param.known_parameter_type, TY_UNRESOLVED, 0)?;
+        }
         self.binding_states[group] = PARAM_DEFAULT_READY;
         self.default_depth -= 1;
         self.rewind_flow(flow_start);

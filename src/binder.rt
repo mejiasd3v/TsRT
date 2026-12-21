@@ -1507,7 +1507,7 @@ impl<'a> Binder<'a> {
                 }
                 let pname = self.ast.node(declaration_head(self.ast, child));
                 has_parameter_initializer |= cn.flags & NODE_FLAG_PARAMETER_DEFAULT != 0;
-                if pname.kind == NODE_OBJECT_BINDING_PATTERN {
+                if matches!(pname.kind, NODE_OBJECT_BINDING_PATTERN | NODE_ARRAY_BINDING_PATTERN) {
                     has_parameter_initializer = true;
                     self.bind_pattern_declaration(child, declaration_head(self.ast, child), fn_scope,
                         SYMBOL_FUNCTION_SCOPED_VARIABLE, SYMBOL_PARAMETER_EXCLUDES, false);

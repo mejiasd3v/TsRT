@@ -2707,7 +2707,11 @@ impl<'a> Parser<'a> {
             return NONE;
         }
         let binding = self.nodes[name as usize];
-        if binding.kind == NODE_ARRAY_BINDING_PATTERN && !rest {
+        if binding.kind == NODE_ARRAY_BINDING_PATTERN
+            && !matches!(context, ParameterContext::Implementation | ParameterContext::FunctionDeclaration
+                | ParameterContext::ObjectMethod)
+            && !rest
+        {
             self.require_type_semantics(binding.data, "array binding pattern");
         }
         if matches!(context, ParameterContext::ObjectSignature | ParameterContext::ConstructSignature)
