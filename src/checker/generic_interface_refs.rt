@@ -17,6 +17,20 @@ impl<'a> Checker<'a> {
             .then_some(reference.type_sym_id)
     }
 
+    pub(super) fn pending_member_alias(&self, ty: u32) -> bool {
+        if !self.has_recursive_member_unions {
+            return false;
+        }
+        let pending = |arm| self.deferred_member_alias(arm).is_some_and(|alias| {
+            matches!(self.type_sym_types[alias as usize], TY_UNRESOLVED | TY_RESOLVING)
+        });
+        if let Some((start, end)) = self.union_range(ty) {
+            self.type_list[start..end].iter().copied().any(pending)
+        } else {
+            pending(ty)
+        }
+    }
+
     pub(super) fn resolved_property_alias_type(&self, ty: u32) -> u32 {
         if let Some(alias) = self.deferred_member_alias(ty) {
             let target = self.type_sym_types[alias as usize];

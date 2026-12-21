@@ -1,6 +1,16 @@
 # Verified release status
 
-TsRT is an experimental TypeScript compiler written in Rattle. The verification results below use revision `370d63aedda2424bd7c6a2041459596849ce6ea6`. The linked parser study identifies its measured revision separately. Rattle Stage5 and rustc builds pass the same gates. The Stage5 build uses `--unproved`, so no theorem covers its executable.
+TsRT is an experimental TypeScript compiler written in Rattle. The Stage5 build uses `--unproved`, so no theorem covers its executable.
+
+## Recursive types and intersections
+
+The checker now handles direct recursive object members and arrays in selected non-generic union and intersection aliases. It distributes binary intersections over object unions with at most 32 arm pairs. Conflicting required literal or same-enum tags can eliminate an arm.
+
+Recursive generic specialization remains limited. A recursive property that leads back through multiple inherited bases can still produce a false TS2310. Within an object arm of a recursive union `T`, annotations such as `T | undefined`, `T[][]` and `readonly T[]` can still produce a false TS2456. For an invalid indexed cycle such as `type X = { next: X }["next"] | { a: 1 }`, TsRT reports TS2456 but omits TS2502.
+
+An `as` or angle-bracket assertion can report a false TS2352 when a nested object literal matches a member of the target union.
+
+Both builds passed 195 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Compiler reaches a tuple intersection at `utilities.ts:1448:112`. Compiler-Unions reaches recursive generic specialization at `types.ts:1513:54`. Neither qualifies for whole-project timing. [Recursive project measurements and reproduction](bench/RECURSIVE.md)
 
 ## Checked scope
 
@@ -21,7 +31,9 @@ TSRT_LIB_DIR="$PWD/.tools/tsrs/crates/tsrs_vfs/libs" \
 
 Project mode also accepts `--skipLibCheck`, `--skipDefaultLibCheck`, and `--strictBuiltinIteratorReturn` with optional boolean values. It requires the no-emit, non-incremental, plain-output flags shown above.
 
-## Verification and benchmarks
+## Verification and benchmarks at 370d63a
+
+The following baseline uses revision `370d63aedda2424bd7c6a2041459596849ce6ea6`. The linked parser study identifies its measured revision separately.
 
 The paired build checks use Microsoft TypeScript 7.1.2 and TSRS `9551cbe0ec390411cd563b46068ea008ab336dfb` as independent references. Both builds pass 193 compiler fixtures and 1,858 scanner keyword cases. The AST comparison matches 369 valid and 82 malformed cases. The TypeScript upstream suites replay selected scripts with the repository's strict ES2026 flags. Exact results match exit status, diagnostic codes and positions, and any JavaScript bytes. These counts cover the four fixed suites. [Test instructions](tests/README.md)
 

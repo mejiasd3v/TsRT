@@ -3270,7 +3270,20 @@ impl<'a> Checker<'a> {
             }
         }
         if end - start == 2 {
-            let result = match (self.intersection_scratch[start], self.intersection_scratch[start + 1]) {
+            let a = self.intersection_scratch[start];
+            let b = self.intersection_scratch[start + 1];
+            if let (Some(left), Some(right)) = (self.enum_member_type(a), self.enum_member_type(b)) {
+                if left.type_sym_id == right.type_sym_id {
+                    // Ambient members without an initializer have distinct, unknown values.
+                    return Ok(if self.is_assignable(a, b) { a } else { TY_NEVER });
+                }
+            }
+            if (self.union_range(a).is_some() || self.union_range(b).is_some())
+                && self.is_object_or_object_union(a) && self.is_object_or_object_union(b)
+            {
+                return self.intersect_property_types(a, b, pos);
+            }
+            let result = match (a, b) {
                 (TY_STRING, other) | (other, TY_STRING) => self.intersect_string_union(other),
                 _ => None,
             };
@@ -3383,7 +3396,13 @@ impl<'a> Checker<'a> {
             self.struct_depth -= 1;
             self.struct_types[index].table_mask = view?;
         }
-        Ok(ty)
+        Ok(if self.struct_types[index].table_mask == TY_NEVER { TY_NEVER } else { ty })
+    }
+
+    fn is_object_or_object_union(&self, ty: u32) -> bool {
+        self.is_struct_object(ty) || self.union_range(ty).is_some_and(|(start, end)| {
+            self.type_list[start..end].iter().all(|&arm| self.is_struct_object(arm))
+        })
     }
 
     fn intersect_string_union(&mut self, ty: u32) -> Option<u32> {
@@ -3420,9 +3439,9 @@ impl<'a> Checker<'a> {
         let indexes = self.collect_intersection_indexes(slot, pos)?;
         let scratch = self.prop_scratch.len();
         let result = self.collect_intersection_properties(slot, pos, scratch);
-        if let Err(error) = result {
+        if !matches!(result, Ok(true)) {
             self.prop_scratch.truncate(scratch);
-            return Err(error);
+            return result.map(|_| TY_NEVER);
         }
         let view = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
         self.finalize_object_props(view, scratch);
@@ -3467,7 +3486,7 @@ impl<'a> Checker<'a> {
         Ok(merged)
     }
 
-    fn collect_intersection_properties(&mut self, slot: StructType, pos: u32, scratch: usize) -> Result<(), CheckError> {
+    fn collect_intersection_properties(&mut self, slot: StructType, pos: u32, scratch: usize) -> Result<bool, CheckError> {
         let start = slot.prop_start as usize;
         for i in start..start + slot.prop_count as usize {
             let part = self.type_list[i];
@@ -3498,9 +3517,11 @@ impl<'a> Checker<'a> {
                     let common = old.decl_node & property.decl_node & (OPTIONAL_PROP | READONLY_PROP);
                     if ty == TY_NEVER && old.ty != TY_NEVER && property.ty != TY_NEVER
                         && common & OPTIONAL_PROP == 0
-                        && (self.literal_base(old.ty) != old.ty || self.literal_base(property.ty) != property.ty)
+                        && (self.literal_base(old.ty) != old.ty || self.literal_base(property.ty) != property.ty
+                            || self.enum_member_type(old.ty).is_some() || self.enum_member_type(property.ty).is_some())
                     {
-                        return Err(CheckError { pos, reason: "discriminant intersection reduced to never" });
+                        // A conflicting required tag rules out the entire object arm.
+                        return Ok(false);
                     }
                     self.prop_scratch[index].ty = ty;
                     self.prop_scratch[index].decl_node = (old.decl_node & !(OPTIONAL_PROP | READONLY_PROP)) | common;
@@ -3509,7 +3530,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn intersect_property_types(&mut self, a: u32, b: u32, pos: u32) -> Result<u32, CheckError> {
@@ -7483,8 +7504,7 @@ impl<'a> Checker<'a> {
                     None
                 };
                 let ty = if let Some(alias) = alias {
-                    self.has_recursive_member_unions = true;
-                    self.defer_generic_interface_ref(alias, self.bindings.len())
+                    self.deferred_property_alias(alias, 0)
                 } else {
                     self.resolve_type_node(arm)?
                 };
@@ -7790,13 +7810,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn resolve_property_type(&mut self, id: u32, optional: u32) -> Result<u32, CheckError> {
-        let ty = if id == NONE { TY_ANY } else { self.resolve_interface_member_annotation(id)? };
+    fn resolve_property_type(&mut self, id: u32, optional: u32, literal: u32) -> Result<u32, CheckError> {
+        let ty = if id == NONE { TY_ANY } else { self.resolve_interface_member_annotation(id, literal)? };
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
 
-    fn resolve_interface_member_annotation(&mut self, id: u32) -> Result<u32, CheckError> {
-        if let Some(ty) = self.defer_recursive_property_type(id) {
+    fn resolve_interface_member_annotation(&mut self, id: u32, literal: u32) -> Result<u32, CheckError> {
+        if let Some(ty) = self.defer_recursive_property_type(id, literal) {
             return Ok(ty);
         }
         let previous_argument = self.deferred_member_type_argument;
@@ -7832,15 +7852,27 @@ impl<'a> Checker<'a> {
         root == union
     }
 
-    fn defer_recursive_property_type(&mut self, id: u32) -> Option<u32> {
-        if !self.interface_member || !self.resolving_type_argument || self.resolving_types.is_empty() {
+    fn deferred_property_alias(&mut self, alias: u32, optional: u32) -> u32 {
+        self.has_recursive_member_unions = true;
+        let ty = self.defer_generic_interface_ref(alias, self.bindings.len());
+        if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty }
+    }
+
+    fn defer_recursive_property_type(&mut self, id: u32, literal: u32) -> Option<u32> {
+        if self.resolving_types.is_empty() || (literal == NONE && !self.interface_member) {
             return None;
         }
         let annotation = self.ast.node(id);
         let array = annotation.kind == NODE_ARRAY_TYPE;
         let reference = if array { annotation.first_child } else { id };
-        let alias = self.recursive_interface_property_alias(reference)?;
-        let ty = self.defer_generic_interface_ref(alias, self.bindings.len());
+        let alias = if literal != NONE {
+            self.literal_recursive_member(literal, reference)?
+        } else if self.resolving_type_argument {
+            self.recursive_interface_property_alias(reference)?
+        } else {
+            self.recursive_member_alias(reference, self.interface_alias_floor)?
+        };
+        let ty = self.deferred_property_alias(alias, 0);
         Some(if array { self.get_or_create_array_type(ty) } else { ty })
     }
 
@@ -7871,7 +7903,9 @@ impl<'a> Checker<'a> {
         self.recursive_member_alias(id, self.resolving_types.len())
     }
 
-    fn recursive_member_alias(&self, id: u32, limit: usize) -> Option<u32> {
+    // A bare, non-generic alias can be stored by symbol. Its declaration
+    // supplies the eventual type without capturing any local type arguments.
+    fn member_alias(&self, id: u32) -> Option<(u32, u32)> {
         if id == NONE {
             return None;
         }
@@ -7885,9 +7919,7 @@ impl<'a> Checker<'a> {
         }
         let alias = self.member_annotation_symbol(annotation.first_child)?;
         let info = &self.bound.symbols[alias as usize];
-        if info.flags & SYMBOL_TYPE_ALIAS == 0 || self.type_sym_types[alias as usize] != TY_RESOLVING
-            || !self.resolving_types[..limit].contains(&alias)
-        {
+        if info.flags & SYMBOL_TYPE_ALIAS == 0 {
             return None;
         }
         let scope = self.type_declaration_scope(info.type_decl, info.scope_id);
@@ -7896,28 +7928,42 @@ impl<'a> Checker<'a> {
             return None;
         }
         let declaration = declaration_head(self.ast, info.type_decl);
-        let rhs = self.ast.node(self.ast.node(declaration).next_sibling);
-        if rhs.kind == NODE_FUNCTION_TYPE {
+        let rhs = self.ast.node(declaration).next_sibling;
+        (rhs != NONE && self.ast.node(rhs).kind != NODE_TYPE_PARAMETER).then_some((alias, rhs))
+    }
+
+    fn recursive_member_alias(&self, id: u32, limit: usize) -> Option<u32> {
+        let (alias, body) = self.member_alias(id)?;
+        if self.type_sym_types[alias as usize] != TY_RESOLVING || !self.resolving_types[..limit].contains(&alias) {
+            return None;
+        }
+        let rhs = self.ast.node(body);
+        if rhs.kind == NODE_INTERSECTION_TYPE {
+            return Some(alias);
+        }
+        if rhs.kind == NODE_FUNCTION_TYPE && self.resolving_type_argument {
             return Some(alias);
         }
         if rhs.kind == NODE_UNION_TYPE {
             let mut arm = rhs.first_child;
             while arm != NONE {
                 let child = self.ast.node(arm);
-                if child.kind != parser::NODE_TYPE_REFERENCE {
+                if !matches!(child.kind, parser::NODE_TYPE_REFERENCE | NODE_TYPE_LITERAL) {
                     return None;
                 }
                 arm = child.next_sibling;
             }
             return Some(alias);
         }
-        if rhs.kind != parser::NODE_TYPE_REFERENCE || rhs.first_child == NONE {
+        if !self.resolving_type_argument || rhs.kind != parser::NODE_TYPE_REFERENCE || rhs.first_child == NONE {
             return None;
         }
         let base = self.ast.node(rhs.first_child);
         if base.kind != Kind::Identifier as u16 || base.next_sibling == NONE {
             return None;
         }
+        let info = &self.bound.symbols[alias as usize];
+        let scope = self.type_declaration_scope(info.type_decl, info.scope_id);
         let target = self.bound.resolve_type(self.bytes, scope, self.node_bytes(rhs.first_child))?;
         (self.bound.symbols[target as usize].flags & SYMBOL_INTERFACE != 0).then_some(alias)
     }
@@ -7956,7 +8002,7 @@ impl<'a> Checker<'a> {
     fn declared_parameter_types(&mut self, declaration: &parser::ParameterParts) -> Result<(u32, u32), CheckError> {
         let pos = self.ast.node(declaration.name).data;
         let typed = if declaration.type_node != NONE {
-            self.resolve_interface_member_annotation(declaration.type_node)?
+            self.resolve_interface_member_annotation(declaration.type_node, NONE)?
         } else if declaration.initializer != NONE {
             TY_UNRESOLVED
         } else if declaration.rest != NONE {
@@ -7999,14 +8045,14 @@ impl<'a> Checker<'a> {
     }
 
     fn resolve_member_type(
-        &mut self, kind: u16, first: u32, optional: u32, interface: bool,
+        &mut self, kind: u16, first: u32, optional: u32, literal: u32,
     ) -> Result<u32, CheckError> {
         let previous = self.interface_member;
-        self.interface_member = interface;
+        self.interface_member = literal == NONE;
         let result = if kind == NODE_METHOD_SIGNATURE {
             self.resolve_signature_type(first, optional, true, false)
         } else {
-            self.resolve_property_type(first, optional)
+            self.resolve_property_type(first, optional, literal)
         };
         self.interface_member = previous;
         result
@@ -8145,7 +8191,7 @@ impl<'a> Checker<'a> {
             self.has_receiver_methods = true;
             TY_THIS_RETURN
         } else {
-            self.resolve_interface_member_annotation(cur)?
+            self.resolve_interface_member_annotation(cur, NONE)?
         };
         let mut flags = self.signature_flags(&arity, type_params, self.ast.first_token_start(cur))?;
         if has_callback_receiver && (captured_rest.is_some() || tuple_union_rest != NONE) {
@@ -8176,6 +8222,25 @@ impl<'a> Checker<'a> {
         let ty = self.finish_callable_signature(scratch, flags, ret, receiver, predicate);
         self.method_params.truncate(names_start);
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
+    }
+
+    fn literal_recursive_member(&self, literal: u32, reference: u32) -> Option<u32> {
+        let (alias, body) = self.member_alias(reference)?;
+        if self.resolving_types.last() != Some(&alias)
+            || !matches!(self.ast.node(body).kind, NODE_INTERSECTION_TYPE | NODE_UNION_TYPE)
+        {
+            return None;
+        }
+        // Only a property on a direct object arm guards the recursion.
+        // For example, { next: X }["next"] does not break an alias cycle.
+        let mut arm = self.ast.node(body).first_child;
+        while arm != NONE {
+            if arm == literal {
+                return Some(alias);
+            }
+            arm = self.ast.node(arm).next_sibling;
+        }
+        None
     }
 
     fn resolve_type_literal_members(&mut self, id: u32, obj_ty: u32) -> Result<(), CheckError> {
@@ -8216,7 +8281,7 @@ impl<'a> Checker<'a> {
             property.ty = if node.kind == NODE_PROPERTY_SIGNATURE && self.unique_annotation(annotation) {
                 self.unique_property_type(property, member, optional, true)
             } else {
-                self.resolve_member_type(node.kind, annotation, optional, false)?
+                self.resolve_member_type(node.kind, annotation, optional, id)?
             };
             property.decl_node |= optional;
             if let Some(i) = self.find_key_in_scratch(scratch, self.prop_scratch.len(), bytes, property.hash) {
@@ -8318,13 +8383,15 @@ impl<'a> Checker<'a> {
     }
 
     fn check_base_overlap(&mut self, first: ObjectProp, other: ObjectProp, own: Option<ObjectProp>, pos: u32) {
+        let first_ty = self.resolved_member_union(first.ty);
+        let other_ty = self.resolved_member_union(other.ty);
         if first.is_optional() == other.is_optional() && first.is_readonly() == other.is_readonly()
-            && self.types_structurally_equal(first.ty, other.ty)
+            && self.types_structurally_equal(first_ty, other_ty)
         {
             return;
         }
         if let Some(own) = own {
-            if !other.is_optional() && own.is_optional() || !self.is_assignable(other.ty, own.ty) {
+            if !other.is_optional() && own.is_optional() || !self.is_assignable(other_ty, own.ty) {
                 self.error_at(pos, DIAG_INCORRECTLY_EXTENDS);
             }
         } else {
@@ -8693,10 +8760,22 @@ impl<'a> Checker<'a> {
             let pname_bytes = self.property_key(property, &mut storage);
             let phash = property.hash;
             let explicit_unique = mn.kind == NODE_PROPERTY_SIGNATURE && self.unique_annotation(ptype_id);
-            let mut pty = if explicit_unique {
+            // A preview reads an unfinished base a second time. Walking a
+            // forward union here can re-enter this same base for every arm.
+            // The original declaration still resolves and checks the alias.
+            let preview = if !emit_diags && self.resolving_type_argument && mn.kind == NODE_PROPERTY_SIGNATURE {
+                self.member_alias(ptype_id).filter(|&(alias, rhs)| {
+                    self.type_sym_types[alias as usize] == TY_UNRESOLVED && self.ast.node(rhs).kind == NODE_UNION_TYPE
+                })
+            } else {
+                None
+            };
+            let mut pty = if let Some((alias, _)) = preview {
+                self.deferred_property_alias(alias, optional)
+            } else if explicit_unique {
                 TY_SYMBOL
             } else {
-                self.resolve_member_type(mn.kind, ptype_id, optional, true)?
+                self.resolve_member_type(mn.kind, ptype_id, optional, NONE)?
             };
             // Older library declarations can merge a plain symbol property into the global constructor.
             if explicit_unique || global_symbol_constructor && mn.kind == NODE_PROPERTY_SIGNATURE && pty == TY_SYMBOL {
@@ -8757,7 +8836,7 @@ impl<'a> Checker<'a> {
                         {
                             // The derived interface needs its complete property table before comparison.
                             self.deferred_override_checks.push((prev_prop.ty, pty, heritage_name_pos));
-                        } else if defer_base_checks {
+                        } else if defer_base_checks || self.pending_member_alias(prev_prop.ty) || self.pending_member_alias(pty) {
                             self.deferred_base_checks.push(DeferredBaseCheck::Override {
                                 target: prev_prop.ty, source: pty, pos: heritage_name_pos,
                             });
@@ -9028,7 +9107,7 @@ impl<'a> Checker<'a> {
         for (index, first, other) in base_overlaps {
             let owner = self.prop_decl_scratch[decl_scratch_start + index - scratch_start];
             let own = (owner != NONE).then_some(self.prop_scratch[index]);
-            if defer_base_checks {
+            if defer_base_checks || self.pending_member_alias(first.ty) || self.pending_member_alias(other.ty) {
                 self.deferred_base_checks.push(DeferredBaseCheck::Overlap { first, other, own, pos: heritage_name_pos });
             } else {
                 self.check_base_overlap(first, other, own, heritage_name_pos);
@@ -12243,11 +12322,11 @@ impl<'a> Checker<'a> {
     }
 
     fn check_object_literal(&mut self, obj_id: u32, context: u32) -> Result<u32, CheckError> {
-        self.check_object_literal_with_receiver(obj_id, context, TY_UNRESOLVED)
+        self.check_object_literal_with_receiver(obj_id, context, TY_UNRESOLVED, false)
     }
 
     fn check_object_literal_with_receiver(
-        &mut self, obj_id: u32, context: u32, inherited: u32,
+        &mut self, obj_id: u32, context: u32, inherited: u32, check_union_members: bool,
     ) -> Result<u32, CheckError> {
         let context = self.boolean_discriminant_context(obj_id, context);
         let this_type = self.object_literal_this_type(context, inherited, self.ast.node(obj_id).data)?;
@@ -12297,6 +12376,16 @@ impl<'a> Checker<'a> {
                     self.check_object_literal_member_expression(inner, expected, nn.data, this_type, true)
                 } else if expected != TY_UNRESOLVED && is_callable_expression(kind) {
                     self.check_callable_expression(inner, expected)
+                } else if check_union_members && (
+                    kind == NODE_OBJECT_LITERAL_EXPRESSION
+                        && self.union_range(self.resolved_property_alias_type(expected)).is_some()
+                    || kind == NODE_ARRAY_LITERAL_EXPRESSION && self.is_struct_array(expected)
+                        && self.union_range(self.resolved_property_alias_type(self.array_elem_type(expected))).is_some()
+                ) {
+                    // Preserve nested discriminants for assignment. Assertions only require overlap.
+                    let before = self.diagnostics.len();
+                    self.check_expr_assignable_to_with_members(inner, expected, nn.data, DIAG_NOT_ASSIGNABLE, true)
+                        .map(|ty| if self.diagnostics.len() == before { ty } else { TY_ERROR })
                 } else if kind == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(expected) {
                     self.contextual_tuple(inner, expected, None)
                 } else {
@@ -12464,7 +12553,7 @@ impl<'a> Checker<'a> {
                 );
             }
             if expected == TY_UNRESOLVED || expected == TY_ANY {
-                return self.check_object_literal_with_receiver(value, TY_UNRESOLVED, this_type);
+                return self.check_object_literal_with_receiver(value, TY_UNRESOLVED, this_type, false);
             }
             return Err(CheckError { pos: self.ast.node(value).data, reason: "nested object with a combined ThisType context" });
         }
@@ -12515,7 +12604,7 @@ impl<'a> Checker<'a> {
         let receiver = if this_type == TY_UNRESOLVED { target_obj } else { this_type };
         if target_count == 0 && !indexed && self.object_signatures(target_obj) == NO_SIGNATURES {
             // Empty object target `{}` accepts any object literal without excess property errors.
-            let actual = self.check_object_literal_with_receiver(obj_id, TY_UNRESOLVED, this_type)?;
+            let actual = self.check_object_literal_with_receiver(obj_id, TY_UNRESOLVED, this_type, false)?;
             return Ok(if capture_members { actual } else { target });
         }
         let check_index_parts = indexed && target_obj != target;
@@ -13187,7 +13276,7 @@ impl<'a> Checker<'a> {
         if self.ast.node(id).flags & parser::NODE_FLAG_OBJECT_SPREAD != 0 {
             return Err(CheckError { pos: self.ast.node(id).data, reason: "object spread against an object union" });
         }
-        let got = self.check_object_literal(id, context)?;
+        let got = self.check_object_literal_with_receiver(id, context, TY_UNRESOLVED, true)?;
         let (start, end) = match self.union_range(target) {
             Some(range) => range,
             None => return Ok(got),
@@ -13206,6 +13295,10 @@ impl<'a> Checker<'a> {
             while i < end {
                 let arm = self.type_list[i];
                 i += 1;
+                // A unique discriminant excludes properties from the other arms.
+                if context != target && arm != context {
+                    continue;
+                }
                 let arm = if self.has_intersections {
                     self.intersection_object_context(arm).unwrap_or(arm)
                 } else {
