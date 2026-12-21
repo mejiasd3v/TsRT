@@ -40,7 +40,11 @@ impl<'a> Checker<'a> {
             b"Lowercase" => Some(LOWERCASE),
             b"Capitalize" => Some(CAPITALIZE),
             b"Uncapitalize" => Some(UNCAPITALIZE),
-            b"NoInfer" if count == 1 => return Err(CheckError { pos, reason: "NoInfer intrinsic" }),
+            b"NoInfer" if count == 1 => {
+                let symbol = self.bound.decl_symbols[first as usize];
+                let parameter = self.resolve_type_symbol(symbol)?;
+                return self.no_infer_type(parameter, pos);
+            }
             _ => None,
         };
         let Some(operation) = operation.filter(|_| count == 1) else {
@@ -105,6 +109,7 @@ impl<'a> Checker<'a> {
             return Ok(ty);
         }
         if ty == TY_STRING || self.is_type_parameter(ty) || self.string_mapping(ty).is_some()
+            || self.has_no_infer && self.no_infer_operand(ty).is_some()
             || self.index_type_parts(ty, STRUCT_INDEXED_ACCESS).is_some()
             || ty >= TY_STRUCT_BASE && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_CONDITIONAL
         {

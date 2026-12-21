@@ -19,6 +19,7 @@ mod classes;
 mod conditionals;
 mod mapped_types;
 mod string_intrinsics;
+mod no_infer;
 mod tuple_packs;
 mod tuple_rest_signatures;
 mod readonly_sequences;
@@ -163,6 +164,7 @@ const STRUCT_NON_PRIMITIVE: u8 = 23;
 const STRUCT_CAPTURED_PARAMETER_SUFFIX: u8 = 24;
 const STRUCT_GENERIC_INTERFACE_REF: u8 = 25;
 const STRUCT_STRING_MAPPING: u8 = 26;
+const STRUCT_NO_INFER: u8 = 27;
 const STRUCT_TUPLE_UNION_CALLABLE: u8 = 28;
 
 fn is_callable_type_kind(kind: u8) -> bool {
@@ -1804,6 +1806,7 @@ struct Checker<'a> {
     boxed_types: [u32; 4],
     non_primitive: u32,
     has_string_mappings: bool,
+    has_no_infer: bool,
     generated_strings: Vec<String>,
     box_symbols: [u32; 4],
     has_box_augmentations: bool,
@@ -1939,6 +1942,7 @@ impl<'a> Checker<'a> {
             boxed_types: [TY_UNRESOLVED; 4],
             non_primitive: TY_UNRESOLVED,
             has_string_mappings: false,
+            has_no_infer: false,
             generated_strings: Vec::new(),
             box_symbols: [NONE; 4],
             has_box_augmentations: false,
@@ -2637,6 +2641,7 @@ impl<'a> Checker<'a> {
 
     fn effective_constraint(&self, mut ty: u32) -> u32 {
         for _ in 0..MAX_STRUCT_DEPTH {
+            ty = self.unwrap_no_infer(ty);
             let bound = self.type_parameter_constraint(ty);
             if bound == TY_UNRESOLVED {
                 return ty;
@@ -2653,6 +2658,7 @@ impl<'a> Checker<'a> {
 
     #[inline]
     fn literal_base(&self, ty: u32) -> u32 {
+        let ty = self.unwrap_no_infer(ty);
         if ty == TY_TRUE || ty == TY_FALSE {
             return TY_BOOLEAN;
         }
@@ -3287,6 +3293,7 @@ impl<'a> Checker<'a> {
 
     #[inline]
     fn callable_type(&self, ty: u32) -> Option<StructType> {
+        let ty = self.unwrap_no_infer(ty);
         if ty >= TY_STRUCT_BASE {
             let mut slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             slot.prop_count -= match slot.kind {
@@ -4518,6 +4525,8 @@ impl<'a> Checker<'a> {
     }
 
     fn types_structurally_equal(&mut self, a: u32, b: u32) -> bool {
+        let a = self.unwrap_no_infer(a);
+        let b = self.unwrap_no_infer(b);
         if a == b {
             return true;
         }
@@ -4691,6 +4700,8 @@ impl<'a> Checker<'a> {
     }
 
     fn is_assignable(&mut self, target: u32, source: u32) -> bool {
+        let target = self.unwrap_no_infer(target);
+        let source = self.unwrap_no_infer(source);
         if is_nullish(source) && !self.opts.strict_null_checks
             && !matches!(target, TY_NEVER | TY_UNRESOLVED | TY_RESOLVING)
         {
@@ -5657,7 +5668,7 @@ impl<'a> Checker<'a> {
                     pending.extend(self.indexes(ty).iter().filter(|index| index.node != NONE).map(|index| index.ty));
                 }
                 STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD
-                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING => {
+                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING | STRUCT_NO_INFER => {
                     let first = slot.prop_start as usize;
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
                     if is_callable_type_kind(slot.kind) {
@@ -5917,6 +5928,10 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos, reason: "generic substitution depth exceeded" });
         }
         let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        if slot.kind == STRUCT_NO_INFER {
+            let operand = self.substitute_type(self.type_list[slot.prop_start as usize], start, pos, depth + 1)?;
+            return self.no_infer_type(operand, pos);
+        }
         if slot.kind == STRUCT_STRING_MAPPING {
             return self.substitute_string_mapping(slot, start, pos, depth);
         }
@@ -9789,6 +9804,10 @@ impl<'a> Checker<'a> {
         if pattern < TY_STRUCT_BASE || actual == TY_ERROR || depth >= MAX_STRUCT_DEPTH {
             return;
         }
+        if self.has_no_infer && self.no_infer_operand(pattern).is_some() {
+            return;
+        }
+        let actual = self.unwrap_no_infer(actual);
         if self.has_generic_interface_refs && self.infer_generic_interface_ref(pattern, actual, start, depth, merge) {
             return;
         }
@@ -10129,7 +10148,7 @@ impl<'a> Checker<'a> {
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
                 STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE
-                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING => {
+                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING | STRUCT_NO_INFER => {
                     pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
                     if is_callable_type_kind(slot.kind) {
                         pending.push(slot.type_sym_id);
@@ -10321,7 +10340,9 @@ impl<'a> Checker<'a> {
                 } else if is_callable_expression(inner) {
                     self.check_callable_assignment(unwrap_parens(self.ast, arg), arg_pos, want, inferred, DIAG_ARG_NOT_ASSIGNABLE);
                 } else {
-                    let inferred = if self.has_string_mappings && self.string_mapping(pattern).is_some() {
+                    let inferred = if self.has_string_mappings && self.string_mapping(pattern).is_some()
+                        || self.has_no_infer && self.no_infer_operand(pattern).is_some()
+                    {
                         self.contextual_literal(arg, inferred, want)?
                     } else {
                         inferred
@@ -11343,6 +11364,7 @@ impl<'a> Checker<'a> {
         fallback_code: u32,
         capture_members: bool,
     ) -> Result<u32, CheckError> {
+        let target = self.unwrap_no_infer(target);
         let inner_id = unwrap_parens(self.ast, expr_id);
         let ik = self.ast.node(inner_id).kind;
         if is_callable_expression(ik) {
