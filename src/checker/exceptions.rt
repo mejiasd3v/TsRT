@@ -18,10 +18,15 @@ impl<'a> Checker<'a> {
         let start = self.flow_facts.len();
         let joins_start = self.flow_joins.len();
         let reaches_body = self.reachable;
+        // Returns before this try do not pass through its finally clause.
+        let earlier_return = self.current_fn_saw_void_return;
+        if cleanup != NONE {
+            self.current_fn_saw_void_return = false;
+        }
         self.check_statement(body)?;
         if catch != NONE {
             let body_reaches = self.reachable;
-            if body_reaches {
+            if body_reaches == Reach::Live {
                 self.save_branch_facts(start);
             }
             self.rewind_flow(start);
@@ -31,7 +36,7 @@ impl<'a> Checker<'a> {
         }
         if cleanup != NONE {
             let normal_completion = self.reachable;
-            if normal_completion && self.flow_facts[start..].iter().any(|fact| {
+            if normal_completion == Reach::Live && self.flow_facts[start..].iter().any(|fact| {
                 !self.local_to_exception_region(fact.key.symbol, id)
                     && !(fact.assignment && fact.key.property == NONE && self.sym_types[fact.key.symbol as usize] == fact.ty)
             }) {
@@ -39,8 +44,15 @@ impl<'a> Checker<'a> {
             }
             self.rewind_flow(start);
             self.reachable = reaches_body;
+            let return_through_cleanup = self.current_fn_saw_void_return;
+            self.current_fn_saw_void_return |= earlier_return;
             self.check_statement(cleanup)?;
-            self.reachable &= normal_completion;
+            // A finally write applies even to the earlier return path.
+            // The immediate caller's join assumes that path is unchanged.
+            if return_through_cleanup && self.has_immediate_enum_writes(start) {
+                return Err(CheckError { pos: self.ast.first_token_start(cleanup), reason: "immediate enum write in finally after return" });
+            }
+            self.reachable = self.reachable.min(normal_completion);
         }
         Ok(())
     }

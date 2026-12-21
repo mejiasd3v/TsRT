@@ -94,6 +94,14 @@ impl<'a> Checker<'a> {
         Ok(TY_ERROR)
     }
 
+    fn reassigned_loop_enum(&self, symbol: u32, declared: u32) -> bool {
+        let head = self.flow_fact_index(FlowKey::root(symbol), self.flow_floor);
+        let Some(write) = self.flow_facts.get(head as usize) else { return false; };
+        let Some(guard) = self.flow_facts.get(write.previous as usize) else { return false; };
+        write.assignment && write.ty == declared && !guard.assignment && guard.ty != declared
+            && self.flow_facts.get(guard.previous as usize).is_some_and(|fact| fact.loop_exit)
+    }
+
     fn query_symbol_type(&mut self, symbol: u32, pos: u32) -> Result<u32, CheckError> {
         let flags = self.bound.symbols[symbol as usize].flags;
         if flags & SYMBOL_FUNCTION != 0 {
@@ -114,6 +122,27 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos, reason: "type query of an unresolved binding" });
             }
             let resolved = self.resolve_variable_symbol(symbol)?;
+            // A type query observes the enum member at the query site, even
+            // when the variable can later hold other members.
+            if !self.in_signature_type && self.numeric_enum(resolved) {
+                // Reassigning a narrowed loop result can leave a type query
+                // at never even though an ordinary read sees the whole enum.
+                if self.opts.strict_null_checks && self.reassigned_loop_enum(symbol, resolved) {
+                    return Err(CheckError { pos, reason: "type query after reassigning a narrowed loop result" });
+                }
+                let owner = self.bound.symbols[symbol as usize].scope_id;
+                if !self.is_same_function_scope(self.current_scope, owner) {
+                    if self.has_active_flow(symbol) && self.functions.get(self.current_fn_id as usize).is_some_and(|f| {
+                        self.is_same_function_scope(self.current_scope, f.scope_id)
+                    }) {
+                        return Ok(self.flow_type(FlowKey::root(symbol), resolved));
+                    }
+                    if self.enum_capture_widens(symbol, pos) {
+                        return Ok(resolved);
+                    }
+                }
+                return self.variable_flow_value(symbol, resolved, pos);
+            }
             if resolved == TY_STRING {
                 if let Some(init) = self.unannotated_const_initializer(symbol) {
                     return Ok(self.template_literal(init).unwrap_or(resolved));

@@ -188,6 +188,20 @@ impl<'a> Checker<'a> {
         }
         let cache = self.anonymous_classes.len();
         self.anonymous_classes.push((class, TY_RESOLVING));
+        // Methods can be checked after the enclosing function's flow has
+        // been discarded. Only retain stable locals used by this class.
+        if self.bound.has_enums {
+            for i in 0..self.flow_facts.len() {
+                let fact = self.flow_facts[i];
+                let symbol = fact.key.symbol as usize;
+                if fact.key.property == NONE && self.sym_types.get(symbol).is_some_and(|&ty| ty != fact.ty && self.numeric_enum(ty))
+                    && self.flow_heads[symbol] == i as u32 && self.bound.symbols[symbol].flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
+                    && self.references_symbol(class, scope, fact.key.symbol, None) && !self.enum_capture_widens(fact.key.symbol, position)
+                {
+                    self.class_enum_captures.push((scope, fact.key, fact.ty));
+                }
+            }
+        }
         let saved_scope = self.current_scope;
         self.current_scope = scope;
         self.struct_depth += 1;
@@ -543,8 +557,13 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos: self.ast.first_token_start(initializer), reason: "nonliteral unannotated class field" });
         }
         let saved = self.current_fn_id;
+        let reachable = self.reachable;
+        let start = self.flow_facts.len();
         self.current_fn_id = NONE;
+        self.reachable = Reach::Live;
         let ty = self.check_expr(initializer);
+        self.rewind_flow(start);
+        self.reachable = reachable;
         self.current_fn_id = saved;
         let ty = ty?;
         if readonly && literal {
@@ -730,6 +749,7 @@ impl<'a> Checker<'a> {
         let saved_scope = self.current_scope;
         let saved_fn = self.current_fn_id;
         let saved_floor = self.flow_floor;
+        let reachable = self.reachable;
         self.flow_floor = self.flow_facts.len();
         self.current_scope = self.node_scope[class as usize];
         self.current_fn_id = NONE;
@@ -740,14 +760,16 @@ impl<'a> Checker<'a> {
                 let name = self.class_member_name(member)?;
                 let (_, annotation, initializer) = self.class_field_parts(member, name)?;
                 if initializer != NONE && annotation != NONE {
+                    self.reachable = Reach::Live;
                     let expected = self.parse_annotation(annotation)?;
                     self.check_expr_assignable_to(initializer, expected, self.ast.node(name).data, DIAG_NOT_ASSIGNABLE)?;
+                    self.rewind_flow(self.flow_floor);
                 }
             }
             member = node.next_sibling;
         }
-        self.rewind_flow(self.flow_floor);
         self.flow_floor = saved_floor;
+        self.reachable = reachable;
         self.current_scope = saved_scope;
         self.current_fn_id = saved_fn;
         Ok(())

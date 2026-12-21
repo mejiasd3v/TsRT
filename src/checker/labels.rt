@@ -14,7 +14,7 @@ pub(super) struct LabelFrame {
     loop_id: u32,
     flow_start: usize,
     exits: Vec<FlowFact>,
-    has_exit: bool,
+    exit: Reach,
 }
 
 impl<'a> Checker<'a> {
@@ -48,20 +48,20 @@ impl<'a> Checker<'a> {
         let frame_index = self.label_frames.len();
         self.label_frames.push(LabelFrame {
             name, fn_id: self.current_fn_id, loop_id, flow_start: self.flow_facts.len(),
-            exits: Vec::new(), has_exit: false,
+            exits: Vec::new(), exit: Reach::Dead,
         });
         let result = self.check_statement(body);
-        if result.is_ok() && self.label_frames[frame_index].has_exit && self.reachable {
+        if result.is_ok() && self.label_frames[frame_index].exit != Reach::Dead {
             self.save_label_exit(frame_index, self.ast.node(body).end);
         }
         let frame = self.label_frames.pop().unwrap();
         result?;
-        if frame.has_exit {
+        if frame.exit != Reach::Dead {
             self.rewind_flow(frame.flow_start);
             for fact in frame.exits {
                 self.record_flow_fact(fact.key, fact.ty, fact.assignment);
             }
-            self.reachable = true;
+            self.reachable = frame.exit;
         }
         Ok(())
     }
@@ -69,11 +69,11 @@ impl<'a> Checker<'a> {
     fn save_label_exit(&mut self, index: usize, pos: u32) {
         let frame = &mut self.label_frames[index];
         let flow_start = frame.flow_start;
-        let has_exit = frame.has_exit;
+        let prior = frame.exit;
         let mut exits = core::mem::take(&mut frame.exits);
-        self.merge_control_exit(&mut exits, 0, flow_start, has_exit, pos);
+        let exit = self.merge_control_exit(&mut exits, 0, flow_start, prior, pos);
         self.label_frames[index].exits = exits;
-        self.label_frames[index].has_exit = true;
+        self.label_frames[index].exit = exit;
     }
 
     pub(super) fn check_labeled_jump(&mut self, statement: u32) -> Result<(), CheckError> {
@@ -83,26 +83,27 @@ impl<'a> Checker<'a> {
         let Some(index) = self.active_label(node.first_child) else {
             self.error_at(pos, if self.in_fn_body { DIAG_JUMP_CROSSES_FUNCTION }
                 else if continuing { DIAG_CONTINUE_TARGET } else { DIAG_BREAK_TARGET });
-            self.reachable = false;
+            self.reachable = Reach::Dead;
             return Ok(());
         };
         let loop_id = self.label_frames[index].loop_id;
         if loop_id == NONE {
             if continuing {
                 self.error_at(pos, DIAG_CONTINUE_TARGET);
-            } else if self.reachable {
+            } else {
                 self.save_label_exit(index, pos);
             }
         } else {
             let index = self.loop_frames.iter().rposition(|frame| frame.id == loop_id && frame.fn_id == self.current_fn_id)
                 .ok_or(CheckError { pos, reason: "labeled iteration target is outside the active loop body" })?;
             if continuing {
-                self.loop_frames[index].continues |= self.reachable;
+                let frame = &mut self.loop_frames[index];
+                frame.continues = frame.continues.max(self.reachable);
             } else {
                 self.save_loop_exit(index, pos);
             }
         }
-        self.reachable = false;
+        self.reachable = Reach::Dead;
         Ok(())
     }
 }

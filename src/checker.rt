@@ -1528,6 +1528,27 @@ struct FlowFact {
     ty: u32,
     previous: u32,
     assignment: bool,
+    loop_exit: bool,
+}
+
+// A switch can rule out a path by type alone. Reads still see flow
+// facts there, but that path must not widen a reachable alternative.
+// Branches join at the higher state, sequential checks at the lower.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    Dead,
+    Exhausted,
+    Live,
+}
+
+impl Reach {
+    fn when(self, enabled: bool) -> Self {
+        if enabled { self } else { Self::Dead }
+    }
+
+    fn for_case(self, ty: u32) -> Self {
+        if ty == TY_NEVER { self.min(Self::Exhausted) } else { self }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1538,7 +1559,7 @@ struct SwitchFrame {
     exit_start: usize,
     clause_start: u32,
     clause_end: u32,
-    has_exit: bool,
+    exit: Reach,
 }
 
 struct LoopFrame {
@@ -1549,9 +1570,9 @@ struct LoopFrame {
     entry_pos: u32,
     body_start: u32,
     body_end: u32,
-    breaks: bool,
+    breaks: Reach,
     exits: Vec<FlowFact>,
-    continues: bool,
+    continues: Reach,
     write_only_enums: Vec<u32>,
     widened_object: u32,
 }
@@ -1994,6 +2015,7 @@ struct Checker<'a> {
     has_classes: bool,
     private_object_shapes: Vec<u64>,
     anonymous_classes: Vec<(u32, u32)>,
+    class_enum_captures: Vec<(u32, FlowKey, u32)>,
     class_receivers: Vec<(u32, u32)>,
     object_method_receivers: Vec<FunctionReceiver>,
     declared_function_receivers: Vec<u32>,
@@ -2030,9 +2052,11 @@ struct Checker<'a> {
     switch_exits: Vec<FlowFact>,
     flow_floor: usize,
     has_property_flow: bool,
-    reachable: bool,
+    reachable: Reach,
     in_fn_body: bool,
     direct_self_call: u32,
+    immediate_callee: u32,
+    in_signature_type: bool,
     resolving_fns: Vec<u32>,
     callable_cache: Vec<Option<CheckedCallable>>,
     callable_depth: u32,
@@ -2152,6 +2176,7 @@ impl<'a> Checker<'a> {
             has_classes,
             private_object_shapes: Vec::new(),
             anonymous_classes: Vec::new(),
+            class_enum_captures: Vec::new(),
             class_receivers: Vec::new(),
             object_method_receivers: Vec::new(),
             declared_function_receivers: Vec::new(),
@@ -2190,9 +2215,11 @@ impl<'a> Checker<'a> {
             switch_exits: Vec::new(),
             flow_floor: 0,
             has_property_flow: false,
-            reachable: true,
+            reachable: Reach::Live,
             in_fn_body: false,
             direct_self_call: NONE,
+            immediate_callee: NONE,
+            in_signature_type: false,
             resolving_fns: Vec::new(),
             callable_cache: Vec::new(),
             callable_depth: 0,
@@ -2253,7 +2280,7 @@ impl<'a> Checker<'a> {
         }
         let previous = self.flow_heads[symbol];
         self.flow_heads[key.symbol as usize] = self.flow_facts.len() as u32;
-        self.flow_facts.push(FlowFact { key, ty, previous, assignment });
+        self.flow_facts.push(FlowFact { key, ty, previous, assignment, loop_exit: false });
         self.has_property_flow |= key.property != NONE;
     }
 
@@ -2526,6 +2553,25 @@ impl<'a> Checker<'a> {
         let value = unwrap_parens(self.ast, value);
         let kind = self.ast.node(value).kind;
         let typeof_test = left.kind == NODE_TYPEOF_EXPRESSION;
+        if self.bound.has_enums && !loose && left.kind == Kind::Identifier as u16 && kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            let receiver = self.ast.node(value).first_child;
+            let symbol = self.enum_receiver(receiver)?;
+            let key = self.flow_key(expr)?;
+            let declared = self.sym_types[key.symbol as usize];
+            // Refine an existing member or loop assignment. Starting new
+            // flow for unconstrained parameters changes closure and loop entry.
+            if self.flow_fact_index(key, 0) != NONE
+                && self.type_sym_types[symbol as usize] == declared && self.numeric_enum(declared)
+            {
+                let name = self.node_bytes(self.ast.node(receiver).next_sibling);
+                let member = self.bound.lookup_export(self.bytes, symbol, name)?;
+                let target = self.type_sym_types[member as usize];
+                self.enum_member_type(target)?;
+                let ty = self.variable_flow_value(key.symbol, declared, left.data).ok()?;
+                let (yes, no) = self.partition_guard(ty, target, false, false);
+                return Some(Ok(Guard::new(key, yes, no, false)));
+            }
+        }
         let target = if typeof_test && is_string_literal_expression(kind) {
             match self.literal_text(value).ok()?.as_ref() {
                 b"string" => TY_STRING,
@@ -2818,7 +2864,7 @@ impl<'a> Checker<'a> {
         let mut members = left.members_for(and);
         if let Some(property) = member {
             let ty = if and { property.when_true } else { property.when_false };
-            self.guard_members.push(FlowFact { key: property.key, ty, previous: members, assignment: false });
+            self.guard_members.push(FlowFact { key: property.key, ty, previous: members, assignment: false, loop_exit: false });
             members = (self.guard_members.len() - 1) as u32;
         } else if let Some(other) = right.filter(|g| g.members_for(and) != NONE) {
             if members != NONE {
@@ -3370,6 +3416,12 @@ impl<'a> Checker<'a> {
             }
         }
         None
+    }
+
+    fn numeric_enum(&self, ty: u32) -> bool {
+        let Some((start, _)) = self.union_range(ty) else { return false; };
+        let Some(member) = self.enum_member_type(self.type_list[start]) else { return false; };
+        self.type_sym_types[member.type_sym_id as usize] == ty && self.operator_family(ty) == TY_NUMBER
     }
 
     fn has_enum_member(&self, ty: u32) -> bool {
@@ -8450,6 +8502,18 @@ impl<'a> Checker<'a> {
     fn resolve_signature_type(
         &mut self, first: u32, optional: u32, method: bool, constructor: bool,
     ) -> Result<u32, CheckError> {
+        // A type-level signature has no execution point. Its type queries
+        // use declared types even when the surrounding statement narrows them.
+        let previous = self.in_signature_type;
+        self.in_signature_type = true;
+        let result = self.resolve_signature_parts(first, optional, method, constructor);
+        self.in_signature_type = previous;
+        result
+    }
+
+    fn resolve_signature_parts(
+        &mut self, first: u32, optional: u32, method: bool, constructor: bool,
+    ) -> Result<u32, CheckError> {
         let names_start = self.method_params.len();
         let scratch = self.callable_scratch.len();
         let mut cur = first;
@@ -10422,14 +10486,17 @@ impl<'a> Checker<'a> {
             let scope = self.current_scope;
             let flow = self.flow_floor;
             let read_ahead = self.binding_read_ahead;
+            let reachable = self.reachable;
             self.current_scope = self.bound.binding_groups[group].scope;
             self.flow_floor = self.flow_facts.len();
+            self.reachable = Reach::Live;
             self.binding_read_ahead = true;
             self.binding_inference_depth += 1;
             self.check_binding_declaration(group)?;
             self.binding_inference_depth -= 1;
             self.rewind_flow(self.flow_floor);
             self.flow_floor = flow;
+            self.reachable = reachable;
             self.current_scope = scope;
             self.binding_read_ahead = read_ahead;
             return Ok(self.sym_types[sym_id as usize]);
@@ -10464,12 +10531,15 @@ impl<'a> Checker<'a> {
         let save_scope = self.current_scope;
         let save_in_fn = self.in_fn_body;
         let save_flow_floor = self.flow_floor;
+        let reachable = self.reachable;
         self.current_scope = scope;
         self.in_fn_body = self.current_scope != 0;
         self.flow_floor = self.flow_facts.len();
+        self.reachable = Reach::Live;
         let init_ty = self.check_inferred_initializer(init_id, name_pos, sym_id, false)?;
         self.rewind_flow(self.flow_floor);
         self.flow_floor = save_flow_floor;
+        self.reachable = reachable;
         self.current_scope = save_scope;
         self.in_fn_body = save_in_fn;
         let resolved = if init_ty == TY_RESOLVING {
@@ -10649,12 +10719,19 @@ impl<'a> Checker<'a> {
             // After TS2454, TypeScript uses the declared type for the rest of the expression.
             return Ok(declared);
         }
-        let key = FlowKey::root(sym_id);
         let fallback = if !for_call && (ext & EXT_UNINIT) != 0 && (ext & EXT_NO_TYPE_ANN) != 0 {
             TY_UNDEFINED
         } else {
             declared
         };
+        self.variable_flow_value(sym_id, fallback, pos)
+    }
+
+    fn variable_flow_value(&self, sym_id: u32, fallback: u32, pos: u32) -> Result<u32, CheckError> {
+        if self.reachable == Reach::Dead && self.numeric_enum(fallback) {
+            return Ok(fallback);
+        }
+        let key = FlowKey::root(sym_id);
         let value = self.flow_type(key, fallback);
         if self.callable_depth != 0 && value == fallback && self.flow_floor != 0 {
             let prior = self.flow_fact_index_before(key, 0, self.flow_floor);
@@ -10662,7 +10739,14 @@ impl<'a> Checker<'a> {
                 let captured = self.flow_facts[prior as usize].ty;
                 let owner = self.bound.symbols[sym_id as usize].scope_id;
                 if captured != fallback && !self.is_same_function_scope(self.current_scope, owner) {
-                    if ext & EXT_IS_CONST == 0 {
+                    if self.sym_flags_ext[sym_id as usize] & EXT_IS_CONST == 0 {
+                        // A local let can retain its member after the last write.
+                        // A deferred read of a global uses the declared enum.
+                        if self.bound.symbols[sym_id as usize].flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
+                            && self.numeric_enum(fallback)
+                        {
+                            return Ok(if self.enum_capture_widens(sym_id, pos) { fallback } else { captured });
+                        }
                         return Err(CheckError { pos, reason: "flow narrowing of a mutable captured variable" });
                     }
                     return Ok(captured);
@@ -10883,6 +10967,7 @@ impl<'a> Checker<'a> {
         let floor = self.flow_floor;
         let enclosing_default_fn = self.default_fn;
         let enclosing_default_param = self.default_param;
+        let reachable = self.reachable;
         self.current_scope = self.functions[fn_id].scope_id;
         self.flow_floor = self.flow_facts.len();
         self.default_fn = fn_id as u32;
@@ -10890,12 +10975,14 @@ impl<'a> Checker<'a> {
         self.functions[fn_id].default_state = PARAM_DEFAULT_CHECKING;
         let mut i = start;
         while i < end {
+            self.reachable = Reach::Live;
             self.check_one_parameter_initializer(i)?;
             i += 1;
         }
         self.functions[fn_id].default_state = PARAM_DEFAULT_READY;
         self.rewind_flow(self.flow_floor);
         self.flow_floor = floor;
+        self.reachable = reachable;
         self.current_scope = scope;
         self.default_fn = enclosing_default_fn;
         self.default_param = enclosing_default_param;
@@ -11222,6 +11309,14 @@ impl<'a> Checker<'a> {
         false
     }
 
+    fn check_immediate_callee(&mut self, callee: u32, context: u32) -> Result<u32, CheckError> {
+        let previous = self.immediate_callee;
+        self.immediate_callee = callee;
+        let result = self.check_callable_expression(callee, context);
+        self.immediate_callee = previous;
+        result
+    }
+
     fn check_immediately_invoked_expression(
         &mut self, callee: u32, mut argument: u32, type_arguments: u32, pos: u32,
     ) -> Result<Option<u32>, CheckError> {
@@ -11261,7 +11356,7 @@ impl<'a> Checker<'a> {
             argument = self.ast.node(argument).next_sibling;
         }
         let context = self.finish_callable(start, 0, TY_UNRESOLVED);
-        let callable = self.check_callable_expression(callee, context)?;
+        let callable = self.check_immediate_callee(callee, context)?;
         if supplied != count {
             self.error_at(if excess == NONE { pos } else { excess }, DIAG_WRONG_ARG_COUNT);
         }
@@ -11334,6 +11429,8 @@ impl<'a> Checker<'a> {
                 return Ok(result);
             }
         }
+        let before_callee = self.flow_facts.len();
+        let reaches_callee = self.reachable;
         let (callee_pos, callee_ty, fn_id) = if callee_node.kind == Kind::NullKeyword as u16
             && !self.opts.strict_null_checks
         {
@@ -11417,6 +11514,8 @@ impl<'a> Checker<'a> {
         {
             let ty = if callee_node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
                 self.check_element_access_mode(inner_callee_id, AccessMode::Read, Some(&mut receiver_ty))?
+            } else if !asserted && is_callable_expression(callee_node.kind) {
+                self.check_immediate_callee(inner_callee_id, TY_UNRESOLVED)?
             } else {
                 self.check_expr(inner_callee_id)?
             };
@@ -11443,6 +11542,18 @@ impl<'a> Checker<'a> {
             (callee_ty, fn_id)
         };
         self.require_reduced_conditional(callee_ty, outer_callee_pos)?;
+        // We check the annotated body first. Its writes and any exit
+        // take effect only after argument evaluation.
+        let typed_immediate = first_arg != NONE && !asserted && is_callable_expression(callee_node.kind);
+        let after_callee = self.reachable;
+        if typed_immediate {
+            self.reachable = reaches_callee;
+        }
+        let mut pending = Vec::new();
+        if typed_immediate && self.flow_facts.len() > before_callee {
+            pending.extend_from_slice(&self.flow_facts[before_callee..]);
+            self.rewind_flow(before_callee);
+        }
         let result = if fn_id != NONE {
             let fid = fn_id as usize;
             if self.functions[fid].default_state != 0 {
@@ -11594,6 +11705,17 @@ impl<'a> Checker<'a> {
             }
         };
         self.direct_self_call = save_direct_self;
+        // An argument write could invalidate the already checked body.
+        if typed_immediate && self.flow_facts[before_callee..].iter().any(|fact| fact.assignment && fact.key.property == NONE
+                && self.sym_types.get(fact.key.symbol as usize).is_some_and(|&ty| self.numeric_enum(ty))
+                && self.references_symbol(inner_callee_id, self.current_scope, fact.key.symbol, None))
+        {
+            return Err(CheckError { pos: outer_callee_pos, reason: "immediate enum write with typed arguments" });
+        }
+        self.reachable = self.reachable.min(after_callee);
+        for fact in pending {
+            self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+        }
         self.require_reduced_conditional(result, outer_callee_pos)
     }
 
@@ -16268,6 +16390,20 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // A mutable variable initialized with E.Member can hold the full
+        // numeric enum, but begins with the initializer's member type.
+        if let Some(member) = self.enum_member_type(ty) {
+            let access = self.ast.node(unwrap_parens(self.ast, id));
+            let declared = self.type_sym_types[member.type_sym_id as usize];
+            if in_order && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST == 0
+                && access.kind == NODE_PROPERTY_ACCESS_EXPRESSION
+                && self.enum_receiver(access.first_child) == Some(member.type_sym_id)
+                && self.union_range(declared).is_some() && self.operator_family(declared) == TY_NUMBER
+            {
+                self.record_flow(FlowKey::root(symbol), ty);
+                return Ok(declared);
+            }
+        }
         let ty = self.inferred_unique_symbol(id, symbol, ty);
         if self.opts.strict_null_checks || !self.needs_widening(ty) {
             return Ok(ty);
@@ -16709,15 +16845,15 @@ impl<'a> Checker<'a> {
         let joins_start = self.flow_joins.len();
         let guard = self.condition_guard(cond)?;
         let was_reachable = self.reachable;
-        self.reachable = was_reachable && cond_kind != Kind::FalseKeyword as u16;
+        self.reachable = was_reachable.when(cond_kind != Kind::FalseKeyword as u16);
         self.apply_condition_guard(cond, guard, true);
         let yes = check_branch(self, then)?;
         let then_reaches = self.reachable;
-        if then_reaches {
+        if then_reaches == Reach::Live {
             self.save_branch_facts(start);
         }
         self.rewind_flow(start);
-        self.reachable = was_reachable && cond_kind != Kind::TrueKeyword as u16;
+        self.reachable = was_reachable.when(cond_kind != Kind::TrueKeyword as u16);
         self.apply_guard(guard, false);
         let no = check_branch(self, otherwise)?;
         self.join_branch_facts(cond, start, joins_start, then_reaches);
@@ -16802,15 +16938,15 @@ impl<'a> Checker<'a> {
         let joins_start = self.flow_joins.len();
         let guard = self.condition_guard(cond)?;
         let was_reachable = self.reachable;
-        self.reachable = was_reachable && cond_kind != Kind::FalseKeyword as u16;
+        self.reachable = was_reachable.when(cond_kind != Kind::FalseKeyword as u16);
         self.apply_condition_guard(cond, guard, true);
         self.check_statement(then)?;
         let then_reaches = self.reachable;
-        if then_reaches {
+        if then_reaches == Reach::Live {
             self.save_branch_facts(start);
         }
         self.rewind_flow(start);
-        self.reachable = was_reachable && cond_kind != Kind::TrueKeyword as u16;
+        self.reachable = was_reachable.when(cond_kind != Kind::TrueKeyword as u16);
         self.apply_guard(guard, false);
         if otherwise != NONE {
             self.check_statement(otherwise)?;
@@ -16828,10 +16964,10 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn join_branch_facts(&mut self, cond: u32, start: usize, joins_start: usize, then_reaches: bool) {
+    fn join_branch_facts(&mut self, cond: u32, start: usize, joins_start: usize, then_reaches: Reach) {
         let else_reaches = self.reachable;
-        if then_reaches {
-            if else_reaches {
+        if then_reaches == Reach::Live {
+            if else_reaches == Reach::Live {
                 let join_end = self.flow_joins.len();
                 let pos = self.ast.first_token_start(cond);
                 let mut i = joins_start;
@@ -16878,11 +17014,11 @@ impl<'a> Checker<'a> {
                 self.record_flow_fact(fact.key, fact.ty, fact.assignment);
                 i += 1;
             }
-        } else if !else_reaches {
+        } else if else_reaches != Reach::Live {
             self.rewind_flow(start);
         }
         self.flow_joins.truncate(joins_start);
-        self.reachable = then_reaches || else_reaches;
+        self.reachable = then_reaches.max(else_reaches);
     }
 
     fn join_narrowed_intersections(&mut self, a: u32, b: u32) -> u32 {
@@ -16915,7 +17051,7 @@ impl<'a> Checker<'a> {
         let reachable = self.reachable;
         self.current_scope = self.node_scope[id as usize];
         self.flow_floor = self.flow_facts.len();
-        self.reachable = true;
+        self.reachable = Reach::Live;
         let body = self.ast.node(declaration_head(self.ast, id)).next_sibling;
         let body_node = self.ast.node(body);
         if body_node.kind == NODE_MODULE_BLOCK {
@@ -17026,20 +17162,24 @@ impl<'a> Checker<'a> {
     }
 
     fn save_switch_exit(&mut self, pos: u32) {
-        if !self.reachable {
-            return;
-        }
         let frame_index = self.switch_frames.len() - 1;
         let frame = self.switch_frames[frame_index];
         let mut exits = core::mem::take(&mut self.switch_exits);
-        self.merge_control_exit(&mut exits, frame.exit_start, frame.flow_start, frame.has_exit, pos);
+        let exit = self.merge_control_exit(&mut exits, frame.exit_start, frame.flow_start, frame.exit, pos);
         self.switch_exits = exits;
-        self.switch_frames[frame_index].has_exit = true;
+        self.switch_frames[frame_index].exit = exit;
     }
 
+    // Keep facts from exhausted paths only until a live exit reaches the same target.
     fn merge_control_exit(
-        &mut self, exits: &mut Vec<FlowFact>, exit_start: usize, flow_start: usize, has_exit: bool, pos: u32,
-    ) {
+        &mut self, exits: &mut Vec<FlowFact>, exit_start: usize, flow_start: usize, prior: Reach, pos: u32,
+    ) -> Reach {
+        if self.reachable == Reach::Dead || self.reachable < prior {
+            return prior;
+        }
+        if self.reachable > prior {
+            exits.truncate(exit_start);
+        }
         let previous_end = exits.len();
         for i in exit_start..previous_end {
             let previous = exits[i];
@@ -17070,12 +17210,13 @@ impl<'a> Checker<'a> {
             {
                 continue;
             }
-            if has_exit {
+            if prior == self.reachable {
                 let Some(incoming) = self.guard_value_type_before(fact.key, pos, flow_start) else { continue; };
                 fact.ty = self.union_of(fact.ty, incoming);
             }
             exits.push(fact);
         }
+        self.reachable
     }
 
     fn check_switch_statement(&mut self, id: u32) -> Result<(), CheckError> {
@@ -17145,7 +17286,7 @@ impl<'a> Checker<'a> {
             exit_start: exits,
             clause_start: 0,
             clause_end: 0,
-            has_exit: false,
+            exit: Reach::Dead,
         });
         let mut fallthrough = false;
         for (index, &(clause, taken)) in clauses.iter().enumerate() {
@@ -17160,12 +17301,12 @@ impl<'a> Checker<'a> {
                 self.save_branch_facts(start);
             }
             self.rewind_flow(start);
-            self.reachable = saved_reachable && narrowed != TY_NEVER;
+            self.reachable = saved_reachable.for_case(narrowed);
             if let Some(key) = key {
                 self.record_flow(key, narrowed);
             }
             if fallthrough {
-                self.join_branch_facts(value, start, join_start, true);
+                self.join_branch_facts(value, start, join_start, Reach::Live);
             }
             while statement != NONE {
                 self.check_statement(statement)?;
@@ -17174,11 +17315,11 @@ impl<'a> Checker<'a> {
             if index + 1 == clauses.len() {
                 self.save_switch_exit(clause_node.data);
             }
-            fallthrough = self.reachable;
+            fallthrough = self.reachable == Reach::Live;
         }
         self.rewind_flow(start);
-        if !has_default && saved_reachable && unmatched != TY_NEVER {
-            self.reachable = true;
+        if !has_default && saved_reachable != Reach::Dead {
+            self.reachable = saved_reachable.for_case(unmatched);
             if let Some(key) = key {
                 self.record_flow(key, unmatched);
             }
@@ -17191,7 +17332,7 @@ impl<'a> Checker<'a> {
             self.record_flow_fact(fact.key, fact.ty, fact.assignment);
         }
         self.switch_exits.truncate(exits);
-        self.reachable = frame.has_exit;
+        self.reachable = frame.exit;
         self.current_scope = scope;
         Ok(())
     }
@@ -17201,45 +17342,51 @@ impl<'a> Checker<'a> {
     }
 
     fn save_loop_exit(&mut self, index: usize, pos: u32) {
-        if !self.reachable {
-            return;
-        }
         let frame = &mut self.loop_frames[index];
         if matches!(self.ast.node(frame.id).kind, NODE_WHILE_STATEMENT | NODE_FOR_STATEMENT) {
             let entry = frame.entry;
             let prior = frame.breaks;
             let mut exits = core::mem::take(&mut frame.exits);
-            self.merge_control_exit(&mut exits, 0, entry, prior, pos);
+            let exit = self.merge_control_exit(&mut exits, 0, entry, prior, pos);
             self.loop_frames[index].exits = exits;
+            self.loop_frames[index].breaks = exit;
+        } else {
+            frame.breaks = frame.breaks.max(self.reachable);
         }
-        self.loop_frames[index].breaks = true;
     }
 
     // A numeric enum used only as an assignment target cannot expose a
     // stale member type on the next iteration. Bitwise updates read only
     // the numeric operand type. Reject other reads, including in closures.
     fn write_only_loop_enum(&self, frame: &LoopFrame, symbol: u32) -> bool {
-        let condition = self.ast.node(frame.id).first_child;
-        let ty = self.sym_types[symbol as usize];
-        let Some((start, _)) = self.union_range(ty) else { return false; };
-        let Some(member) = self.enum_member_type(self.type_list[start]) else { return false; };
-        if self.ast.node(condition).kind != Kind::TrueKeyword as u16 || !self.label_frames.is_empty()
-            || self.type_sym_types[member.type_sym_id as usize] != ty || self.operator_family(ty) != TY_NUMBER
-        {
+        let loop_node = self.ast.node(frame.id);
+        let Some((list, body)) = loop_parts(self.ast, frame.id) else { return false; };
+        let for_of = loop_node.kind == NODE_FOR_OF_STATEMENT;
+        // A for-of can exit after any iteration. Only accept a direct
+        // bitwise update, without conditional writes or early exits.
+        let update = if for_of && list != NONE {
+            let Some(expr) = self.single_loop_binary(body) else { return false; };
+            expr
+        } else if loop_node.kind == NODE_WHILE_STATEMENT && self.ast.node(loop_node.first_child).kind == Kind::TrueKeyword as u16 {
+            NONE
+        } else {
+            return false;
+        };
+        if !self.label_frames.is_empty() || !self.numeric_enum(self.sym_types[symbol as usize]) {
             return false;
         }
         let sym = &self.bound.symbols[symbol as usize];
         let name = &self.bytes[sym.name_start as usize..sym.name_end as usize];
-        let mut pending = vec![self.ast.node(condition).next_sibling];
+        let mut pending = vec![body];
         while let Some(node) = pending.pop() {
             let n = self.ast.node(node);
             if n.kind == Kind::Identifier as u16 && self.node_bytes(node) == name {
                 return false;
             }
             let mut child = n.first_child;
-            if n.kind == NODE_BINARY_EXPRESSION && self.ast.node(child).kind == Kind::Identifier as u16 {
+            if (!for_of || node == update) && n.kind == NODE_BINARY_EXPRESSION && self.ast.node(child).kind == Kind::Identifier as u16 {
                 let op = self.ast.node(self.ast.node(child).next_sibling);
-                if matches!(op.kind, k if k == Kind::EqualsToken as u16 || k == Kind::BarEqualsToken as u16
+                if matches!(op.kind, k if (!for_of && k == Kind::EqualsToken as u16) || k == Kind::BarEqualsToken as u16
                     || k == Kind::CaretEqualsToken as u16 || k == Kind::AmpersandEqualsToken as u16)
                 {
                     child = op.next_sibling;
@@ -17281,7 +17428,7 @@ impl<'a> Checker<'a> {
             {
                 let frame = &self.loop_frames[i];
                 let known = frame.write_only_enums.contains(&key.symbol);
-                if !is_while || key.property != NONE || !before.is_some_and(|ty| self.operator_family(ty) == TY_NUMBER)
+                if key.property != NONE || !before.is_some_and(|ty| self.operator_family(ty) == TY_NUMBER)
                     || !known && !self.write_only_loop_enum(frame, key.symbol)
                 {
                     return Err(CheckError { pos, reason: "loop assignment changes entry flow type" });
@@ -17495,10 +17642,7 @@ impl<'a> Checker<'a> {
         Ok(rhs_flow)
     }
 
-    // A single assignment has one back edge. Its target can refer to a
-    // different object at the next condition test, even when the object
-    // type stays the same. Drop the old instance's property narrowings.
-    fn widen_loop_object(&mut self, body: u32) -> Option<u32> {
+    fn single_loop_binary(&self, body: u32) -> Option<u32> {
         let mut stmt = self.ast.node(body);
         if stmt.kind == NODE_BLOCK {
             if stmt.first_child == NONE { return None; }
@@ -17506,8 +17650,15 @@ impl<'a> Checker<'a> {
             if stmt.next_sibling != NONE { return None; }
         }
         if stmt.kind != NODE_EXPRESSION_STATEMENT { return None; }
-        let assignment = self.ast.node(unwrap_parens(self.ast, stmt.first_child));
-        if assignment.kind != NODE_BINARY_EXPRESSION { return None; }
+        let id = unwrap_parens(self.ast, stmt.first_child);
+        (self.ast.node(id).kind == NODE_BINARY_EXPRESSION).then_some(id)
+    }
+
+    // A single assignment has one back edge. Its target can refer to a
+    // different object at the next condition test, even when the object
+    // type stays the same. Drop the old instance's property narrowings.
+    fn widen_loop_object(&mut self, body: u32) -> Option<u32> {
+        let assignment = self.ast.node(self.single_loop_binary(body)?);
         let lhs = self.ast.node(assignment.first_child);
         if lhs.kind != Kind::Identifier as u16 || self.ast.node(lhs.next_sibling).kind != Kind::EqualsToken as u16 {
             return None;
@@ -17568,9 +17719,9 @@ impl<'a> Checker<'a> {
             entry_pos: self.ast.first_token_start(entry_node),
             body_start: body_node.pos,
             body_end: body_node.end,
-            breaks: false,
+            breaks: Reach::Dead,
             exits: Vec::new(),
-            continues: false,
+            continues: Reach::Dead,
             write_only_enums: Vec::new(),
             widened_object,
         });
@@ -17580,17 +17731,17 @@ impl<'a> Checker<'a> {
             condition_kind = self.check_condition(condition)?;
             guard = self.condition_guard(condition)?;
             self.apply_condition_guard(condition, guard, true);
-            self.reachable = was_reachable && condition_kind != Kind::FalseKeyword as u16;
+            self.reachable = was_reachable.when(condition_kind != Kind::FalseKeyword as u16);
         }
         self.check_statement(body)?;
         let frame = self.loop_frames.last().unwrap();
-        if frame.breaks && !frame.write_only_enums.is_empty() {
+        if frame.breaks != Reach::Dead && !frame.write_only_enums.is_empty() {
             return Err(CheckError { pos: frame.entry_pos, reason: "loop break after changing entry flow" });
         }
-        let reaches_back_edge = self.reachable || frame.continues;
+        let back_edge = self.reachable.max(frame.continues);
         // Back edges preserve the header. Break exits were saved separately.
         self.rewind_flow(start);
-        self.reachable = reaches_back_edge;
+        self.reachable = back_edge;
         if increment != NONE {
             self.apply_condition_guard(condition, guard, true);
             self.check_expr(increment)?;
@@ -17603,24 +17754,42 @@ impl<'a> Checker<'a> {
         if iteration && list == NONE {
             // An existing target is assigned only if the iterator produces a
             // value. Join that write (and any property resets) with zero trips.
-            self.reachable = reaches_back_edge || frame.breaks;
-            self.join_branch_facts(id, after_initializer, self.flow_joins.len(), true);
+            self.reachable = back_edge.max(frame.breaks);
+            self.join_branch_facts(id, after_initializer, self.flow_joins.len(), was_reachable);
         } else {
             self.rewind_flow(after_initializer);
         }
-        // Even unreachable code after an infinite loop is type checked.
-        // It sees the declared enum, not the member assigned before entry.
+        // Check the completed loop so writes replayed from nested calls
+        // belong to the function containing the loop.
         for symbol in frame.write_only_enums {
-            self.record_flow(FlowKey::root(symbol), self.sym_types[symbol as usize]);
+            // After an exhaustive switch, widening and retaining the entry
+            // member can each give a false diagnostic on the zero-trip path.
+            if iteration && was_reachable == Reach::Exhausted {
+                return Err(CheckError { pos: frame.entry_pos, reason: "enum iteration after an exhaustive switch" });
+            }
+            let captured = !iteration && self.immediate_scope().is_some_and(|scope| {
+                !self.is_same_function_scope(self.bound.symbols[symbol as usize].scope_id, scope)
+            });
+            // A return can expose the previous iteration's value. With no
+            // return, the unreachable continuation sees the declared type.
+            if captured && (self.current_fn_saw_return || self.current_fn_saw_void_return) {
+                return Err(CheckError { pos: frame.entry_pos, reason: "immediate enum write in loop with return" });
+            }
+            self.record_flow_fact(FlowKey::root(symbol), self.sym_types[symbol as usize], iteration || captured);
+            if iteration {
+                self.flow_facts.last_mut().unwrap().loop_exit = true;
+            }
         }
-        let condition_exit = condition_kind != Kind::TrueKeyword as u16 && (!is_do || reaches_back_edge);
-        self.reachable = was_reachable && (iteration || condition_exit || frame.breaks);
-        if condition_exit && !frame.breaks {
+        // Only a do loop must reach the back edge before it can exit normally.
+        let normal = if is_do { back_edge } else { was_reachable };
+        let normal_exit = normal.when(iteration || condition_kind != Kind::TrueKeyword as u16);
+        self.reachable = was_reachable.min(normal_exit.max(frame.breaks));
+        if normal_exit > frame.breaks {
             self.apply_guard(guard, false);
-        } else if frame.breaks && matches!(node.kind, NODE_WHILE_STATEMENT | NODE_FOR_STATEMENT) {
-            if condition_exit {
+        } else if frame.breaks != Reach::Dead && matches!(node.kind, NODE_WHILE_STATEMENT | NODE_FOR_STATEMENT) {
+            if normal_exit == frame.breaks {
                 self.apply_guard(guard, false);
-                self.merge_control_exit(&mut frame.exits, 0, start, true, node.end);
+                self.merge_control_exit(&mut frame.exits, 0, start, frame.breaks, node.end);
                 self.rewind_flow(start);
             }
             for fact in frame.exits {
@@ -17672,12 +17841,16 @@ impl<'a> Checker<'a> {
                 });
             }
             self.check_return_statement(stmt_id)?;
-            self.reachable = false;
+            // A return can discard this path before the final body join.
+            if self.has_immediate_enum_writes(self.flow_floor) {
+                return Err(CheckError { pos: sn.data, reason: "immediate enum write before return" });
+            }
+            self.reachable = Reach::Dead;
             return Ok(());
         }
         if kind == NODE_THROW_STATEMENT {
             self.check_expr(sn.first_child)?;
-            self.reachable = false;
+            self.reachable = Reach::Dead;
             return Ok(());
         }
         if kind == NODE_TRY_STATEMENT {
@@ -17704,21 +17877,22 @@ impl<'a> Checker<'a> {
             if !self.active_loop() {
                 return Err(CheckError { pos: sn.data, reason: "continue outside loop" });
             }
-            self.loop_frames.last_mut().unwrap().continues |= self.reachable;
-            self.reachable = false;
+            let frame = self.loop_frames.last_mut().unwrap();
+            frame.continues = frame.continues.max(self.reachable);
+            self.reachable = Reach::Dead;
             return Ok(());
         }
         if kind == NODE_BREAK_STATEMENT {
             if self.active_loop() && self.loop_frames.last().unwrap().switch_depth == self.switch_frames.len() {
                 self.save_loop_exit(self.loop_frames.len() - 1, sn.data);
-                self.reachable = false;
+                self.reachable = Reach::Dead;
                 return Ok(());
             }
             if self.switch_frames.last().map(|frame| frame.fn_id) != Some(self.current_fn_id) {
                 return Err(CheckError { pos: sn.data, reason: "break outside switch" });
             }
             self.save_switch_exit(sn.data);
-            self.reachable = false;
+            self.reachable = Reach::Dead;
             return Ok(());
         }
         if kind == NODE_BLOCK && !self.opts.reject_extended_syntax {
@@ -17775,15 +17949,47 @@ impl<'a> Checker<'a> {
         None
     }
 
-    // Predicate inference must see writes even in a class method that will
-    // be checked later. Resolve each target in its own scope so that a
-    // shadowing parameter does not invalidate the outer predicate.
-    fn callback_writes_parameter(&self, function: &FnInfo, symbol: u32) -> bool {
-        let mut pending = vec![(function.body_id, function.scope_id)];
-        while let Some((id, parent)) = pending.pop() {
+    fn enum_capture_widens(&self, symbol: u32, pos: u32) -> bool {
+        let owner = self.bound.symbols[symbol as usize].scope_id;
+        // A hoisted declaration can be called before the last assignment.
+        let mut current = self.current_scope;
+        while current != NONE && current != owner {
+            let scope = &self.bound.scopes[current as usize];
+            if scope.kind == NODE_FUNCTION_DECLARATION {
+                return true;
+            }
+            current = scope.parent;
+        }
+        let scope = &self.bound.scopes[owner as usize];
+        scope.kind == parser::NODE_SOURCE_FILE || self.references_symbol(scope.node_id, owner, symbol, Some(pos))
+    }
+
+    // Resolve nested names in their own scopes. A cutoff restricts the
+    // search to writes that can take effect after that position.
+    fn references_symbol(&self, body: u32, scope: u32, symbol: u32, writes_after: Option<u32>) -> bool {
+        let mut pending = vec![(body, scope, writes_after.unwrap_or(0))];
+        while let Some((id, parent, after)) = pending.pop() {
             let node = self.ast.node(id);
             let local = self.node_scope[id as usize];
             let scope = if local == NONE { parent } else { local };
+            if writes_after.is_none() && node.kind == Kind::Identifier as u16
+                && self.bound.resolve(self.bytes, scope, self.node_bytes(id)) == Some(symbol)
+            {
+                return true;
+            }
+            // Nested functions can write later regardless of source position.
+            // Declarations, expression statements and control statements
+            // extend a write to their end. Return expressions do not.
+            let after = if after != 0 && id != body && (is_callable_scope(node.kind)
+                || is_callable_expression(node.kind) || node.end > after && matches!(node.kind,
+                    NODE_EXPRESSION_STATEMENT | NODE_VARIABLE_STATEMENT
+                    | NODE_IF_STATEMENT | NODE_SWITCH_STATEMENT | NODE_TRY_STATEMENT | NODE_WHILE_STATEMENT
+                    | NODE_DO_STATEMENT | NODE_FOR_STATEMENT | NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT))
+            {
+                0
+            } else {
+                after
+            };
             let writes = match node.kind {
                 NODE_BINARY_EXPRESSION => {
                     let op = self.ast.node(self.ast.node(node.first_child).next_sibling).kind;
@@ -17793,14 +17999,14 @@ impl<'a> Checker<'a> {
                 NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT => true,
                 _ => false,
             };
-            if writes {
-                let targets_parameter = |target| {
+            if writes && node.end > after {
+                let targets_symbol = |target| {
                     let target = unwrap_non_null(self.ast, target);
                     self.ast.node(target).kind == Kind::Identifier as u16
                         && self.bound.resolve(self.bytes, scope, self.node_bytes(target)) == Some(symbol)
                 };
                 let lhs = unwrap_parens(self.ast, node.first_child);
-                if targets_parameter(lhs) {
+                if targets_symbol(lhs) {
                     return true;
                 }
                 if self.ast.node(lhs).kind == NODE_OBJECT_LITERAL_EXPRESSION {
@@ -17812,7 +18018,7 @@ impl<'a> Checker<'a> {
                             NODE_PROPERTY_ASSIGNMENT => self.ast.node(entry.first_child).next_sibling,
                             _ => return true,
                         };
-                        if targets_parameter(target) {
+                        if targets_symbol(target) {
                             return true;
                         }
                         member = entry.next_sibling;
@@ -17821,7 +18027,7 @@ impl<'a> Checker<'a> {
             }
             let mut child = node.first_child;
             while child != NONE {
-                pending.push((child, scope));
+                pending.push((child, scope, after));
                 child = self.ast.node(child).next_sibling;
             }
         }
@@ -17872,12 +18078,34 @@ impl<'a> Checker<'a> {
         self.rewind_flow(checkpoint);
         let narrowed = narrowed?.ok()?;
         let other = if negated { narrowed.when_true } else { narrowed.when_false };
-        if other != TY_NEVER || self.ast.node(self.functions[fn_id].body_id).kind == NODE_BLOCK
-            && self.callback_writes_parameter(&self.functions[fn_id], param.sym_id)
+        let f = &self.functions[fn_id];
+        if other != TY_NEVER || self.ast.node(f.body_id).kind == NODE_BLOCK
+            && self.references_symbol(f.body_id, f.scope_id, param.sym_id, Some(0))
         {
             return None;
         }
         Some(TypePredicate { parameter: index as u32, asserted })
+    }
+
+    fn immediate_scope(&self) -> Option<u32> {
+        if self.immediate_callee == NONE {
+            return None;
+        }
+        let f = self.functions.get(self.current_fn_id as usize)?;
+        (f.node_id == self.immediate_callee).then_some(f.scope_id)
+    }
+
+    fn has_immediate_enum_writes(&self, start: usize) -> bool {
+        self.immediate_scope().is_some_and(|scope| {
+            self.flow_facts[start..].iter().any(|fact| self.outer_enum_write(*fact, scope))
+        })
+    }
+
+    fn outer_enum_write(&self, fact: FlowFact, scope: u32) -> bool {
+        let symbol = fact.key.symbol as usize;
+        fact.assignment && fact.key.property == NONE
+            && self.sym_types.get(symbol).is_some_and(|&ty| self.numeric_enum(ty))
+            && !self.is_same_function_scope(self.bound.symbols[symbol].scope_id, scope)
     }
 
     fn check_function(&mut self, fn_id: usize) -> Result<(), CheckError> {
@@ -17939,6 +18167,7 @@ impl<'a> Checker<'a> {
         let save_saw_ret = self.current_fn_saw_return;
         let save_predicate = self.current_fn_predicate.take();
         let save_saw_void = self.current_fn_saw_void_return;
+        let save_signature = self.in_signature_type;
         let save_in_fn = self.in_fn_body;
         let save_flow_floor = self.flow_floor;
         let save_reachable = self.reachable;
@@ -17956,12 +18185,42 @@ impl<'a> Checker<'a> {
         self.current_fn_inferred_ret = TY_UNRESOLVED;
         self.current_fn_saw_return = false;
         self.current_fn_saw_void_return = false;
+        self.in_signature_type = false;
         self.in_fn_body = true;
         self.flow_floor = self.flow_facts.len();
-        self.reachable = true;
+        self.reachable = Reach::Live;
         self.default_fn = NONE;
         self.default_param = NONE;
         self.direct_self_call = NONE;
+
+        if !self.class_enum_captures.is_empty() && fn_scope != NONE {
+            let parent = self.bound.scopes[fn_scope as usize].parent;
+            // Constructors use the declared enum even when a method in
+            // the same class expression retains the captured member.
+            if parent != NONE && self.bound.scopes[parent as usize].kind == NODE_CLASS_EXPRESSION
+                && self.ast.node(self.functions[fn_id].node_id).kind != NODE_CONSTRUCTOR
+            {
+                for i in 0..self.class_enum_captures.len() {
+                    let (scope, key, ty) = self.class_enum_captures[i];
+                    if scope == parent {
+                        self.record_flow(key, ty);
+                    }
+                }
+            }
+        }
+        // A direct invocation runs at the call site. Carry the caller's
+        // active numeric enum facts across the function boundary.
+        let immediate = self.functions[fn_id].node_id == self.immediate_callee;
+        if immediate {
+            for i in save_flow_floor..self.flow_floor {
+                let fact = self.flow_facts[i];
+                if fact.key.property == NONE && self.sym_types.get(fact.key.symbol as usize).is_some_and(|&ty| self.numeric_enum(ty))
+                    && self.flow_heads[fact.key.symbol as usize] == i as u32
+                {
+                    self.record_flow(fact.key, fact.ty);
+                }
+            }
+        }
 
         if has_defaults {
             let start = self.functions[fn_id].param_start;
@@ -17998,13 +18257,13 @@ impl<'a> Checker<'a> {
             };
             self.current_fn_saw_return = true;
             self.current_fn_inferred_ret = value;
-            self.reachable = false;
+            self.reachable = Reach::Dead;
         }
 
         let saw_ret = self.current_fn_saw_return;
         let saw_void = self.current_fn_saw_void_return;
         let inferred_ty = self.current_fn_inferred_ret;
-        let falls_through = self.reachable;
+        let falls_through = self.reachable == Reach::Live;
 
         if is_inferred && inferred_ty == TY_BOOLEAN && !has_defaults && !falls_through && !saw_void
             && self.functions[fn_id].contextual_return == TY_BOOLEAN && is_callable_expression(self.ast.node(self.functions[fn_id].node_id).kind)
@@ -18016,19 +18275,45 @@ impl<'a> Checker<'a> {
             };
         }
         self.current_fn_predicate = save_predicate;
+        let mut writes = Vec::new();
+        // After a bare return, writes on a path ending in a throw cannot
+        // reach the caller. Expression bodies still deliver their writes.
+        if immediate && !(saw_void && !falls_through) {
+            for fact in &self.flow_facts[self.flow_floor..] {
+                if self.outer_enum_write(*fact, fn_scope) {
+                    if body_node.kind == NODE_BLOCK && saw_ret {
+                        return Err(CheckError { pos: body_node.data, reason: "immediate enum write with return" });
+                    }
+                    writes.push(*fact);
+                }
+            }
+        }
         self.rewind_flow(self.flow_floor);
         self.flow_floor = save_flow_floor;
-        self.reachable = save_reachable;
+        // An immediate call that throws or loops forever contributes
+        // no flow to a reachable branch of its caller.
+        self.reachable = if immediate && !saw_ret && !saw_void { save_reachable.min(self.reachable) } else { save_reachable };
         self.current_scope = save_scope;
         self.current_fn_id = save_fn_id;
         self.current_fn_ret_expected = save_expected;
         self.current_fn_inferred_ret = save_inferred;
         self.current_fn_saw_return = save_saw_ret;
         self.current_fn_saw_void_return = save_saw_void;
+        self.in_signature_type = save_signature;
         self.in_fn_body = save_in_fn;
         self.default_fn = saved_default_fn;
         self.default_param = saved_default_param;
         self.direct_self_call = saved_direct_self;
+        let start = self.flow_facts.len();
+        for fact in writes {
+            self.check_loop_write(fact.key, fact.ty, body_node.data)?;
+            self.record_assignment_flow(fact.key, fact.ty);
+        }
+        if saw_void && self.flow_facts.len() > start {
+            // All bare returns precede any outer writes. Include the
+            // unchanged caller state alongside the fallthrough path.
+            self.join_branch_facts(body_id, start, self.flow_joins.len(), save_reachable);
+        }
 
         if is_inferred {
             self.resolving_fns.pop();

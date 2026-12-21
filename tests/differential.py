@@ -94,6 +94,17 @@ def main():
                 "let b: boolean = false; try { b = true; } finally {} const v: true = b;",
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { const a: E.A = e; e |= E.B; }",
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { e |= E.B; break; }",
+                "declare enum E { A, B } declare const xs: E[]; let e = E.A; for (const x of xs) e |= e + x;",
+                "declare enum E { A, B } declare const xs: E[]; function f(k: E) { let e = E.A; "
+                "switch (k) { case E.A: return; case E.B: return; } for (const x of xs) e |= x; const a: E.A = e; }",
+                "declare enum E { A, B } function f() { let e = E.A; (() => { e |= E.B; return e; })(); return e === E.B; }",
+                "declare enum E { A, B } function f(c: boolean) { let e = E.A; (() => { if (c) { e = E.B; return; } })(); return e; }",
+                "declare enum E { A, B } function f(c: boolean) { let e = E.A; (() => { while (true) { if (c) return; e |= E.B; } })(); return e; }",
+                "declare enum E { A, B } function f(c: boolean) { let e = E.A; (() => { while (true) { if (c) return; (() => { e = E.B; })(); } })(); const x: E.A = e; }",
+                "declare enum E { A, B } function f(c: boolean) { let e = E.A; (() => { try { if (c) return; } finally { e = E.B; } })(); return e; }",
+                "declare enum E { A, B } let e = E.A; ((x: E) => { const y: E.B = e; })(e = E.B);",
+                "declare enum E { A, B, C } declare const xs: E[]; function f() { let e = E.B; for (const x of xs) e &= x; "
+                "if (e === E.C) {} if (e === E.A) { e &= E.B; type T = typeof e; const a: T = E.C; } }",
                 "declare function ready(): boolean; const one = 1; const value: false | 1 = ready() && one;",
                 "declare function ready(): boolean; declare const c: boolean; const k = c ? 1 : 2; const v: false | 1 | 2 = ready() && k;",
                 "declare function text(x: unknown): x is string; declare function next(): boolean; "
