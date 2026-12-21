@@ -3818,7 +3818,6 @@ impl<'a> Parser<'a> {
             }
             if self.token == Kind::ExclamationToken && !self.has_preceding_line_break() {
                 let start = self.token_start();
-                self.require_type_semantics(start, "non-null assertion");
                 self.next_token();
                 expr = self.alloc_node(NODE_NON_NULL_EXPRESSION, 0, pos, self.node_pos(), expr, start);
                 if self.error.is_some() {

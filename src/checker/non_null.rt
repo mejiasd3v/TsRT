@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+
+use super::*;
+
+pub(super) fn unwrap_non_null(ast: &Ast, mut id: u32) -> u32 {
+    while matches!(ast.node(id).kind, NODE_PARENTHESIZED_EXPRESSION | NODE_NON_NULL_EXPRESSION) {
+        id = ast.node(id).first_child;
+    }
+    id
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn non_null_type(&mut self, ty: u32, pos: u32) -> Result<u32, CheckError> {
+        if !self.opts.strict_null_checks {
+            return Ok(ty);
+        }
+        let ty = self.unwrap_no_infer(ty);
+        if is_nullish(ty) || ty == TY_VOID {
+            return Ok(TY_NEVER);
+        }
+        if ty == TY_UNKNOWN {
+            return Ok(self.alloc_struct_slot(STRUCT_OBJECT, NONE));
+        }
+        if self.is_type_parameter(ty) {
+            let non_null = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+            let bound = self.effective_constraint(ty);
+            if !matches!(bound, TY_ANY | TY_UNKNOWN | TY_ERROR) && self.is_assignable(non_null, bound) {
+                return Ok(ty);
+            }
+            let start = self.intersection_scratch.len();
+            self.push_intersection_part(ty);
+            self.push_intersection_part(non_null);
+            return self.finish_intersection(start, pos);
+        }
+        if let Some((start, end)) = self.union_range(ty) {
+            let scratch = self.union_scratch.len();
+            for index in start..end {
+                let arm = self.non_null_type(self.type_list[index], pos)?;
+                self.push_union_arm(arm);
+            }
+            return Ok(self.finish_union(scratch));
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn check_non_null_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
+        let operand = self.ast.node(id).first_child;
+        let inner = unwrap_parens(self.ast, operand);
+        let ty = if context == TY_UNRESOLVED {
+            self.check_expr(operand)?
+        } else if self.ast.node(inner).kind == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(context) {
+            self.contextual_tuple(inner, context, None)?
+        } else {
+            self.check_conditional_value(operand, context)?
+        };
+        self.non_null_type(ty, self.ast.node(id).data)
+    }
+}

@@ -45,6 +45,8 @@ mod exceptions;
 mod property_presence;
 mod labels;
 mod instance_of;
+mod non_null;
+use non_null::unwrap_non_null;
 use labels::LabelFrame;
 use deletion::{AccessChange, AccessMode};
 
@@ -69,7 +71,7 @@ use crate::binder::{
     SYMBOL_NAMESPACE, SYMBOL_TYPE, SYMBOL_TYPE_ALIAS, SYMBOL_TYPE_PARAMETER, SYMBOL_VALUE, SYMBOL_VALUE_MODULE,
 };
 use crate::parser::{
-    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BINDING_ELEMENT, NODE_BLOCK,
+    self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BINDING_ELEMENT, NODE_BLOCK, NODE_NON_NULL_EXPRESSION,
     NODE_BREAK_STATEMENT, NODE_CALL_EXPRESSION, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION, NODE_DEFAULT_CLAUSE,
     NODE_DEBUGGER_STATEMENT, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_ARRAY_SPREAD, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
@@ -2160,7 +2162,7 @@ impl<'a> Checker<'a> {
     }
 
     fn flow_key(&self, expr: u32) -> Option<FlowKey> {
-        let id = unwrap_parens(self.ast, expr);
+        let id = unwrap_non_null(self.ast, expr);
         let n = self.ast.node(id);
         if self.bound.has_namespaces()
             && (n.kind == NODE_PROPERTY_ACCESS_EXPRESSION || n.kind == NODE_ELEMENT_ACCESS_EXPRESSION)
@@ -2178,14 +2180,14 @@ impl<'a> Checker<'a> {
             }
         }
         let (base, property) = if n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            (unwrap_parens(self.ast, n.first_child), self.ast.node(n.first_child).next_sibling)
+            (unwrap_non_null(self.ast, n.first_child), self.ast.node(n.first_child).next_sibling)
         } else if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
             let index = self.literal_origin(self.ast.node(n.first_child).next_sibling);
             let key = self.ast.node(index);
             if !is_string_literal_expression(key.kind) || key.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
                 return None;
             }
-            (unwrap_parens(self.ast, n.first_child), index)
+            (unwrap_non_null(self.ast, n.first_child), index)
         } else {
             (id, NONE)
         };
@@ -2404,6 +2406,9 @@ impl<'a> Checker<'a> {
             let ty = self.guard_value_type(key, pos)?;
             let value_ty = self.intern_literal(value).ok()?;
             if key.property != NONE {
+                let access = self.ast.node(unwrap_non_null(self.ast, expr));
+                let receiver = self.ast.node(unwrap_parens(self.ast, access.first_child));
+                let asserts_receiver = receiver.kind == NODE_NON_NULL_EXPRESSION;
                 let base = FlowKey { symbol: key.symbol, property: NONE };
                 let root_ty = self.guard_value_type(base, pos)?;
                 if let Some((start, end)) = self.union_range(root_ty) {
@@ -2413,10 +2418,12 @@ impl<'a> Checker<'a> {
                     let mut i = start;
                     while i < end {
                         let arm = self.type_list[i];
-                        if let Some((prop, _)) = self.lookup_prop_on_type(arm, name, hash) {
-                            if self.types_overlap(prop, value_ty) {
-                                self.push_union_arm(arm);
-                            }
+                        if asserts_receiver && is_nullish(arm)
+                            || self.lookup_prop_on_type(arm, name, hash).is_some_and(|(prop, _)| {
+                                self.types_overlap(prop, value_ty)
+                            })
+                        {
+                            self.push_union_arm(arm);
                         }
                         i += 1;
                     }
@@ -2472,7 +2479,7 @@ impl<'a> Checker<'a> {
     }
 
     fn condition_guard(&mut self, id: u32) -> Result<Option<Guard>, CheckError> {
-        let node = unwrap_parens(self.ast, id);
+        let node = unwrap_non_null(self.ast, id);
         let n = *self.ast.node(node);
         if n.kind == NODE_PREFIX_UNARY_EXPRESSION && n.flags == Kind::ExclamationToken as u16 {
             return Ok(self.condition_guard(n.first_child)?.map(|g| Guard {
@@ -3047,7 +3054,7 @@ impl<'a> Checker<'a> {
     }
 
     fn literal_origin(&self, expr: u32) -> u32 {
-        let mut id = unwrap_parens(self.ast, expr);
+        let mut id = unwrap_non_null(self.ast, expr);
         if self.ast.node(id).kind == Kind::Identifier as u16 && self.current_scope != NONE {
             if let Some(sym) = self.bound.resolve(self.bytes, self.current_scope, self.node_bytes(id)) {
                 if (self.sym_flags_ext[sym as usize] & EXT_IS_CONST) != 0 {
@@ -3055,7 +3062,7 @@ impl<'a> Checker<'a> {
                     if self.ast.node(decl).kind == NODE_VARIABLE_DECLARATION {
                         let (_, ann, init) = split_var_decl(self.ast, decl);
                         if ann == NONE && init != NONE {
-                            id = unwrap_parens(self.ast, init);
+                            id = unwrap_non_null(self.ast, init);
                         }
                     }
                 }
@@ -9943,7 +9950,9 @@ impl<'a> Checker<'a> {
         let spread = self.trailing_call_spread(call_id, first_arg)?;
         let is_paren_callee = self.ast.node(callee_id).kind == NODE_PARENTHESIZED_EXPRESSION;
         let outer_callee_pos = self.ast.first_token_start(callee_id);
-        let inner_callee_id = unwrap_parens(self.ast, callee_id);
+        let callee_expression = unwrap_parens(self.ast, callee_id);
+        let inner_callee_id = unwrap_non_null(self.ast, callee_expression);
+        let asserted = inner_callee_id != callee_expression;
         let is_direct_self = !is_paren_callee && call_id != NONE && call_id == self.direct_self_call;
         let save_direct_self = self.direct_self_call;
         self.direct_self_call = NONE;
@@ -9980,6 +9989,7 @@ impl<'a> Checker<'a> {
                 (pos, TY_IS_ERROR, NONE)
             } else {
                 let obj_ty = self.check_property_access_mode(inner_callee_id, AccessMode::Read, Some(&mut receiver_ty))?;
+                let obj_ty = if asserted { self.non_null_type(obj_ty, outer_callee_pos)? } else { obj_ty };
                 let pos = if is_paren_callee {
                     outer_callee_pos
                 } else {
@@ -10007,6 +10017,7 @@ impl<'a> Checker<'a> {
             } else {
                 self.resolve_identifier(name_bytes, inner_pos, true)?
             };
+            let ty = if asserted { self.non_null_type(ty, outer_callee_pos)? } else { ty };
             if ty == TY_ERROR_CTOR {
                 return Err(CheckError {
                     pos: inner_pos,
@@ -10034,7 +10045,7 @@ impl<'a> Checker<'a> {
                 NONE
             };
             (pos, ty, fid)
-        } else if is_callable_expression(callee_node.kind) || matches!(callee_node.kind, NODE_ELEMENT_ACCESS_EXPRESSION | NODE_CALL_EXPRESSION
+        } else if asserted || is_callable_expression(callee_node.kind) || matches!(callee_node.kind, NODE_ELEMENT_ACCESS_EXPRESSION | NODE_CALL_EXPRESSION
             | NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION | NODE_CONDITIONAL_EXPRESSION | NODE_NEW_EXPRESSION)
         {
             let ty = if callee_node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
@@ -10042,6 +10053,7 @@ impl<'a> Checker<'a> {
             } else {
                 self.check_expr(inner_callee_id)?
             };
+            let ty = if asserted { self.non_null_type(ty, outer_callee_pos)? } else { ty };
             if ty != TY_ANY && ty != TY_ERROR && !self.has_callable_arm(ty) {
                 self.non_callable_diagnostic(outer_callee_pos, ty);
             }
@@ -11930,7 +11942,17 @@ impl<'a> Checker<'a> {
         capture_members: bool,
     ) -> Result<u32, CheckError> {
         let target = self.unwrap_no_infer(target);
-        let inner_id = unwrap_parens(self.ast, expr_id);
+        let expression = unwrap_parens(self.ast, expr_id);
+        let asserted_operand = unwrap_non_null(self.ast, expression);
+        let operand_kind = self.ast.node(asserted_operand).kind;
+        // These expressions are non-null by construction and keep their usual contextual typing.
+        let inner_id = if matches!(operand_kind, NODE_OBJECT_LITERAL_EXPRESSION | NODE_ARRAY_LITERAL_EXPRESSION | NODE_CLASS_EXPRESSION)
+            || is_callable_expression(operand_kind)
+        {
+            asserted_operand
+        } else {
+            expression
+        };
         let ik = self.ast.node(inner_id).kind;
         if ik == NODE_CLASS_EXPRESSION && target != TY_UNRESOLVED {
             return self.check_class_expression_against(inner_id, target, diag_pos, fallback_code);
@@ -12022,6 +12044,7 @@ impl<'a> Checker<'a> {
             NODE_CALL_EXPRESSION => self.check_call(inner_id, target)?,
             NODE_NEW_EXPRESSION => self.check_new(inner_id, target)?,
             NODE_CONDITIONAL_EXPRESSION => self.check_conditional_expression(inner_id, target)?,
+            NODE_NON_NULL_EXPRESSION => self.check_non_null_expression(inner_id, target)?,
             _ => self.check_expr(expr_id)?,
         };
         let got = self.contextual_literal(expr_id, got, target)?;
@@ -13010,7 +13033,8 @@ impl<'a> Checker<'a> {
         if self.binding_read_ahead {
             return Err(CheckError { pos: self.ast.first_token_start(left_id), reason: "assignment during forward binding inference" });
         }
-        let lhs = unwrap_parens(self.ast, left_id);
+        let left_expression = unwrap_parens(self.ast, left_id);
+        let lhs = unwrap_non_null(self.ast, left_expression);
         let node = *self.ast.node(lhs);
         let pos = self.ast.first_token_start(left_id);
         let mut flow = None;
@@ -13083,6 +13107,11 @@ impl<'a> Checker<'a> {
         } else {
             want
         };
+        if lhs != left_expression {
+            let want = self.non_null_type(want, pos)?;
+            let actual = if modifying { self.non_null_type(actual, pos)? } else { want };
+            return Ok((want, actual, flow));
+        }
         Ok((want, actual, flow))
     }
 
@@ -13541,6 +13570,9 @@ impl<'a> Checker<'a> {
         }
         if k == NODE_AS_EXPRESSION || k == NODE_TYPE_ASSERTION_EXPRESSION {
             return self.check_type_assertion(id);
+        }
+        if k == NODE_NON_NULL_EXPRESSION {
+            return self.check_non_null_expression(id, TY_UNRESOLVED);
         }
         if k == NODE_CONDITIONAL_EXPRESSION {
             return self.check_conditional_expression(id, TY_UNRESOLVED);
@@ -14672,6 +14704,7 @@ impl<'a> Checker<'a> {
         let ty = match self.ast.node(inner).kind {
             NODE_CONDITIONAL_EXPRESSION => return self.check_conditional_expression(inner, context),
             NODE_CALL_EXPRESSION => self.check_call(inner, context)?,
+            NODE_NON_NULL_EXPRESSION => self.check_non_null_expression(inner, context)?,
             NODE_OBJECT_LITERAL_EXPRESSION => self.check_object_literal(inner, context)?,
             NODE_ARRAY_LITERAL_EXPRESSION if self.has_tuple_arm(context) => {
                 return Err(CheckError { pos: self.ast.first_token_start(id), reason: "contextual tuple conditional" });
