@@ -45,6 +45,7 @@ mod deletion;
 mod exceptions;
 mod property_presence;
 mod labels;
+mod object_accessors;
 mod instance_of;
 mod non_null;
 use non_null::unwrap_non_null;
@@ -75,6 +76,7 @@ use crate::parser::{
     self, Ast, NODE_ARRAY_LITERAL_EXPRESSION, NODE_ARRAY_TYPE, NODE_AS_EXPRESSION, NODE_BINARY_EXPRESSION, NODE_BINDING_ELEMENT, NODE_BLOCK, NODE_NON_NULL_EXPRESSION,
     NODE_BREAK_STATEMENT, NODE_CALL_EXPRESSION, NODE_CASE_CLAUSE, NODE_CONDITIONAL_EXPRESSION, NODE_DEFAULT_CLAUSE,
     NODE_DEBUGGER_STATEMENT, NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
+    NODE_GET_ACCESSOR, NODE_SET_ACCESSOR,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_ARRAY_SPREAD, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
     NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INDEXED_ACCESS_TYPE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
     NODE_METHOD_DECLARATION, NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
@@ -11555,6 +11557,7 @@ impl<'a> Checker<'a> {
         let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
         let scratch_start = self.prop_scratch.len();
         let mut methods = Vec::new();
+        let mut accessors = Vec::new();
         let mut member = self.ast.node(obj_id).first_child;
         while member != NONE {
             let mn = *self.ast.node(member);
@@ -11568,6 +11571,11 @@ impl<'a> Checker<'a> {
                 }
                 methods.push((member, self.prop_scratch.len() - scratch_start));
                 self.prop_scratch.push(property);
+            } else if matches!(mn.kind, NODE_GET_ACCESSOR | NODE_SET_ACCESSOR) {
+                if let Some(pair) = self.object_accessor_pair(obj_id, member)? {
+                    accessors.push((pair, self.prop_scratch.len() - scratch_start));
+                    self.prop_scratch.push(pair.property);
+                }
             } else if mn.kind == NODE_PROPERTY_ASSIGNMENT {
                 let name_id = mn.first_child;
                 let init_id = self.ast.node(name_id).next_sibling;
@@ -11680,6 +11688,15 @@ impl<'a> Checker<'a> {
                 method, expected, receiver, inferred && this_type == TY_UNRESOLVED, this_type,
             )?;
             self.props[index].ty = actual;
+        }
+        for (pair, slot) in accessors {
+            let property = pair.property;
+            let mut storage = [0; 16];
+            let name = self.property_name(property, &mut storage);
+            let expected = if inferred { TY_UNRESOLVED } else { self.contextual_property(context, name, property.hash) };
+            self.props[prop_start + slot].ty = self.check_object_accessor(
+                pair, expected, receiver, inferred && this_type == TY_UNRESOLVED, this_type,
+            )?;
         }
         Ok(obj_ty)
     }
@@ -11813,7 +11830,36 @@ impl<'a> Checker<'a> {
         let mut member = self.ast.node(obj_id).first_child;
         while member != NONE {
             let mn = *self.ast.node(member);
-            if matches!(mn.kind, NODE_PROPERTY_ASSIGNMENT | NODE_METHOD_DECLARATION) {
+            if matches!(mn.kind, NODE_GET_ACCESSOR | NODE_SET_ACCESSOR) {
+                if let Some(pair) = self.object_accessor_pair(obj_id, member)? {
+                    let mut property = pair.property;
+                    let name_id = mn.first_child;
+                    let pos = self.ast.node(name_id).data;
+                    let mut storage = [0; 16];
+                    let name = self.property_name(property, &mut storage);
+                    let expected = if let Some((local_idx, target)) = self.lookup_object_prop_with_hash(target_obj, name, property.hash) {
+                        self.matched_buf[matched_start + local_idx as usize] = 1;
+                        matched_private |= target.is_private();
+                        target.ty
+                    } else {
+                        let index = self.index_for_name(indexes, name);
+                        if index.node == NONE {
+                            if !indexed {
+                                self.error_at(pos, DIAG_EXCESS_PROPERTY);
+                                reported_excess = true;
+                            } else if excess == NONE {
+                                excess = pos;
+                            }
+                        }
+                        index.ty
+                    };
+                    property.ty = self.check_object_accessor(pair, expected, receiver, false, this_type)?;
+                    if expected != TY_UNRESOLVED {
+                        self.check_assignable(pos, expected, property.ty, DIAG_NOT_ASSIGNABLE);
+                    }
+                    self.prop_scratch.push(property);
+                }
+            } else if matches!(mn.kind, NODE_PROPERTY_ASSIGNMENT | NODE_METHOD_DECLARATION) {
                 let name_id = mn.first_child;
                 let init_id = self.ast.node(name_id).next_sibling;
                 let nn = *self.ast.node(name_id);

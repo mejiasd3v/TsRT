@@ -4179,8 +4179,6 @@ impl<'a> Parser<'a> {
     ) -> u32 {
         let name_kind = self.nodes[first as usize].kind;
         let reason = match kind {
-            NODE_GET_ACCESSOR => Some("object getter"),
-            NODE_SET_ACCESSOR => Some("object setter"),
             _ if name_kind == Kind::AsyncKeyword as u16 => Some("async object method"),
             _ if name_kind == Kind::AsteriskToken as u16 => Some("generator object method"),
             _ if name_kind == NODE_COMPUTED_PROPERTY_NAME => Some("computed object method"),
@@ -4189,6 +4187,8 @@ impl<'a> Parser<'a> {
         };
         let context = if let Some(reason) = reason {
             self.require_type_semantics(start, reason);
+            ParameterContext::Implementation
+        } else if matches!(kind, NODE_GET_ACCESSOR | NODE_SET_ACCESSOR) {
             ParameterContext::Implementation
         } else {
             ParameterContext::ObjectMethod

@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct ObjectAccessorPair {
+    pub property: ObjectProp,
+    getter: u32,
+    setter: u32,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn object_accessor_pair(&self, object: u32, member: u32) -> Result<Option<ObjectAccessorPair>, CheckError> {
+        let node = self.ast.node(member);
+        let mut property = self.named_property(member, node.first_child)?;
+        let mut storage = [0; 16];
+        let name = self.property_name(property, &mut storage);
+        let mut getter = NONE;
+        let mut setter = NONE;
+        let mut first = NONE;
+        let mut sibling = self.ast.node(object).first_child;
+        while sibling != NONE {
+            let other = self.ast.node(sibling);
+            if matches!(other.kind, NODE_GET_ACCESSOR | NODE_SET_ACCESSOR | NODE_METHOD_DECLARATION
+                | NODE_PROPERTY_ASSIGNMENT | NODE_SHORTHAND_PROPERTY_ASSIGNMENT)
+            {
+                let key = self.named_property(sibling, other.first_child)?;
+                let mut other_storage = [0; 16];
+                if key.hash == property.hash && self.property_name(key, &mut other_storage) == name {
+                    let slot = match other.kind {
+                        NODE_GET_ACCESSOR => &mut getter,
+                        NODE_SET_ACCESSOR => &mut setter,
+                        _ => return Err(CheckError { pos: other.data, reason: "object accessor with duplicate property" }),
+                    };
+                    if *slot != NONE {
+                        return Err(CheckError { pos: other.data, reason: "duplicate object accessor" });
+                    }
+                    *slot = sibling;
+                    if first == NONE {
+                        first = sibling;
+                    }
+                }
+            }
+            sibling = other.next_sibling;
+        }
+        if first != member {
+            return Ok(None);
+        }
+        if setter == NONE {
+            property.decl_node |= READONLY_PROP;
+        }
+        Ok(Some(ObjectAccessorPair { property, getter, setter }))
+    }
+
+    pub(super) fn check_object_accessor(
+        &mut self, pair: ObjectAccessorPair, expected: u32, receiver: u32, inferred: bool, this_type: u32,
+    ) -> Result<u32, CheckError> {
+        let mut read = TY_UNRESOLVED;
+        if pair.getter != NONE {
+            let getter = self.ast.node(pair.getter);
+            let pos = getter.data;
+            let first = self.ast.node(getter.first_child).next_sibling;
+            if self.ast.node(first).kind == NODE_PARAMETER {
+                return Err(CheckError { pos, reason: "object getter with parameters" });
+            }
+            let context = if expected == TY_UNRESOLVED {
+                TY_UNRESOLVED
+            } else {
+                self.finish_callable(self.callable_scratch.len(), 0, expected)
+            };
+            let callable = self.check_object_method(pair.getter, context, receiver, inferred, this_type)?;
+            read = self.callable_type(callable).unwrap().type_sym_id;
+            if read == TY_VOID {
+                return Err(CheckError { pos, reason: "object getter without a checked value" });
+            }
+        }
+        if pair.setter == NONE {
+            return Ok(read);
+        }
+        let setter = self.ast.node(pair.setter);
+        let pos = setter.data;
+        let parameter = self.ast.node(setter.first_child).next_sibling;
+        if self.ast.node(parameter).kind != NODE_PARAMETER || self.ast.node(self.ast.node(parameter).next_sibling).kind != NODE_BLOCK {
+            return Err(CheckError { pos, reason: "object setter needs one runtime parameter and no return annotation" });
+        }
+        let parts = self.ast.parameter_parts(parameter);
+        if parts.rest != NONE || parts.optional != NONE || parts.initializer != NONE
+            || self.ast.node(parts.name).kind != Kind::Identifier as u16
+        {
+            return Err(CheckError { pos, reason: "object setter parameter form" });
+        }
+        let parameter_context = if read == TY_UNRESOLVED { expected } else { read };
+        let context = if parameter_context == TY_UNRESOLVED {
+            if parts.type_node == NONE {
+                return Err(CheckError { pos, reason: "object setter without a known parameter type" });
+            }
+            TY_UNRESOLVED
+        } else {
+            let scratch = self.callable_scratch.len();
+            self.callable_scratch.push(parameter_context);
+            self.finish_callable(scratch, 0, TY_VOID)
+        };
+        let callable = self.check_object_method(pair.setter, context, receiver, inferred, this_type)?;
+        let signature = self.callable_type(callable).unwrap();
+        if signature.type_sym_id != TY_VOID {
+            return Err(CheckError { pos, reason: "object setter returning a value" });
+        }
+        let write = self.type_list[signature.prop_start as usize];
+        if read == TY_UNRESOLVED {
+            return Ok(write);
+        }
+        if !self.is_assignable(read, write) || !self.is_assignable(write, read) {
+            return Err(CheckError { pos, reason: "different object accessor read and write types" });
+        }
+        Ok(read)
+    }
+}
