@@ -92,6 +92,8 @@ def main():
             unsupported = (
                 "const xs = new C(...a);", "function f() { return 1;", "let n: Date = 2;",
                 "let b: boolean = false; try { b = true; } finally {} const v: true = b;",
+                "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { const a: E.A = e; e |= E.B; }",
+                "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { e |= E.B; break; }",
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)

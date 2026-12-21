@@ -1543,6 +1543,7 @@ struct LoopFrame {
     breaks: bool,
     exits: Vec<FlowFact>,
     continues: bool,
+    write_only_enums: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -17050,6 +17051,44 @@ impl<'a> Checker<'a> {
         self.loop_frames[index].breaks = true;
     }
 
+    // A numeric enum used only as an assignment target cannot expose a
+    // stale member type on the next iteration. Bitwise updates read only
+    // the numeric operand type. Reject other reads, including in closures.
+    fn write_only_loop_enum(&self, frame: &LoopFrame, symbol: u32) -> bool {
+        let condition = self.ast.node(frame.id).first_child;
+        let ty = self.sym_types[symbol as usize];
+        let Some((start, _)) = self.union_range(ty) else { return false; };
+        let Some(member) = self.enum_member_type(self.type_list[start]) else { return false; };
+        if self.ast.node(condition).kind != Kind::TrueKeyword as u16 || !self.label_frames.is_empty()
+            || self.type_sym_types[member.type_sym_id as usize] != ty || self.operator_family(ty) != TY_NUMBER
+        {
+            return false;
+        }
+        let sym = &self.bound.symbols[symbol as usize];
+        let name = &self.bytes[sym.name_start as usize..sym.name_end as usize];
+        let mut pending = vec![self.ast.node(condition).next_sibling];
+        while let Some(node) = pending.pop() {
+            let n = self.ast.node(node);
+            if n.kind == Kind::Identifier as u16 && self.node_bytes(node) == name {
+                return false;
+            }
+            let mut child = n.first_child;
+            if n.kind == NODE_BINARY_EXPRESSION && self.ast.node(child).kind == Kind::Identifier as u16 {
+                let op = self.ast.node(self.ast.node(child).next_sibling);
+                if matches!(op.kind, k if k == Kind::EqualsToken as u16 || k == Kind::BarEqualsToken as u16
+                    || k == Kind::CaretEqualsToken as u16 || k == Kind::AmpersandEqualsToken as u16)
+                {
+                    child = op.next_sibling;
+                }
+            }
+            while child != NONE {
+                pending.push(child);
+                child = self.ast.node(child).next_sibling;
+            }
+        }
+        true
+    }
+
     fn check_loop_write(&mut self, key: FlowKey, assigned: u32, pos: u32) -> Result<(), CheckError> {
         for i in (0..self.loop_frames.len()).rev() {
             let frame = &self.loop_frames[i];
@@ -17075,7 +17114,16 @@ impl<'a> Checker<'a> {
                     self.union_range(ty).is_some() && self.sym_types.get(key.symbol as usize) == Some(&ty)
                 }))
             {
-                return Err(CheckError { pos, reason: "loop assignment changes entry flow type" });
+                let frame = &self.loop_frames[i];
+                let known = frame.write_only_enums.contains(&key.symbol);
+                if !is_while || key.property != NONE || !before.is_some_and(|ty| self.operator_family(ty) == TY_NUMBER)
+                    || !known && !self.write_only_loop_enum(frame, key.symbol)
+                {
+                    return Err(CheckError { pos, reason: "loop assignment changes entry flow type" });
+                }
+                if !known {
+                    self.loop_frames[i].write_only_enums.push(key.symbol);
+                }
             }
             if key.property == NONE && self.has_property_flow {
                 let mut fact = self.flow_heads[key.symbol as usize];
@@ -17320,6 +17368,7 @@ impl<'a> Checker<'a> {
             breaks: false,
             exits: Vec::new(),
             continues: false,
+            write_only_enums: Vec::new(),
         });
         let mut condition_kind = Kind::TrueKeyword as u16;
         let mut guard = None;
@@ -17331,6 +17380,9 @@ impl<'a> Checker<'a> {
         }
         self.check_statement(body)?;
         let frame = self.loop_frames.last().unwrap();
+        if frame.breaks && !frame.write_only_enums.is_empty() {
+            return Err(CheckError { pos: frame.entry_pos, reason: "loop break after changing entry flow" });
+        }
         let reaches_back_edge = self.reachable || frame.continues;
         // Back edges preserve the header. Break exits were saved separately.
         self.rewind_flow(start);
@@ -17345,6 +17397,11 @@ impl<'a> Checker<'a> {
         }
         let mut frame = self.loop_frames.pop().unwrap();
         self.rewind_flow(if iteration { after_initializer } else { start });
+        // Even unreachable code after an infinite loop is type checked.
+        // It sees the declared enum, not the member assigned before entry.
+        for symbol in frame.write_only_enums {
+            self.record_flow(FlowKey { symbol, property: NONE }, self.sym_types[symbol as usize]);
+        }
         let condition_exit = condition_kind != Kind::TrueKeyword as u16 && (!is_do || reaches_back_edge);
         self.reachable = was_reachable && (iteration || condition_exit || frame.breaks);
         if condition_exit && !frame.breaks {

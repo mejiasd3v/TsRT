@@ -30,7 +30,9 @@ For a union such as `type Tree<T> = T | { left: Tree<T>, right: Tree<T> }`, a di
 
 String guards can produce an object, boolean or number. With `strictNullChecks` enabled, a possibly empty string contributes `""` to the result of `&&`. Supported `||` cases include optional callback defaults, numeric or boolean fallbacks after a string guard, and array guards with boolean alternatives. Loops can update array elements on simple receivers with no active narrowing. A recursive union can flow back to the same loop variable if its expanded members are unchanged.
 
-For a type parameter `T`, a `for…in` variable retains the string keys of `T` through indexing and generic calls. A write through an assertion to `any` requires a simple receiver with no active narrowing. A `while` loop can assign a subset of a variable's full declared union and merge the types from ordinary and labeled breaks with the condition exit. Writes that widen a narrowed loop entry remain unsupported.
+For a type parameter `T`, a `for…in` variable retains the string keys of `T` through indexing and generic calls. A write through an assertion to `any` requires a simple receiver with no active narrowing. A `while` loop can assign a subset of a variable's full declared union and merge the types from ordinary and labeled breaks with the condition exit.
+
+A `while (true)` loop with no reachable loop break can update a narrowed numeric enum using `=`, `|=`, `&=` or `^=` if the body never reads the variable separately. The checker still checks the operands and uses the declared enum type in unreachable code after the loop. Reads, including a shadowed name, can make these writes unsupported. Other writes that widen a narrowed loop entry remain unsupported.
 
 Predicates on specializations of the same unaugmented library array compare their element types. With `strictNullChecks` off, an unconstrained type parameter can satisfy `{}`. With it on, narrowing `T | ReadonlyArray<T>` against `ReadonlyArray<{}>` can still require an unsupported intersection, and assigning `unknown` to `{}` can miss TS2322. In a branch comparing keys from two unrelated generic loops, TsRT can report an extra TS2322 after TS2367.
 
@@ -46,7 +48,7 @@ The checker compares unaugmented library arrays with `T[]` by element type and m
 
 Callables can satisfy the global library `Function` interface. A user-supplied `Function` in a `noLib` project can still give an extra TS2322. Calling a value declared as `Function` can give an extra TS2349.
 
-Both builds passed 212 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. Loop assignments that change the narrowed type of an enum stop Compiler at `scanner.ts:1374:25` and Compiler-Unions at `scanner.ts:1441:29`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+Both builds passed 213 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A boolean guard with a numeric result stops Compiler at `utilities.ts:360:81`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 
