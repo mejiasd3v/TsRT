@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+use super::*;
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_array_binding(
+        &mut self, pattern: u32, source: u32, typed: bool, assigned: u32,
+    ) -> Result<(), CheckError> {
+        let node = self.ast.node(pattern);
+        let start = node.data;
+        let mut element = node.first_child;
+        let is_const = self.bound.binding_groups[self.active_binding as usize].is_const;
+        let mut index = 0;
+        let source = self.array_binding_source(source, start, 0)?;
+        while element != NONE {
+            let parts = self.ast.binding_element_parts(element);
+            if parts.name != NONE {
+                let name = self.ast.node(parts.name);
+                if parts.rest != NONE || parts.initializer != NONE || name.kind != Kind::Identifier as u16 {
+                    return Err(CheckError { pos: name.data, reason: "complex array binding element" });
+                }
+                let pos = name.data;
+                let projected = if let Some(ty) = self.array_binding_element(source, index, 0) {
+                    ty
+                } else {
+                    self.error_at(pos, DIAG_TUPLE_INDEX_OUT_OF_BOUNDS);
+                    TY_ERROR
+                };
+                let actual = if assigned == TY_UNRESOLVED {
+                    TY_UNRESOLVED
+                } else {
+                    self.array_binding_element(assigned, index, 0).unwrap_or(TY_UNRESOLVED)
+                };
+                let symbol = self.bound.decl_symbols[element as usize];
+                self.write_binding_leaf(symbol, pos, projected, actual, typed, is_const)?;
+            }
+            element = self.ast.node(element).next_sibling;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn array_binding_source(&mut self, source: u32, pos: u32, depth: u32) -> Result<u32, CheckError> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "array binding source depth exceeded" });
+        }
+        let source = self.effective_constraint(source);
+        if let Some((start, end)) = self.union_range(source) {
+            for i in start..end {
+                if self.array_binding_source(self.type_list[i], pos, depth + 1)? == TY_ERROR {
+                    return Ok(TY_ERROR);
+                }
+            }
+        } else if !matches!(source, TY_ANY | TY_NEVER | TY_EMPTY_ARRAY | TY_ERROR) && self.tuple_range(source).is_none()
+            && !self.is_struct_array(source) && self.literal_base(source) != TY_STRING
+        {
+            if source >= TY_STRUCT_BASE && self.literal_base(source) == source {
+                return Err(CheckError { pos, reason: "custom iterable in an array binding" });
+            }
+            self.error_at(pos, DIAG_FOR_OF_ITERATOR);
+            return Ok(TY_ERROR);
+        }
+        Ok(source)
+    }
+
+    fn array_binding_element(&mut self, source: u32, index: usize, depth: u32) -> Option<u32> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return None;
+        }
+        let source = self.effective_constraint(source);
+        if let Some((start, end)) = self.union_range(source) {
+            let scratch = self.union_scratch.len();
+            let mut short = false;
+            for i in start..end {
+                if let Some(ty) = self.array_binding_element(self.type_list[i], index, depth + 1) {
+                    self.push_union_arm(ty);
+                } else {
+                    short = true;
+                }
+            }
+            if self.union_scratch.len() == scratch {
+                return None;
+            }
+            if short {
+                self.push_union_arm(TY_UNDEFINED);
+            }
+            return Some(self.finish_union(scratch));
+        }
+        if let Some((start, end)) = self.tuple_range(source) {
+            return (index < end - start).then(|| self.type_list[start + index]);
+        }
+        if self.is_struct_array(source) {
+            return Some(self.array_elem_type(source));
+        }
+        if self.literal_base(source) == TY_STRING {
+            return Some(TY_STRING);
+        }
+        matches!(source, TY_ANY | TY_ERROR | TY_NEVER).then_some(source)
+    }
+}

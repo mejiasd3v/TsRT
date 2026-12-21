@@ -1697,7 +1697,7 @@ impl<'a> Binder<'a> {
                     decl = dn.next_sibling;
                     continue;
                 }
-                if dname.kind == NODE_OBJECT_BINDING_PATTERN {
+                if matches!(dname.kind, NODE_OBJECT_BINDING_PATTERN | NODE_ARRAY_BINDING_PATTERN) {
                     self.bind_pattern_declaration(decl, dn.first_child, target_scope, includes, excludes, list_flags == NODE_FLAG_CONST);
                     decl = dn.next_sibling;
                     continue;

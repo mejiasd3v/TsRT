@@ -36,6 +36,7 @@ mod signatures;
 mod function_overloads;
 mod generic_interface_refs;
 mod generic_interface_merge;
+mod array_bindings;
 mod spreads;
 mod observer;
 mod regexp;
@@ -13725,35 +13726,38 @@ impl<'a> Checker<'a> {
             if symbol == NONE {
                 self.check_object_binding(parts.name, projected, nested_fresh, typed, actual, depth + 1)?;
             } else {
-                if self.bound.symbols[symbol as usize].decl_count > 1 {
-                    return Err(CheckError { pos: self.ast.node(parts.name).data, reason: "merged binding declaration" });
-                }
-                let projected = if typed {
-                    projected
-                } else {
-                    self.widen_inferred(projected, self.ast.node(parts.name).data, DIAG_IMPLICIT_ANY_BINDING)?
-                };
-                self.sym_types[symbol as usize] = projected;
-                self.sym_flags_ext[symbol as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
-                if is_const {
-                    self.sym_flags_ext[symbol as usize] |= EXT_IS_CONST;
-                }
-                if actual != TY_UNRESOLVED {
-                    let flow = self.assigned_flow_type(projected, actual);
-                    if flow != projected {
-                        let key = FlowKey { symbol, property: NONE };
-                        if self.binding_read_ahead {
-                            self.deferred_binding_flow.push((self.active_binding, key, flow));
-                        }
-                        self.record_flow(key, flow);
-                    }
-                }
+                self.write_binding_leaf(symbol, self.ast.node(parts.name).data, projected, actual, typed, is_const)?;
             }
             self.binding_element = NONE;
             child = self.ast.node(child).next_sibling;
         }
         if fresh != NONE && !typed && self.is_struct_object(source) {
             self.check_binding_excess(pattern, source)?;
+        }
+        Ok(())
+    }
+
+    fn write_binding_leaf(
+        &mut self, symbol: u32, pos: u32, ty: u32, actual: u32, typed: bool, is_const: bool,
+    ) -> Result<(), CheckError> {
+        if self.bound.symbols[symbol as usize].decl_count > 1 {
+            return Err(CheckError { pos, reason: "merged binding declaration" });
+        }
+        let declared = if typed { ty } else { self.widen_inferred(ty, pos, DIAG_IMPLICIT_ANY_BINDING)? };
+        self.sym_types[symbol as usize] = declared;
+        self.sym_flags_ext[symbol as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
+        if is_const {
+            self.sym_flags_ext[symbol as usize] |= EXT_IS_CONST;
+        }
+        if actual != TY_UNRESOLVED {
+            let flow = self.assigned_flow_type(declared, actual);
+            if flow != declared {
+                let key = FlowKey { symbol, property: NONE };
+                if self.binding_read_ahead {
+                    self.deferred_binding_flow.push((self.active_binding, key, flow));
+                }
+                self.record_flow(key, flow);
+            }
         }
         Ok(())
     }
@@ -13801,12 +13805,15 @@ impl<'a> Checker<'a> {
         self.active_binding = group as u32;
         self.binding_element = NONE;
         self.binding_states[group] = PARAM_DEFAULT_CHECKING;
+        let array = self.ast.node(pattern).kind == parser::NODE_ARRAY_BINDING_PATTERN;
         let mut fresh = NONE;
         let mut assigned = TY_UNRESOLVED;
         let ty = if init == NONE {
             self.error_at(self.ast.node(pattern).data, DIAG_BINDING_REQUIRES_INITIALIZER);
             if annotation != NONE {
                 self.parse_annotation(annotation)?
+            } else if array {
+                TY_ANY
             } else {
                 self.implied_binding_type(pattern, 0)?
             }
@@ -13819,12 +13826,21 @@ impl<'a> Checker<'a> {
             }
             want
         } else {
-            if self.ast.node(unwrap_parens(self.ast, init)).kind == NODE_OBJECT_LITERAL_EXPRESSION {
-                fresh = init;
+            let initializer = unwrap_parens(self.ast, init);
+            if array && self.ast.node(initializer).kind == NODE_ARRAY_LITERAL_EXPRESSION {
+                self.contextual_tuple(initializer, TY_UNRESOLVED, None)?
+            } else {
+                if self.ast.node(initializer).kind == NODE_OBJECT_LITERAL_EXPRESSION {
+                    fresh = init;
+                }
+                self.check_expr(init)?
             }
-            self.check_expr(init)?
         };
-        self.check_object_binding(pattern, ty, fresh, annotation != NONE, assigned, 0)?;
+        if array {
+            self.check_array_binding(pattern, ty, annotation != NONE, assigned)?;
+        } else {
+            self.check_object_binding(pattern, ty, fresh, annotation != NONE, assigned, 0)?;
+        }
         self.binding_states[group] = PARAM_DEFAULT_READY;
         self.active_binding = saved_group;
         self.binding_element = saved_element;
@@ -14012,12 +14028,22 @@ impl<'a> Checker<'a> {
             if !is_const && !is_let && self.active_loop() {
                 return Err(CheckError { pos: name_pos, reason: "var declaration in a repeated loop body" });
             }
-            if self.ast.node(name_id).kind == NODE_OBJECT_BINDING_PATTERN {
+            if matches!(self.ast.node(name_id).kind, NODE_OBJECT_BINDING_PATTERN | parser::NODE_ARRAY_BINDING_PATTERN) {
                 if statement.is_none() {
-                    return Err(CheckError { pos: name_pos, reason: "object binding in a loop header" });
+                    let reason = if self.ast.node(name_id).kind == NODE_OBJECT_BINDING_PATTERN {
+                        "object binding in a loop header"
+                    } else {
+                        "array binding in a loop header"
+                    };
+                    return Err(CheckError { pos: name_pos, reason });
                 }
                 if ambient {
-                    return Err(CheckError { pos: name_pos, reason: "ambient object binding declaration" });
+                    let reason = if self.ast.node(name_id).kind == NODE_OBJECT_BINDING_PATTERN {
+                        "ambient object binding declaration"
+                    } else {
+                        "ambient array binding declaration"
+                    };
+                    return Err(CheckError { pos: name_pos, reason });
                 }
                 let group = self.bound.binding_group_id(decl_id).unwrap();
                 self.check_binding_declaration(group)?;

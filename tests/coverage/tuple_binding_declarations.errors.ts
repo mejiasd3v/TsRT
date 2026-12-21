@@ -1,0 +1,11 @@
+declare const pair: [number, string];
+declare const uncertain: [number, string] | [number];
+let [count, text] = pair;
+count = "bad";
+text = 1;
+const [, , missing] = pair;
+const [empty] = [];
+const [notIterable] = 1;
+const [badNumber, badString]: [number, string] = ["bad", 1];
+const [, sometimes] = uncertain;
+const required: string = sometimes;

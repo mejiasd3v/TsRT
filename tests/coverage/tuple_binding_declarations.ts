@@ -1,0 +1,17 @@
+declare function transform<T>(value: T): [string, T];
+declare const pair: readonly [number, boolean];
+declare const uncertain: [number, string] | [number];
+declare const texts: string[];
+const [key, transformed] = transform(1);
+const [count, flag] = pair;
+const [, possible] = uncertain;
+const [initial, title] = [1, "name"];
+let [first, second]: [number, string] = [1, "second"];
+const [word] = texts;
+const [letter] = "abc";
+const confirmed: boolean = flag;
+const index: number = count + initial + transformed;
+const description: string = key + title + word + letter;
+const maybe: string | undefined = possible;
+first = count;
+second = title;
