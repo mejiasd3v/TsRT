@@ -155,7 +155,9 @@ const STRUCT_CONDITIONAL_REST_CALLABLE: u8 = 18;
 const STRUCT_TUPLE_PACK: u8 = 19;
 const STRUCT_PACKED_CALLABLE: u8 = 20;
 const STRUCT_MAPPED: u8 = 21;
+const STRUCT_RECURSIVE_CONDITIONAL_REF: u8 = 22;
 const STRUCT_NON_PRIMITIVE: u8 = 23;
+const STRUCT_CAPTURED_PARAMETER_SUFFIX: u8 = 24;
 
 fn is_callable_type_kind(kind: u8) -> bool {
     matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
@@ -5839,6 +5841,9 @@ impl<'a> Checker<'a> {
         if slot.kind == STRUCT_CONDITIONAL {
             return self.substitute_conditional(ty, start, pos, depth);
         }
+        if slot.kind == STRUCT_RECURSIVE_CONDITIONAL_REF {
+            return self.substitute_recursive_conditional_ref(ty, slot, start, pos, depth);
+        }
         if slot.kind == STRUCT_CONDITIONAL_REST_CALLABLE {
             return self.substitute_conditional_rest(ty, start, pos, depth);
         }
@@ -6039,7 +6044,11 @@ impl<'a> Checker<'a> {
         if self.struct_depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "generic reference depth exceeded" });
         }
-        let template = self.resolve_type_symbol(symbol)?;
+        let recursive = self.type_sym_types[symbol as usize] == TY_RESOLVING
+            && self.resolving_types.last() == Some(&symbol)
+            && !self.conditionals.recursive_branches.is_empty()
+            && self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_ALIAS != 0;
+        let template = if recursive { TY_RESOLVING } else { self.resolve_type_symbol(symbol)? };
         let start = self.bindings.len();
         self.struct_depth += 1;
         self.bind_type_arguments(first, first_arg, count, supplied)?;
@@ -6052,6 +6061,18 @@ impl<'a> Checker<'a> {
                 return Ok(TY_ERROR);
             }
         }
+        let result = if recursive {
+            self.defer_recursive_conditional_ref(symbol, start, pos)
+        } else {
+            self.instantiate_bound_type_reference(symbol, template, start, pos, 0)
+        };
+        self.bindings.truncate(start);
+        result
+    }
+
+    fn instantiate_bound_type_reference(
+        &mut self, symbol: u32, template: u32, start: usize, pos: u32, depth: u32,
+    ) -> Result<u32, CheckError> {
         let mut hash = (symbol ^ 0x811c9dc5).wrapping_mul(0x01000193);
         let mut identity = true;
         let mut i = start;
@@ -6071,11 +6092,10 @@ impl<'a> Checker<'a> {
             {
                 return Err(CheckError { pos, reason: "recursive generic interface specialization" });
             }
-            let result = self.substitute_type(template, start, pos, 0)?;
+            let result = self.substitute_type(template, start, pos, depth)?;
             self.cache_instance(symbol, start, hash, result);
             result
         };
-        self.bindings.truncate(start);
         Ok(result)
     }
 
@@ -6924,8 +6944,8 @@ impl<'a> Checker<'a> {
             }
             self.add_parameter(&parameter, &mut arity);
             if let Some(tuple) = self.tuple_rest_parameter(&parameter)? {
-                if self.is_conditional_capture(tuple) && (cur != first_param || type_params != 0 || method) {
-                    return Err(CheckError { pos: self.ast.node(name).data, reason: "conditional capture with fixed or generic parameters" });
+                if self.is_conditional_capture(tuple) && type_params != 0 {
+                    return Err(CheckError { pos: self.ast.node(name).data, reason: "conditional capture with generic parameters" });
                 }
                 captured_rest = Some((tuple, self.ast.first_token_start(parameter.type_node)));
                 self.observe_parameter_type(cur, tuple);
@@ -9629,7 +9649,10 @@ impl<'a> Checker<'a> {
         if pattern < TY_STRUCT_BASE || actual == TY_ERROR || depth >= MAX_STRUCT_DEPTH {
             return;
         }
-        if self.conditionals.tuple_rest_templates && self.infer_tuple_rest_callable(pattern, actual, start, depth, merge) {
+        if self.conditionals.tuple_rest_templates
+            && (self.infer_tuple_rest_callable(pattern, actual, start, depth, merge)
+                || self.infer_conditional_packed_callable(pattern, actual, start, depth))
+        {
             return;
         }
         if self.is_type_parameter(pattern) {

@@ -4,6 +4,7 @@ use super::*;
 use crate::parser::{NODE_CONDITIONAL_TYPE, NODE_INFER_TYPE};
 
 const DIAG_INFER_OUTSIDE_CONDITIONAL: u32 = 1338;
+const DIAG_EXCESSIVE_TYPE_INSTANTIATION: u32 = 2589;
 const MAX_CONDITIONAL_STEPS: u32 = 4096;
 const MAX_INFER_PARAMETERS: usize = 8;
 
@@ -39,6 +40,9 @@ pub(super) struct Conditionals {
     pub(super) declarations: Vec<u32>,
     pub(super) references: Vec<(u32, u32)>,
     pub(super) resolving: u32,
+    pub(super) recursive_branches: Vec<(usize, usize)>,
+    recursive_references: Vec<u32>,
+    recursive_application_pos: Option<u32>,
     evaluating: u32,
     suspending: u32,
     steps: u32,
@@ -74,6 +78,11 @@ impl<'a> Checker<'a> {
     fn unresolved_conditional_pos(&self, ty: u32) -> Option<u32> {
         self.conditional_type(ty).map(|shape| shape.pos)
             .or_else(|| self.conditional_rest_callable(ty).map(|shape| shape.pos))
+            .or_else(|| {
+                let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+                matches!(slot.kind, STRUCT_RECURSIVE_CONDITIONAL_REF | STRUCT_CAPTURED_PARAMETER_SUFFIX)
+                    .then_some(slot.table_offset)
+            })
     }
 
     pub(super) fn check_conditional_relation(&mut self, target: u32, source: u32) -> bool {
@@ -368,7 +377,9 @@ impl<'a> Checker<'a> {
         self.conditionals.active_infers.truncate(active);
         let infer_end = self.conditionals.inferred.len();
         let before_true = self.diagnostics.len();
+        self.conditionals.recursive_branches.push((infer_start, infer_end));
         let when_true = self.resolve_type_node(yes_node);
+        self.conditionals.recursive_branches.pop();
         self.method_params.truncate(names);
         let when_true = when_true?;
         if self.is_type_parameter(check) && self.diagnostics[before_true..].iter()
@@ -416,7 +427,81 @@ impl<'a> Checker<'a> {
             pattern: self.substitute_type(shape.pattern, start, pos, depth + 1)?,
             ..shape
         };
-        self.reduce_conditional(mapped, ty, start, depth)
+        let previous_pos = self.conditionals.recursive_application_pos;
+        if previous_pos.is_none() {
+            self.conditionals.recursive_application_pos = Some(pos);
+        }
+        let result = self.reduce_conditional(mapped, ty, start, depth);
+        self.conditionals.recursive_application_pos = previous_pos;
+        result
+    }
+
+    pub(super) fn defer_recursive_conditional_ref(
+        &mut self, symbol: u32, start: usize, pos: u32,
+    ) -> Result<u32, CheckError> {
+        let arguments: Vec<u32> = self.bindings[start..].iter().map(|binding| binding.argument).collect();
+        if !self.conditionals.recursive_branches.iter().any(|&(first, end)| {
+            self.conditionals.inferred[first..end].iter().any(|parameter| arguments.contains(parameter))
+        }) {
+            return Err(CheckError { pos: self.bound.symbols[symbol as usize].name_start, reason: "recursive conditional type alias" });
+        }
+        Ok(self.store_recursive_conditional_ref(symbol, &arguments, pos))
+    }
+
+    fn store_recursive_conditional_ref(&mut self, symbol: u32, arguments: &[u32], pos: u32) -> u32 {
+        let ty = self.alloc_struct_slot(STRUCT_RECURSIVE_CONDITIONAL_REF, symbol);
+        let slot = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        slot.prop_start = self.type_list.len() as u32;
+        slot.prop_count = arguments.len() as u32;
+        slot.table_offset = pos;
+        self.type_list.extend_from_slice(arguments);
+        ty
+    }
+
+    pub(super) fn substitute_recursive_conditional_ref(
+        &mut self, ty: u32, slot: StructType, start: usize, pos: u32, depth: u32,
+    ) -> Result<u32, CheckError> {
+        let from = slot.prop_start as usize;
+        let end = from + slot.prop_count as usize;
+        let mut arguments = Vec::new();
+        for index in from..end {
+            arguments.push(self.substitute_type(self.type_list[index], start, pos, depth + 1)?);
+        }
+        let reference = if arguments == self.type_list[from..end] {
+            ty
+        } else {
+            self.store_recursive_conditional_ref(slot.type_sym_id, &arguments, slot.table_offset)
+        };
+        let symbol = slot.type_sym_id;
+        let template = self.type_sym_types[symbol as usize];
+        if self.conditionals.suspending != 0 || template == TY_RESOLVING {
+            return Ok(reference);
+        }
+        if self.conditionals.recursive_references.iter().any(|&active| {
+            let other = self.struct_types[(active - TY_STRUCT_BASE) as usize];
+            let index = other.prop_start as usize;
+            other.type_sym_id == symbol && arguments == self.type_list[index..index + other.prop_count as usize]
+        }) {
+            let application = self.conditionals.recursive_application_pos.unwrap_or(pos);
+            self.error_at(application, DIAG_EXCESSIVE_TYPE_INSTANTIATION);
+            return Ok(TY_ERROR);
+        }
+        let bindings = self.bindings.len();
+        let decl = self.bound.symbols[symbol as usize].type_decl;
+        let mut parameter = self.ast.node(declaration_head(self.ast, decl)).next_sibling;
+        self.conditionals.recursive_references.push(reference);
+        let result = (|| {
+            for argument in arguments {
+                let parameter_symbol = self.bound.decl_symbols[parameter as usize];
+                let ty = self.resolve_type_symbol(parameter_symbol)?;
+                self.bindings.push(TypeBinding { parameter: ty, argument });
+                parameter = self.ast.node(parameter).next_sibling;
+            }
+            self.instantiate_bound_type_reference(symbol, template, bindings, pos, depth + 1)
+        })();
+        self.conditionals.recursive_references.pop();
+        self.bindings.truncate(bindings);
+        result
     }
 
     fn conditional_input_pending(&self, input: u32, shape: ConditionalType, pattern: bool) -> Result<bool, CheckError> {
@@ -447,6 +532,13 @@ impl<'a> Checker<'a> {
                 STRUCT_CONDITIONAL_REST_CALLABLE => {
                     pending.push(slot.prop_start);
                     pending.push(slot.prop_count);
+                    pending.push(slot.type_sym_id);
+                }
+                STRUCT_RECURSIVE_CONDITIONAL_REF | STRUCT_CAPTURED_PARAMETER_SUFFIX => {
+                    pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
+                }
+                STRUCT_PACKED_CALLABLE => {
+                    pending.extend_from_slice(&self.type_list[first..=first + slot.prop_count as usize]);
                     pending.push(slot.type_sym_id);
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
@@ -602,7 +694,11 @@ impl<'a> Checker<'a> {
                     return Err(CheckError { pos: shape.pos, reason: "constrained conditional inference" });
                 }
                 if binding.argument == TY_UNRESOLVED {
-                    self.bindings[index].argument = TY_UNKNOWN;
+                    self.bindings[index].argument = if self.conditionals.tuple_captures.contains(&binding.parameter) {
+                        self.finish_tuple(self.tuple_scratch.len())
+                    } else {
+                        TY_UNKNOWN
+                    };
                 }
             }
         }

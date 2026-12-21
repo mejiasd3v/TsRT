@@ -37,6 +37,19 @@ impl<'a> Checker<'a> {
             self.callable_scratch.extend_from_slice(&self.type_list[first..end]);
             return Ok(Some(self.finish_callable_with_receiver(scratch, flags & !REST_PARAMETER, result, receiver)));
         }
+        if self.is_struct_array(tuple) {
+            self.callable_scratch.push(self.array_elem_type(tuple));
+            return Ok(Some(self.finish_callable_with_receiver(scratch, flags | REST_PARAMETER, result, receiver)));
+        }
+        if tuple >= TY_STRUCT_BASE {
+            let suffix = self.struct_types[(tuple - TY_STRUCT_BASE) as usize];
+            if suffix.kind == STRUCT_CAPTURED_PARAMETER_SUFFIX {
+                let from = suffix.prop_start as usize;
+                self.callable_scratch.extend_from_slice(&self.type_list[from..from + suffix.prop_count as usize]);
+                let flags = (flags & !REST_PARAMETER) | suffix.table_mask;
+                return Ok(Some(self.finish_callable_with_receiver(scratch, flags, result, receiver)));
+            }
+        }
         if !self.is_type_parameter(tuple) && self.tuple_pack_slot(tuple).is_none() {
             return Err(CheckError { pos, reason: "open tuple rest parameter with a fixed prefix" });
         }
@@ -91,6 +104,77 @@ impl<'a> Checker<'a> {
             return Ok(callable);
         }
         self.finish_tuple_rest_callable(tuple, receiver, result, sig.table_offset)
+    }
+
+    pub(super) fn infer_conditional_packed_callable(
+        &mut self, pattern: u32, actual: u32, bindings: usize, depth: u32,
+    ) -> bool {
+        let Some(pos) = self.conditionals.matching else { return false; };
+        let Some(pattern) = self.packed_callable_slot(pattern) else { return false; };
+        let end = (pattern.prop_start + pattern.prop_count - 1) as usize;
+        let tuple = self.type_list[end];
+        if self.matching_binding(tuple, bindings).is_none() {
+            return false;
+        }
+        let actual = self.call_target(actual);
+        let Some(signature) = self.callable_type(actual) else {
+            if self.overload_slot(actual).is_some() {
+                self.conditionals.inference_error = Some(CheckError { pos, reason: "conditional inference from an overload set" });
+            }
+            return true;
+        };
+        if signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 || signature.kind == STRUCT_PACKED_CALLABLE {
+            self.conditionals.inference_error = Some(CheckError {
+                pos, reason: "conditional capture of a generic parameter suffix",
+            });
+            return true;
+        }
+        let arity = CallArity::from_signature(signature);
+        let first = pattern.prop_start as usize;
+        let offered = signature.prop_start as usize;
+        let prefix = end - first;
+        for index in 0..prefix.min(arity.limit()) {
+            self.infer_type_argument(
+                self.type_list[first + index], self.type_list[offered + arity.parameter_index(index)],
+                bindings, depth + 1, false,
+            );
+        }
+        let receiver = self.signature_receiver(pattern);
+        let actual_receiver = self.signature_receiver(signature);
+        if receiver != TY_UNRESOLVED && actual_receiver != TY_UNRESOLVED {
+            self.infer_type_argument(receiver, actual_receiver, bindings, depth + 1, false);
+        }
+        self.infer_type_argument(pattern.type_sym_id, signature.type_sym_id, bindings, depth + 1, false);
+        let suffix = self.capture_conditional_suffix(signature, arity, prefix, pos);
+        self.infer_type_argument(tuple, suffix, bindings, depth + 1, false);
+        true
+    }
+
+    fn capture_conditional_suffix(&mut self, signature: StructType, arity: CallArity, prefix: usize, pos: u32) -> u32 {
+        let start = prefix.min(arity.fixed);
+        let from = signature.prop_start as usize + start;
+        let count = arity.fixed - start;
+        let optional = arity.fixed - arity.required.max(start);
+        if count == 0 && arity.rest {
+            return self.get_or_create_array_type(self.type_list[from]);
+        }
+        if optional == 0 && !arity.rest {
+            let scratch = self.tuple_scratch.len();
+            self.tuple_scratch.extend_from_slice(&self.type_list[from..from + count]);
+            return self.finish_tuple(scratch);
+        }
+        // Keep the callable suffix shape intact until the captured rest is
+        // installed back into an instantiated signature.
+        let ty = self.alloc_struct_slot(STRUCT_CAPTURED_PARAMETER_SUFFIX, NONE);
+        let slot = &mut self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        let count = count + usize::from(arity.rest);
+        slot.prop_start = self.type_list.len() as u32;
+        slot.prop_count = count as u32;
+        slot.table_mask = ((optional as u32) << OPTIONAL_PARAMETER_SHIFT)
+            | if arity.rest { REST_PARAMETER } else { 0 };
+        slot.table_offset = pos;
+        self.type_list.extend_from_within(from..from + count);
+        ty
     }
 
     fn infer_packed_call_arguments(
