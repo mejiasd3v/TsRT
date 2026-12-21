@@ -32,7 +32,9 @@ String guards can produce an object, boolean or number. With `strictNullChecks` 
 
 A boolean call can guard a numeric expression such as `isBits(input) && (input.mask & 8)`. The predicate narrows the right operand. With strict null checks the result can include `false`. Numeric literal widening and general mutable boolean guards remain limited. In `isBits((box as Box).value)` the type assertion prevents the predicate from narrowing `box.value`.
 
-A predicate can narrow a two-property path such as `node.parent.parent`. Dot access and constant string keys refer to the same property. Replacing the root or intermediate object clears the old narrowing. A `for…of` or `for…in` assignment to an existing target accounts for an empty input. Non-null assertions on nested predicate receivers and compound guards that narrow both the receiver and its property remain unsupported.
+A predicate can narrow a two-property path such as `node.parent.parent`. Dot access and constant string keys refer to the same property. Replacing the root or intermediate object clears the old narrowing. A `for…of` or `for…in` assignment to an existing target accounts for an empty input.
+
+In `isNamed(node) && isIdentifier(node.name)`, both checks hold on the true branch. TsRT also keeps both facts after an early return on `!isNamed(node) || !isIdentifier(node.name)`. After a `for` or `while` loop, it combines the facts from reachable breaks and the condition exit. Comparing the whole logical expression to `true` or appending `&& false` does not narrow the object. Predicates on unrelated arguments, simultaneous narrowing of an intermediate property and its child, and non-null assertions on nested predicate receivers remain unsupported.
 
 A loop body can replace an object when the narrowing starts inside the loop. For a `while` body consisting of a single assignment such as `node = node.parent`, the checker also drops earlier property narrowings before testing the condition. This requires the variable to retain its declared object type. More complex loops can still stop when a write changes the type at loop entry.
 
@@ -58,7 +60,7 @@ Callables can satisfy the global library `Function` interface. A user-supplied `
 
 When checking a generic callback, TsRT skips the search for free type parameters inside a finalized, non-generic interface declared outside a function. This lets a large recursive interface supply the callback parameter type. The checker still checks member reads and infers the callback return type.
 
-Both builds passed 216 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A compound guard on `node` and `node.typeName` stops Compiler at `utilities.ts:1436:16`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+Both builds passed 217 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A logical `||` between a comparison and an object result stops Compiler at `utilities.ts:1649:74`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

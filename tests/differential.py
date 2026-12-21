@@ -103,6 +103,8 @@ def main():
                 "if (b.a && text(b.a.x)) { const s: string = b.a.x; }",
                 "declare function text(x: unknown): x is string; "
                 "function read(this: { a: { x: string | number } }) { try { if (text(this.a.x)) {} } finally {} }",
+                "declare function text(x: unknown): x is string; declare const x: unknown, y: unknown; "
+                "if (text(x) && text(y)) { const s: string = y; }",
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)

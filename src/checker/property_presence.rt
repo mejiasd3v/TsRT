@@ -156,7 +156,7 @@ impl<'a> Checker<'a> {
             }
         }
         let when_false = self.finish_union(scratch);
-        Ok(Some(Guard { key, when_true, when_false, predicate: false }))
+        Ok(Some(Guard::new(key, when_true, when_false, false)))
     }
 
     fn is_in_condition(&self, expression: u32) -> bool {

@@ -1562,6 +1562,25 @@ struct Guard {
     when_true: u32,
     when_false: u32,
     predicate: bool,
+    members_on_true: bool,
+    members: u32,
+}
+
+impl Guard {
+    fn new(key: FlowKey, when_true: u32, when_false: u32, predicate: bool) -> Self {
+        Self { key, when_true, when_false, predicate, members_on_true: true, members: NONE }
+    }
+
+    fn negated(self) -> Self {
+        Self {
+            when_true: self.when_false, when_false: self.when_true,
+            members_on_true: !self.members_on_true, ..self
+        }
+    }
+
+    fn members_for(self, positive: bool) -> u32 {
+        if self.members_on_true == positive { self.members } else { NONE }
+    }
 }
 
 const PREDICATE_RECEIVER: u32 = NONE;
@@ -2002,6 +2021,7 @@ struct Checker<'a> {
     flow_heads: Vec<u32>,
     flow_facts: Vec<FlowFact>,
     flow_joins: Vec<FlowFact>,
+    guard_members: Vec<FlowFact>,
     switch_frames: Vec<SwitchFrame>,
     loop_frames: Vec<LoopFrame>,
     label_frames: Vec<LabelFrame>,
@@ -2161,6 +2181,7 @@ impl<'a> Checker<'a> {
             flow_heads: Vec::new(),
             flow_facts: Vec::new(),
             flow_joins: Vec::new(),
+            guard_members: Vec::new(),
             switch_frames: Vec::new(),
             loop_frames: Vec::new(),
             label_frames: Vec::new(),
@@ -2332,6 +2353,17 @@ impl<'a> Checker<'a> {
     fn apply_guard(&mut self, guard: Option<Guard>, when_true: bool) {
         if let Some(g) = guard {
             self.record_flow(g.key, if when_true { g.when_true } else { g.when_false });
+            let start = self.flow_facts.len();
+            let mut index = g.members_for(when_true);
+            while index != NONE {
+                let fact = self.guard_members[index as usize];
+                // Later tests of the same property have already seen the
+                // earlier ones. Only their final refinement is needed.
+                if self.flow_fact_index(fact.key, start) == NONE {
+                    self.record_flow(fact.key, fact.ty);
+                }
+                index = fact.previous;
+            }
         }
     }
 
@@ -2556,7 +2588,7 @@ impl<'a> Checker<'a> {
                     }
                     let no = self.finish_union(scratch);
                     if yes != root_ty || no != root_ty {
-                        return Some(Ok(Guard { key: base, when_true: yes, when_false: no, predicate: false }));
+                        return Some(Ok(Guard::new(base, yes, no, false)));
                     }
                 }
             }
@@ -2572,7 +2604,7 @@ impl<'a> Checker<'a> {
             } else if ty == TY_ANY {
                 yes = TY_ANY;
             }
-            return Some(Ok(Guard { key, when_true: yes, when_false: no, predicate: false }));
+            return Some(Ok(Guard::new(key, yes, no, false)));
         } else {
             return None;
         };
@@ -2586,7 +2618,7 @@ impl<'a> Checker<'a> {
         } else {
             Ok(self.partition_guard(ty, target, loose, false))
         };
-        Some(narrowed.map(|(when_true, when_false)| Guard { key, when_true, when_false, predicate: false }))
+        Some(narrowed.map(|(when_true, when_false)| Guard::new(key, when_true, when_false, false)))
     }
 
     fn store_condition_guard(&mut self, id: u32, guard: Result<Guard, CheckError>) {
@@ -2600,9 +2632,7 @@ impl<'a> Checker<'a> {
         let node = unwrap_non_null(self.ast, id);
         let n = *self.ast.node(node);
         if n.kind == NODE_PREFIX_UNARY_EXPRESSION && n.flags == Kind::ExclamationToken as u16 {
-            return Ok(self.condition_guard(n.first_child)?.map(|g| Guard {
-                when_true: g.when_false, when_false: g.when_true, ..g
-            }));
+            return Ok(self.condition_guard(n.first_child)?.map(Guard::negated));
         }
         if n.kind == NODE_CALL_EXPRESSION {
             if let Some(argument) = self.predicate_arguments.get(node as usize).copied().flatten() {
@@ -2641,12 +2671,25 @@ impl<'a> Checker<'a> {
             return Ok(None);
         }
         let guard = self.condition_guard(expr)?.filter(|g| g.predicate);
+        // Comparing a predicate call with a boolean can narrow its argument.
+        // Comparing the result of a logical expression does not.
+        let mut operand = self.ast.node(unwrap_parens(self.ast, expr));
+        while operand.kind == NODE_PREFIX_UNARY_EXPRESSION && operand.flags == Kind::ExclamationToken as u16 {
+            operand = self.ast.node(unwrap_parens(self.ast, operand.first_child));
+        }
+        if operand.kind == NODE_BINARY_EXPRESSION {
+            let operator = self.ast.node(operand.first_child).next_sibling;
+            let kind = self.ast.node(operator).kind;
+            if kind == Kind::AmpersandAmpersandToken as u16 || kind == Kind::BarBarToken as u16 {
+                return Ok(None);
+            }
+        }
         let equal = op == Kind::EqualsEqualsEqualsToken as u16 || op == Kind::EqualsEqualsToken as u16;
         Ok(guard.map(|g| {
             if equal == (kind == Kind::TrueKeyword as u16) {
                 g
             } else {
-                Guard { when_true: g.when_false, when_false: g.when_true, ..g }
+                g.negated()
             }
         }))
     }
@@ -2682,7 +2725,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let when_false = self.finish_union(scratch);
-            return if when_true != ty || when_false != ty { Some(Ok(Guard { key, when_true, when_false, predicate: false })) } else { None };
+            return if when_true != ty || when_false != ty { Some(Ok(Guard::new(key, when_true, when_false, false))) } else { None };
         }
         let left = n.first_child;
         let op = self.ast.node(left).next_sibling;
@@ -2702,7 +2745,7 @@ impl<'a> Checker<'a> {
             if op_node.kind == Kind::ExclamationEqualsToken as u16
                 || op_node.kind == Kind::ExclamationEqualsEqualsToken as u16
             {
-                Guard { when_true: guard.when_false, when_false: guard.when_true, ..guard }
+                guard.negated()
             } else {
                 guard
             }
@@ -2725,37 +2768,41 @@ impl<'a> Checker<'a> {
                 _ => return None,
             }
         }
-        Some(Guard { key: root, when_true, when_false, predicate: false })
+        Some(Guard::new(root, when_true, when_false, false))
     }
 
     fn combine_predicate_conditions(
         &mut self, id: u32, left: Option<Guard>, right: Option<Guard>, and: bool, checkpoint: usize,
     ) -> Result<Guard, CheckError> {
-        let guard = left.filter(|g| g.predicate).or(right.filter(|g| g.predicate)).unwrap();
         let pos = self.ast.first_token_start(id);
-        if left.is_some_and(|g| g.predicate && !self.same_flow_key(g.key, guard.key))
-            || right.is_some_and(|g| g.predicate && !self.same_flow_key(g.key, guard.key))
-        {
+        let member = right.filter(|g| left.is_some_and(|l| l.key.property == NONE && self.is_flow_prefix(l.key, g.key)));
+        let guard = left.filter(|g| g.predicate || member.is_some()).or(right).unwrap();
+        if member.is_none() && right.is_some_and(|g| g.predicate && !self.same_flow_key(g.key, guard.key)) {
             return Err(CheckError { pos, reason: "compound condition has predicates for different arguments" });
         }
         if self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment && fact.key.symbol == guard.key.symbol) {
             return Err(CheckError { pos, reason: "assignment to predicate argument in compound condition" });
         }
-        // A single Guard cannot carry both an optional receiver and its leaf.
+        // Only a guard on the root can carry extra property facts.
         if guard.key.receiver != NONE && [left, right].into_iter().flatten().any(|g| self.is_flow_prefix(g.key, guard.key)) {
             return Err(CheckError { pos, reason: "compound predicate also narrows its receiver" });
         }
         let left = left.filter(|g| self.same_flow_key(g.key, guard.key));
         let right = right.filter(|g| self.same_flow_key(g.key, guard.key));
         let Some(incoming) = self.guard_value_type_before(guard.key, pos, checkpoint) else { return Ok(guard); };
-        let left = left.unwrap_or(Guard {
-            key: guard.key, when_true: incoming, when_false: incoming, predicate: true,
-        });
+        let left = left.unwrap_or(Guard::new(guard.key, incoming, incoming, true));
         let left_node = self.ast.node(id).first_child;
         let operator = self.ast.node(left_node).next_sibling;
         let right_node = unwrap_parens(self.ast, self.ast.node(operator).next_sibling);
         let right_kind = self.ast.node(right_node).kind;
         let neutral = if and { Kind::TrueKeyword } else { Kind::FalseKeyword };
+        let stop = if and { Kind::FalseKeyword } else { Kind::TrueKeyword };
+        if self.ast.node(unwrap_parens(self.ast, left_node)).kind == stop as u16 {
+            return Err(CheckError { pos, reason: "predicate in unreachable logical operand" });
+        }
+        if right_kind == stop as u16 {
+            return Ok(Guard::new(guard.key, incoming, incoming, true));
+        }
         if right_kind == neutral as u16 {
             return Ok(left);
         }
@@ -2765,7 +2812,20 @@ impl<'a> Checker<'a> {
             None if and => (left.when_true, incoming),
             None => (incoming, left.when_false),
         };
-        Ok(Guard { key: guard.key, when_true: yes, when_false: no, predicate: true })
+        // Only a true && or a false || guarantees that both operands were
+        // evaluated. Retain the checked property type on that edge.
+        let mut members = left.members_for(and);
+        if let Some(property) = member {
+            let ty = if and { property.when_true } else { property.when_false };
+            self.guard_members.push(FlowFact { key: property.key, ty, previous: members, assignment: false });
+            members = (self.guard_members.len() - 1) as u32;
+        } else if let Some(other) = right.filter(|g| g.members_for(and) != NONE) {
+            if members != NONE {
+                return Err(CheckError { pos, reason: "combining two compound property guards" });
+            }
+            members = other.members_for(and);
+        }
+        Ok(Guard { key: guard.key, when_true: yes, when_false: no, predicate: true, members_on_true: and, members })
     }
 
     fn predicate_condition_guard(&mut self, argument: PredicateArgument) -> Result<Option<Guard>, CheckError> {
@@ -2834,7 +2894,7 @@ impl<'a> Checker<'a> {
             }
             (yes, self.finish_union(scratch))
         };
-        Ok(Some(Guard { key, when_true: yes, when_false: no, predicate: true }))
+        Ok(Some(Guard::new(key, yes, no, true)))
     }
 
     fn narrow_by_predicate(&mut self, ty: u32, target: u32, pos: u32) -> Result<u32, CheckError> {
@@ -16955,9 +17015,18 @@ impl<'a> Checker<'a> {
         let previous_end = exits.len();
         for i in exit_start..previous_end {
             let previous = exits[i];
+            if previous.ty == TY_UNRESOLVED {
+                continue;
+            }
             let found = self.flow_fact_index(previous.key, flow_start);
             let actual = if found == NONE {
-                self.guard_value_type_before(previous.key, pos, flow_start).unwrap_or(TY_ERROR)
+                // A member may exist only after narrowing the root on one
+                // exit. Drop that fact if another exit has no such member.
+                let Some(incoming) = self.guard_value_type_before(previous.key, pos, flow_start) else {
+                    exits[i].ty = TY_UNRESOLVED;
+                    continue;
+                };
+                incoming
             } else {
                 exits[i].assignment |= self.flow_facts[found as usize].assignment;
                 self.flow_facts[found as usize].ty
@@ -16974,7 +17043,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if has_exit {
-                let incoming = self.guard_value_type_before(fact.key, pos, flow_start).unwrap_or(TY_ERROR);
+                let Some(incoming) = self.guard_value_type_before(fact.key, pos, flow_start) else { continue; };
                 fact.ty = self.union_of(fact.ty, incoming);
             }
             exits.push(fact);
@@ -17108,7 +17177,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let frame = &mut self.loop_frames[index];
-        if self.ast.node(frame.id).kind == NODE_WHILE_STATEMENT {
+        if matches!(self.ast.node(frame.id).kind, NODE_WHILE_STATEMENT | NODE_FOR_STATEMENT) {
             let entry = frame.entry;
             let prior = frame.breaks;
             let mut exits = core::mem::take(&mut frame.exits);
@@ -17520,7 +17589,7 @@ impl<'a> Checker<'a> {
         self.reachable = was_reachable && (iteration || condition_exit || frame.breaks);
         if condition_exit && !frame.breaks {
             self.apply_guard(guard, false);
-        } else if frame.breaks && node.kind == NODE_WHILE_STATEMENT {
+        } else if frame.breaks && matches!(node.kind, NODE_WHILE_STATEMENT | NODE_FOR_STATEMENT) {
             if condition_exit {
                 self.apply_guard(guard, false);
                 self.merge_control_exit(&mut frame.exits, 0, start, true, node.end);
