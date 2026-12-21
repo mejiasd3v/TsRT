@@ -2738,6 +2738,14 @@ impl<'a> Checker<'a> {
             self.flow_key(argument.node)
         };
         let Some(key) = key else {
+            // An assertion breaks the reference chain. The argument still
+            // has to type-check, but the predicate cannot narrow the source.
+            if matches!(expr.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
+                && matches!(self.ast.node(unwrap_parens(self.ast, expr.first_child)).kind,
+                    NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION)
+            {
+                return Ok(None);
+            }
             let assignment = expr.kind == NODE_BINARY_EXPRESSION
                 && self.ast.node(self.ast.node(expr.first_child).next_sibling).kind == Kind::EqualsToken as u16;
             if matches!(expr.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)

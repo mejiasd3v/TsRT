@@ -96,7 +96,12 @@ impl<'a> Checker<'a> {
             || self.union_range(right).is_some_and(|(start, end)| {
                 self.type_list[start..end].iter().any(|&arm| object_or_callback(arm))
             });
-        if !object && !right_object && !string && !self.is_type_parameter(right) {
+        // A boolean call can guard a numeric expression, including a bitmask
+        // on the value narrowed by a predicate. A mutable boolean identifier
+        // needs assignment flow to distinguish false from boolean.
+        let guarded_number = right == TY_NUMBER && left_kind == NODE_CALL_EXPRESSION
+            && matches!(left, TY_BOOLEAN | TY_TRUE | TY_FALSE);
+        if !object && !right_object && !string && !self.is_type_parameter(right) && !guarded_number {
             return Ok(None);
         }
         let pos = self.ast.first_token_start(left_node);
@@ -108,9 +113,11 @@ impl<'a> Checker<'a> {
         {
             self.error_at(pos, DIAG_ALWAYS_FALSY);
         }
-        let literal = unwrap_parens(self.ast, right_id);
+        let literal = if guarded_number { self.literal_origin(right_id) } else { unwrap_parens(self.ast, right_id) };
         let kind = self.ast.node(literal).kind;
         if truthy && (is_string_literal_expression(kind)
+            || guarded_number && (kind == NODE_CONDITIONAL_EXPRESSION
+                || kind == Kind::Identifier as u16 && literal != unwrap_non_null(self.ast, right_id))
             || matches!(kind, k if k == Kind::NumericLiteral as u16
                 || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16)
             || kind == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(literal).is_some())

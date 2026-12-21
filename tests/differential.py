@@ -94,6 +94,8 @@ def main():
                 "let b: boolean = false; try { b = true; } finally {} const v: true = b;",
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { const a: E.A = e; e |= E.B; }",
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { e |= E.B; break; }",
+                "declare function ready(): boolean; const one = 1; const value: false | 1 = ready() && one;",
+                "declare function ready(): boolean; declare const c: boolean; const k = c ? 1 : 2; const v: false | 1 | 2 = ready() && k;",
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)

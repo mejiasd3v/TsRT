@@ -1,0 +1,23 @@
+interface Bits { mask: number; }
+interface Box { value: Bits | string; }
+declare function isBits(value: unknown): value is Bits;
+declare function ready(): boolean;
+declare const input: Bits | string;
+declare const box: Box;
+const selected: false | number = isBits(input) && (input.mask & 8);
+const required: number = isBits(input) && (input.mask & 4);
+if (isBits(input) && (input.mask & 2)) {
+    const mask: number = input.mask;
+    const wrong: string = input;
+}
+const independent: string = ready() && (42 & 1);
+if (isBits((<Box>box).value)) {
+    const a: Bits = (<Box>box).value;
+    const b: Bits = box.value;
+}
+if (isBits((box as Box)["value"])) {
+    const c: Bits = (box as Box).value;
+}
+if (isBits(box.value)) {
+    const n: number = box.value.mask;
+}
