@@ -19,7 +19,7 @@
 use crate::parser::{
     Ast, NODE_ARRAY_BINDING_PATTERN, NODE_BINDING_ELEMENT, NODE_BLOCK, NODE_CASE_CLAUSE, NODE_ENUM_DECLARATION, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_OBJECT_BINDING_PATTERN,
     NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
-    NODE_CLASS_DECLARATION, NODE_CONSTRUCTOR, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT,
+    NODE_CLASS_DECLARATION, NODE_CLASS_EXPRESSION, NODE_CONSTRUCTOR, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT,
     NODE_FOR_STATEMENT, NODE_METHOD_DECLARATION, NODE_SWITCH_STATEMENT, NODE_TRY_STATEMENT,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
@@ -212,6 +212,16 @@ pub fn declaration_head(ast: &Ast, id: u32) -> u32 {
         return first;
     }
     ast.declaration_child(node)
+}
+
+pub fn class_contents(ast: &Ast, id: u32) -> u32 {
+    let node = ast.node(id);
+    let first = ast.declaration_child(node);
+    if first != NONE && ast.node(first).kind == Kind::Identifier as u16 {
+        ast.node(first).next_sibling
+    } else {
+        first
+    }
 }
 
 #[inline]
@@ -1564,7 +1574,7 @@ impl<'a> Binder<'a> {
     // The ordinary statement pass has already established the enclosing scopes.
     // Walk expressions only when needed and register each newly bound body's scopes
     // before visiting that body's nested callable expressions.
-    fn bind_callable_expressions(&mut self, first: u32, root_scope: u32) {
+    fn bind_nested_expressions(&mut self, first: u32, root_scope: u32) {
         let mut by_node = vec![NONE; self.ast.nodes.len()];
         self.register_scope_nodes(0, &mut by_node);
         let mut pending = vec![(first, root_scope, false)];
@@ -1574,6 +1584,10 @@ impl<'a> Binder<'a> {
                 if is_callable_expression(node.kind) || object_member && node.kind == NODE_METHOD_DECLARATION {
                     let start = self.scopes.len();
                     self.bind_callable_expression(id, enclosing);
+                    self.register_scope_nodes(start, &mut by_node);
+                } else if node.kind == NODE_CLASS_EXPRESSION {
+                    let start = self.scopes.len();
+                    self.bind_class_contents(id, enclosing, false);
                     self.register_scope_nodes(start, &mut by_node);
                 }
                 if node.first_child != NONE {
@@ -1595,17 +1609,22 @@ impl<'a> Binder<'a> {
         let target = self.namespace_target(id, local);
         self.declare_symbol(target, id, SYMBOL_CLASS, SYMBOL_CLASS_EXCLUDES);
         self.record_export_scope(id, target, local);
-        let class_scope = self.push_scope(id, local);
-        self.block_scope_container = class_scope;
         let name = declaration_head(self.ast, id);
         let ambient = self.project && ambient_declaration(self.ast, id);
+        let class_scope = self.bind_class_contents(id, local, ambient);
         if self.project && !ambient {
             let token = self.ast.node(name);
             if token.end - token.data == 4 || token.end - token.data == 9 {
                 self.check_strict_mode_eval_or_arguments(token.data, token.end, class_scope);
             }
         }
-        let mut child = self.ast.node(name).next_sibling;
+    }
+
+    fn bind_class_contents(&mut self, id: u32, parent: u32, ambient: bool) -> u32 {
+        let saved = self.block_scope_container;
+        let class_scope = self.push_scope(id, parent);
+        self.block_scope_container = class_scope;
+        let mut child = class_contents(self.ast, id);
         while child != NONE {
             let node = self.ast.node(child);
             let next = node.next_sibling;
@@ -1623,7 +1642,8 @@ impl<'a> Binder<'a> {
             }
             child = next;
         }
-        self.block_scope_container = local;
+        self.block_scope_container = saved;
+        class_scope
     }
 
     fn bind_variable_statement(&mut self, stmt_id: u32) {
@@ -1824,7 +1844,7 @@ impl<'a> Binder<'a> {
             let first = self.ast.node(self.ast.root).first_child;
             self.bind_each_statement_functions_first(first);
             if self.ast.nodes.iter().any(|node| {
-                if is_callable_expression(node.kind) {
+                if is_callable_expression(node.kind) || node.kind == NODE_CLASS_EXPRESSION {
                     return true;
                 }
                 if node.kind == crate::parser::NODE_OBJECT_LITERAL_EXPRESSION {
@@ -1839,7 +1859,7 @@ impl<'a> Binder<'a> {
                 }
                 false
             }) {
-                self.bind_callable_expressions(first, root_scope);
+                self.bind_nested_expressions(first, root_scope);
             }
         }
         BoundProgram {

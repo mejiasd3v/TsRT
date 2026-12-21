@@ -11,6 +11,9 @@ const DIAG_CLASS_BEFORE_DECLARATION: u32 = 2449;
 const DIAG_CLASS_NOT_CALLABLE: u32 = 2348;
 const DIAG_PROPERTY_NOT_INITIALIZED: u32 = 2564;
 const DIAG_PRIVATE_PROPERTY: u32 = 2341;
+const DIAG_INCORRECTLY_IMPLEMENTS: u32 = 2420;
+const DIAG_IMPLEMENTED_TYPE_NOT_OBJECT: u32 = 2422;
+const DIAG_INCOMPATIBLE_CLASS_MEMBER: u32 = 2416;
 
 impl<'a> Checker<'a> {
     pub(super) fn class_constructor(&self, ty: u32) -> Option<u32> {
@@ -74,7 +77,7 @@ impl<'a> Checker<'a> {
         let mut scope = self.current_scope;
         while scope != NONE {
             let entry = &self.bound.scopes[scope as usize];
-            if entry.kind == NODE_CLASS_DECLARATION {
+            if matches!(entry.kind, NODE_CLASS_DECLARATION | NODE_CLASS_EXPRESSION) {
                 let class = self.ast.node(entry.node_id);
                 if class.pos < member.pos && member.end < class.end {
                     // A nested class can use a private field of its containing class.
@@ -145,14 +148,98 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos: node.data, reason: "missing class scope" });
         }
         self.struct_depth += 1;
-        let result = self.build_class(symbol, class);
+        let result = self.build_class(symbol, class).map(|(instance, _)| instance);
         self.struct_depth -= 1;
         self.current_scope = saved_scope;
         result
     }
 
     fn class_members(&self, class: u32) -> u32 {
-        self.ast.node(declaration_head(self.ast, class)).next_sibling
+        crate::binder::class_contents(self.ast, class)
+    }
+
+    pub(super) fn guard_pending_class_method(&self, ty: u32, pos: u32) -> Result<(), CheckError> {
+        if !self.anonymous_classes.is_empty() && self.callable_type(ty)
+            .is_some_and(|signature| signature.type_sym_id == TY_UNRESOLVED && signature.table_mask & METHOD_CALLABLE != 0)
+        {
+            return Err(CheckError { pos, reason: "class method with a pending inferred return type" });
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_class_expression(&mut self, class: u32) -> Result<u32, CheckError> {
+        let node = self.ast.node(class);
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos: node.data, reason: "class expression nesting depth exceeded" });
+        }
+        let position = node.data;
+        if let Some((_, value)) = self.anonymous_classes.iter().find(|&&(id, _)| id == class) {
+            if *value == TY_RESOLVING {
+                return Err(CheckError { pos: position, reason: "recursive class expression" });
+            }
+            return Ok(*value);
+        }
+        if node.first_child != NONE && self.ast.node(node.first_child).kind == Kind::Identifier as u16 {
+            return Err(CheckError { pos: position, reason: "named class expression" });
+        }
+        let scope = self.node_scope[class as usize];
+        if scope == NONE {
+            return Err(CheckError { pos: position, reason: "missing class expression scope" });
+        }
+        let cache = self.anonymous_classes.len();
+        self.anonymous_classes.push((class, TY_RESOLVING));
+        let saved_scope = self.current_scope;
+        self.current_scope = scope;
+        self.struct_depth += 1;
+        let result = self.build_class(NONE, class);
+        self.struct_depth -= 1;
+        self.current_scope = saved_scope;
+        let (_, value) = result?;
+        self.anonymous_classes[cache].1 = value;
+        self.check_class_field_initializers(class)?;
+        Ok(value)
+    }
+
+    pub(super) fn check_class_expression_against(
+        &mut self, class: u32, target: u32, pos: u32, code: u32,
+    ) -> Result<u32, CheckError> {
+        let value = self.check_class_expression(class)?;
+        let before = self.diagnostics.len();
+        self.check_assignable(pos, target, value, code);
+        if self.opts.strict_null_checks && self.diagnostics.len() == before {
+            if let (Some(wanted), Some(offered)) = (
+                self.construct_signature(target), self.construct_signature(value),
+            ) {
+                let count = offered.table_mask & CALLABLE_TYPE_COUNT_MASK;
+                let wanted_count = wanted.table_mask & CALLABLE_TYPE_COUNT_MASK;
+                if count != 0 && count == wanted_count && wanted.prop_count == count && offered.prop_count == count {
+                    let start = self.bindings.len();
+                    for i in offered.prop_start..offered.prop_start + count {
+                        self.bindings.push(TypeBinding { parameter: self.type_list[i as usize], argument: TY_UNRESOLVED });
+                    }
+                    self.infer_type_argument(offered.type_sym_id, wanted.type_sym_id, start, 0, false);
+                    for i in 0..count as usize {
+                        if self.bindings[start + i].argument == TY_UNRESOLVED {
+                            self.bindings[start + i].argument = self.type_list[wanted.prop_start as usize + i];
+                        }
+                    }
+                    let actual = self.substitute_type(offered.type_sym_id, start, pos, 0);
+                    self.bindings.truncate(start);
+                    if !self.is_assignable(wanted.type_sym_id, actual?) {
+                        self.error_at(pos, code);
+                    }
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    fn construct_signature(&self, value: u32) -> Option<StructType> {
+        let signature = self.construct_target(value);
+        if signature == NONE {
+            return None;
+        }
+        self.callable_type(signature)
     }
 
     fn class_base(&mut self, heritage: u32) -> Result<(u32, u32), CheckError> {
@@ -252,7 +339,7 @@ impl<'a> Checker<'a> {
         Ok((optional, next, NONE))
     }
 
-    fn build_class(&mut self, symbol: u32, class: u32) -> Result<u32, CheckError> {
+    fn build_class(&mut self, symbol: u32, class: u32) -> Result<(u32, u32), CheckError> {
         let first = self.class_members(class);
         let (mut member, type_count) = self.skip_type_parameters(first);
         if type_count > CALLABLE_TYPE_COUNT_MASK {
@@ -261,9 +348,23 @@ impl<'a> Checker<'a> {
         self.prepare_type_parameters(first, type_count)?;
         let mut base = NONE;
         let mut parent_signature = NONE;
-        if member != NONE && self.ast.node(member).kind == NODE_HERITAGE_CLAUSE {
+        if member != NONE && self.ast.node(member).kind == NODE_HERITAGE_CLAUSE
+            && self.ast.node(member).flags == Kind::ExtendsKeyword as u16
+        {
+            if symbol == NONE {
+                return Err(CheckError { pos: self.ast.node(member).data, reason: "class expression with a base class" });
+            }
             (base, parent_signature) = self.class_base(member)?;
             member = self.ast.node(member).next_sibling;
+        }
+        let mut implements = NONE;
+        if member != NONE && self.ast.node(member).kind == NODE_HERITAGE_CLAUSE {
+            let clause = self.ast.node(member);
+            if symbol != NONE || clause.flags != Kind::ImplementsKeyword as u16 {
+                return Err(CheckError { pos: clause.data, reason: "qualified or implemented class heritage" });
+            }
+            implements = clause.first_child;
+            member = clause.next_sibling;
         }
         let instance = self.alloc_struct_slot(STRUCT_OBJECT, symbol);
         let properties = self.prop_scratch.len();
@@ -274,6 +375,7 @@ impl<'a> Checker<'a> {
         }
         let receiver_start = self.class_receivers.len();
         let mut constructor = NONE;
+        let mut inferred = Vec::new();
         let mut required_initializers = Vec::new();
         while member != NONE {
             let node = *self.ast.node(member);
@@ -282,23 +384,26 @@ impl<'a> Checker<'a> {
                     if constructor != NONE || base != NONE {
                         return Err(CheckError { pos: node.data, reason: "derived or overloaded constructor" });
                     }
-                    constructor = self.register_class_callable(member, NONE, self.class_member_name(member)?, instance)?;
+                    constructor = self.register_class_callable(member, NONE, self.class_member_name(member)?, instance, false)?;
                 }
                 NODE_PROPERTY_DECLARATION | NODE_METHOD_DECLARATION => {
                     let name = self.class_member_name(member)?;
                     let flags = self.class_property_flags(node.first_child, name);
                     let (ty, optional) = if node.kind == NODE_METHOD_DECLARATION {
                         let method = self.register_class_callable(
-                            member, name, self.ast.node(name).next_sibling, instance,
+                            member, name, self.ast.node(name).next_sibling, instance, symbol == NONE,
                         )?;
-                        let ret = self.functions[method as usize].ret_ty;
-                        (self.callable_value(method as usize, ret, true)?, false)
+                        let method = method as usize;
+                        if self.functions[method].ret_ty == TY_UNRESOLVED {
+                            inferred.push((member, method));
+                        }
+                        (self.class_method_type(method)?, false)
                     } else {
                         let (optional, annotation, initializer) = self.class_field_parts(member, name)?;
                         let ty = if annotation != NONE {
                             self.parse_annotation(annotation)?
                         } else {
-                            self.infer_class_field(initializer, flags & READONLY_PROP != 0)?
+                            self.infer_class_field(initializer, flags & READONLY_PROP != 0, symbol == NONE)?
                         };
                         if self.opts.strict_null_checks && !optional && initializer == NONE
                             && !self.is_assignable(ty, TY_UNDEFINED)
@@ -333,8 +438,10 @@ impl<'a> Checker<'a> {
         let signature = self.finish_class_constructor(first, type_count, constructor, parent_signature, instance)?;
         let value = self.alloc_struct_slot(STRUCT_CLASS_VALUE, symbol);
         self.struct_types[(value - TY_STRUCT_BASE) as usize].prop_start = signature;
-        self.type_sym_types[symbol as usize] = instance;
-        self.sym_types[symbol as usize] = value;
+        if symbol != NONE {
+            self.type_sym_types[symbol as usize] = instance;
+            self.sym_types[symbol as usize] = value;
+        }
 
         // Class shapes can be resolved lazily from annotations. Body checking
         // is performed by the same function pass that checks named functions.
@@ -350,7 +457,26 @@ impl<'a> Checker<'a> {
             }
             i += 1;
         }
-        Ok(instance)
+        if !inferred.is_empty() {
+            let properties = self.struct_types[(instance - TY_STRUCT_BASE) as usize].prop_start as usize;
+            for (member, method) in inferred {
+                let result = self.get_return_type_of_fn(method)?;
+                if result == instance {
+                    return Err(CheckError { pos: self.ast.node(member).data, reason: "inferred class receiver return" });
+                }
+                let name = self.class_member_name(member)?;
+                let mut storage = [0; 16];
+                let property = self.named_property(member, name)?;
+                let key = self.property_key(property, &mut storage);
+                let (index, _) = self.lookup_key_in_object(instance, key, property.hash).unwrap();
+                self.props[properties + index as usize].ty = self.class_method_type(method)?;
+            }
+        }
+        while implements != NONE {
+            self.check_class_implements(class, instance, implements)?;
+            implements = self.ast.node(implements).next_sibling;
+        }
+        Ok((instance, value))
     }
 
     fn class_property_flags(&self, mut modifier: u32, name: u32) -> u32 {
@@ -367,19 +493,75 @@ impl<'a> Checker<'a> {
         flags
     }
 
-    fn infer_class_field(&mut self, initializer: u32, readonly: bool) -> Result<u32, CheckError> {
+    fn check_class_implements(&mut self, class: u32, instance: u32, annotation: u32) -> Result<(), CheckError> {
+        let target = self.resolve_type_node(annotation)?;
+        if target == TY_ERROR {
+            return Ok(());
+        }
+        let view = self.intersection_object_context(target).unwrap_or(target);
+        if !self.is_struct_object(view) {
+            self.error_at(self.ast.first_token_start(annotation), DIAG_IMPLEMENTED_TYPE_NOT_OBJECT);
+            return Ok(());
+        }
+        if self.is_assignable(target, instance) {
+            return Ok(());
+        }
+        let before = self.diagnostics.len();
+        let mut class_error = false;
+        let shape = self.struct_types[(view - TY_STRUCT_BASE) as usize];
+        for i in shape.prop_start..shape.prop_start + shape.prop_count {
+            let expected = self.props[i as usize];
+            let mut storage = [0; 16];
+            let key = self.property_key(expected, &mut storage);
+            if let Some((_, actual)) = self.lookup_key_in_object(instance, key, expected.hash) {
+                if !self.private_property_assignable(expected, instance, key) {
+                    class_error = true;
+                    continue;
+                }
+                let want = self.member_with_receiver(expected.ty, instance);
+                let got = self.member_with_receiver(actual.ty, instance);
+                if actual.is_optional() && !expected.is_optional() || !self.is_assignable(want, got) {
+                    let name = self.class_member_name(actual.node_id())?;
+                    self.error_at(self.ast.node(name).data, DIAG_INCOMPATIBLE_CLASS_MEMBER);
+                }
+            } else {
+                class_error |= !expected.is_optional();
+            }
+        }
+        if class_error || before == self.diagnostics.len() {
+            self.error_at(self.ast.node(class).data, DIAG_INCORRECTLY_IMPLEMENTS);
+        }
+        Ok(())
+    }
+
+    fn infer_class_field(&mut self, initializer: u32, readonly: bool, anonymous: bool) -> Result<u32, CheckError> {
         let inner = unwrap_parens(self.ast, initializer);
         let kind = self.ast.node(inner).kind;
-        if !matches!(kind, k if k == Kind::NumericLiteral as u16 || k == Kind::StringLiteral as u16
-            || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16)
-        {
+        let literal = matches!(kind, k if k == Kind::NumericLiteral as u16 || k == Kind::StringLiteral as u16
+            || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16);
+        if !literal && !(anonymous && kind == NODE_CALL_EXPRESSION) {
             return Err(CheckError { pos: self.ast.first_token_start(initializer), reason: "nonliteral unannotated class field" });
         }
-        let ty = self.check_expr(initializer)?;
-        if readonly {
+        let saved = self.current_fn_id;
+        self.current_fn_id = NONE;
+        let ty = self.check_expr(initializer);
+        self.current_fn_id = saved;
+        let ty = ty?;
+        if readonly && literal {
             return self.intern_literal(inner);
         }
         Ok(self.literal_base(ty))
+    }
+
+    fn class_method_type(&mut self, method: usize) -> Result<u32, CheckError> {
+        let function = &self.functions[method];
+        let ret = if function.ret_type_node != NONE && self.ast.node(function.ret_type_node).kind == NODE_THIS_TYPE {
+            self.has_receiver_methods = true;
+            TY_THIS_RETURN
+        } else {
+            function.ret_ty
+        };
+        self.callable_value(method, ret, true)
     }
 
     fn finish_class_constructor(
@@ -462,7 +644,7 @@ impl<'a> Checker<'a> {
     }
 
     fn register_class_callable(
-        &mut self, member: u32, name: u32, first: u32, receiver: u32,
+        &mut self, member: u32, name: u32, first: u32, receiver: u32, allow_inferred_return: bool,
     ) -> Result<u32, CheckError> {
         let node = *self.ast.node(member);
         let scope = self.node_scope[member as usize];
@@ -494,14 +676,21 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos: self.ast.node(current).data, reason: "class method modifier" });
             }
             annotation = current;
-            (result, predicate) = self.callable_return_annotation(current, first, param_start)?;
+            if self.ast.node(current).kind == NODE_THIS_TYPE && allow_inferred_return {
+                result = receiver;
+            } else {
+                (result, predicate) = self.callable_return_annotation(current, first, param_start)?;
+            }
             current = self.ast.node(current).next_sibling;
         }
         if current == NONE {
             return Err(CheckError { pos: node.data, reason: "class callable without an implementation" });
         }
         if annotation == NONE && node.kind != NODE_CONSTRUCTOR && self.ast.node(current).first_child != NONE {
-            return Err(CheckError { pos: node.data, reason: "class method without a return annotation" });
+            if !allow_inferred_return {
+                return Err(CheckError { pos: node.data, reason: "class method without a return annotation" });
+            }
+            result = TY_UNRESOLVED;
         }
         let signature_flags = self.signature_flags(&arity, type_count, node.data)?;
         let id = self.functions.len() as u32;
@@ -534,6 +723,10 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos: self.ast.node(class).data, reason: "missing class declaration symbol" });
         }
         self.resolve_class(symbol)?;
+        self.check_class_field_initializers(class)
+    }
+
+    fn check_class_field_initializers(&mut self, class: u32) -> Result<(), CheckError> {
         let saved_scope = self.current_scope;
         let saved_fn = self.current_fn_id;
         let saved_floor = self.flow_floor;

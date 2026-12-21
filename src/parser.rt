@@ -2004,15 +2004,15 @@ impl<'a> Parser<'a> {
 
     fn parse_class(&mut self, kind: u16, modifiers: DeclarationModifiers, inherited_ambient: bool) -> u32 {
         let (pos, start) = self.declaration_start(modifiers.first);
-        if kind == NODE_CLASS_EXPRESSION {
-            self.require_type_semantics(self.token_start(), "class expression");
-        }
         self.next_token(); // class
         let mut first = modifiers.first;
         let mut last = modifiers.last;
         if kind == NODE_CLASS_DECLARATION
             || self.token != Kind::ImplementsKeyword && is_binding_identifier_kind(self.token)
         {
+            if kind == NODE_CLASS_EXPRESSION {
+                self.require_type_semantics(start, "class expression");
+            }
             let name = self.parse_binding_identifier();
             if self.error.is_some() {
                 return NONE;

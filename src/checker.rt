@@ -80,7 +80,7 @@ use crate::parser::{
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
     NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT,
-    NODE_CALL_SIGNATURE, NODE_CLASS_DECLARATION, NODE_CONSTRUCTOR, NODE_CONSTRUCTOR_TYPE,
+    NODE_CALL_SIGNATURE, NODE_CLASS_DECLARATION, NODE_CLASS_EXPRESSION, NODE_CONSTRUCTOR, NODE_CONSTRUCTOR_TYPE,
     NODE_CONSTRUCT_SIGNATURE, NODE_NEW_EXPRESSION, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::{
@@ -1870,6 +1870,7 @@ struct Checker<'a> {
     functions: Vec<FnInfo>,
     has_classes: bool,
     private_object_shapes: Vec<u64>,
+    anonymous_classes: Vec<(u32, u32)>,
     class_receivers: Vec<(u32, u32)>,
     object_method_receivers: Vec<ObjectMethodReceiver>,
     params: Vec<ParamInfo>,
@@ -1927,7 +1928,7 @@ impl<'a> Checker<'a> {
         let mut si = 0usize;
         let mut has_classes = false;
         while si < scope_count {
-            has_classes |= bound.scopes[si].kind == NODE_CLASS_DECLARATION;
+            has_classes |= matches!(bound.scopes[si].kind, NODE_CLASS_DECLARATION | NODE_CLASS_EXPRESSION);
             let nid = bound.scopes[si].node_id;
             if nid != NONE && (nid as usize) < node_count {
                 node_scope[nid as usize] = si as u32;
@@ -2010,6 +2011,7 @@ impl<'a> Checker<'a> {
             functions: Vec::with_capacity(fn_cap),
             has_classes,
             private_object_shapes: Vec::new(),
+            anonymous_classes: Vec::new(),
             class_receivers: Vec::new(),
             object_method_receivers: Vec::new(),
             params: Vec::with_capacity(fn_cap * 2),
@@ -11731,6 +11733,9 @@ impl<'a> Checker<'a> {
         let target = self.unwrap_no_infer(target);
         let inner_id = unwrap_parens(self.ast, expr_id);
         let ik = self.ast.node(inner_id).kind;
+        if ik == NODE_CLASS_EXPRESSION && target != TY_UNRESOLVED {
+            return self.check_class_expression_against(inner_id, target, diag_pos, fallback_code);
+        }
         if is_callable_expression(ik) {
             let got = self.check_callable_expression(inner_id, target)?;
             self.check_callable_assignment(inner_id, diag_pos, target, got, fallback_code);
@@ -12165,6 +12170,7 @@ impl<'a> Checker<'a> {
         self.guard_readonly_array_method(obj_ty, prop_bytes, prop_node.data)?;
         let change = self.access_change(mode, obj_id, obj_pos, prop_node.data);
         if let Some(ty) = self.read_named_access(obj_ty, prop_bytes, hash, change) {
+            self.guard_pending_class_method(ty, prop_node.data)?;
             if mode == AccessMode::Read && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
                     return Ok(self.flow_type(key, ty));
@@ -12557,6 +12563,7 @@ impl<'a> Checker<'a> {
         }
         let change = self.access_change(mode, base_id, base_pos, idx_pos);
         if let Some(ty) = self.read_known_element(base_ty, idx_ty, inner_idx, change) {
+            self.guard_pending_class_method(ty, idx_pos)?;
             if !writing && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
                     return Ok(self.flow_type(key, ty));
@@ -13269,6 +13276,9 @@ impl<'a> Checker<'a> {
         }
         if k == NODE_NEW_EXPRESSION {
             return self.check_new(id, TY_UNRESOLVED);
+        }
+        if k == NODE_CLASS_EXPRESSION {
+            return self.check_class_expression(id);
         }
         if k == NODE_AS_EXPRESSION || k == NODE_TYPE_ASSERTION_EXPRESSION {
             return self.check_type_assertion(id);
@@ -14286,6 +14296,14 @@ impl<'a> Checker<'a> {
             && self.ast.node(self.functions[self.current_fn_id as usize].node_id).kind == NODE_CONSTRUCTOR
         {
             return Err(CheckError { pos: ret_node.data, reason: "value returned by a constructor" });
+        }
+        if !self.anonymous_classes.is_empty() && self.current_fn_id != NONE {
+            let function = &self.functions[self.current_fn_id as usize];
+            if function.ret_type_node != NONE && self.ast.node(function.ret_type_node).kind == NODE_THIS_TYPE
+                && self.ast.node(unwrap_parens(self.ast, expr_id)).kind != Kind::ThisKeyword as u16
+            {
+                return Err(CheckError { pos: self.ast.first_token_start(expr_id), reason: "polymorphic this return expression" });
+            }
         }
         let save_direct_self = self.direct_self_call;
         if self.current_fn_ret_expected == TY_UNRESOLVED && self.current_fn_id != NONE {
