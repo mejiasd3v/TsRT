@@ -456,17 +456,21 @@ enum Choice { None, Some }
 declare const choice: Match | Choice.Some;
 const missingNone: Match | Choice.Some = on() && choice;
 const withNone: Match | Choice = on() && choice;
+const visible = pattern && pattern.index && stamp() !== 0 && stamp() > 0;
+const withIndex: 0 | boolean = visible;
+const withoutIndex: boolean = visible;
+if (visible === 0) { const only: 0 = visible; }
 """)
     assert DIAGNOSTIC.findall(check("base.json", 2)) == [
         "source.ts(6,7): error TS2322", "source.ts(7,7): error TS2322", "source.ts(8,7): error TS2322",
         "source.ts(10,7): error TS2322", "source.ts(12,7): error TS2322", "source.ts(16,11): error TS2322",
         "source.ts(19,7): error TS2322", "source.ts(21,7): error TS2322", "source.ts(22,7): error TS2322",
-        "source.ts(25,7): error TS2322", "source.ts(26,7): error TS2322",
+        "source.ts(25,7): error TS2322", "source.ts(26,7): error TS2322", "source.ts(29,7): error TS2322",
     ]
     assert DIAGNOSTIC.findall(check("loose.json", 2)) == [
         "source.ts(10,7): error TS2322", "source.ts(12,7): error TS2322",
         "source.ts(13,7): error TS2322", "source.ts(16,11): error TS2322",
-        "source.ts(21,7): error TS2322", "source.ts(25,7): error TS2322",
+        "source.ts(21,7): error TS2322", "source.ts(25,7): error TS2322", "source.ts(30,5): error TS2367",
     ]
 
     # A closed recursive interface need not be traversed to infer the callback return type.

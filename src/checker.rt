@@ -15597,7 +15597,7 @@ impl<'a> Checker<'a> {
                 self.preserve_in_condition_guard(id, left_id, right_id, left_guard, and, flow_checkpoint)?;
             }
             let structural_and = if and {
-                self.check_structural_and(left_id, left, right_id, right)?
+                self.check_structural_and(left_id, left, right_id, right, flow_checkpoint)?
             } else {
                 None
             };

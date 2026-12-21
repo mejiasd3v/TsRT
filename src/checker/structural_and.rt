@@ -39,8 +39,35 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn is_comparison(&self, id: u32) -> bool {
+        let expr = self.ast.node(unwrap_parens(self.ast, id));
+        if expr.kind != NODE_BINARY_EXPRESSION {
+            return false;
+        }
+        let op = self.ast.node(expr.first_child).next_sibling;
+        matches!(op_category(self.ast.node(op).kind), 1 | 2)
+    }
+
+    // Assignments and conditionals can widen a known literal to number.
+    // Only take a fresh numeric guard from a member or arithmetic result.
+    fn numeric_guard(&self, id: u32) -> bool {
+        let mut expr = self.ast.node(id);
+        if expr.kind == NODE_BINARY_EXPRESSION {
+            let op = self.ast.node(self.ast.node(expr.first_child).next_sibling);
+            if op.kind != Kind::AmpersandAmpersandToken as u16 {
+                return matches!(op_category(op.kind), 3..=5);
+            }
+            // A previous comparison in the chain can already carry zero.
+            if self.is_comparison(op.next_sibling) {
+                return true;
+            }
+            expr = self.ast.node(unwrap_parens(self.ast, op.next_sibling));
+        }
+        matches!(expr.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
+    }
+
     pub(super) fn check_structural_and(
-        &mut self, left_id: u32, left: u32, right_id: u32, right: u32,
+        &mut self, left_id: u32, left: u32, right_id: u32, right: u32, checkpoint: usize,
     ) -> Result<Option<StructuralAnd>, CheckError> {
         let left_node = unwrap_parens(self.ast, left_id);
         let left_kind = self.ast.node(left_node).kind;
@@ -52,6 +79,7 @@ impl<'a> Checker<'a> {
         let mut object = false;
         let mut string = false;
         let mut empty_string = false;
+        let mut zero = false;
         let mut truthy = false;
         let mut falsy = 0u32;
         let range = self.union_range(left);
@@ -80,6 +108,11 @@ impl<'a> Checker<'a> {
                     empty_string = true;
                     truthy = true;
                 }
+            } else if (arm == TY_NUMBER || self.number_literal_value(arm) == Some(0.0))
+                && right == TY_BOOLEAN && self.is_comparison(right_id) && self.numeric_guard(left_node)
+            {
+                zero = true;
+                truthy |= arm == TY_NUMBER;
             } else if arm == TY_BOOLEAN {
                 truthy = true;
                 falsy |= 1 << TY_FALSE;
@@ -91,6 +124,10 @@ impl<'a> Checker<'a> {
                 return Ok(None);
             }
         }
+        // A conditional write needs separate assignment facts for each branch.
+        if zero && self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment) {
+            return Ok(None);
+        }
         let object_or_callback = |ty| self.is_logical_object(ty) || self.callable_type(ty).is_some();
         let right_object = object_or_callback(right)
             || self.union_range(right).is_some_and(|(start, end)| {
@@ -101,7 +138,7 @@ impl<'a> Checker<'a> {
         // needs assignment flow to distinguish false from boolean.
         let guarded_number = right == TY_NUMBER && left_kind == NODE_CALL_EXPRESSION
             && matches!(left, TY_BOOLEAN | TY_TRUE | TY_FALSE);
-        if !object && !right_object && !string && !self.is_type_parameter(right) && !guarded_number {
+        if !object && !right_object && !string && !zero && !self.is_type_parameter(right) && !guarded_number {
             return Ok(None);
         }
         let pos = self.ast.first_token_start(left_node);
@@ -124,7 +161,7 @@ impl<'a> Checker<'a> {
         {
             return Err(CheckError { pos: self.ast.first_token_start(right_id), reason: "logical operator literal widening" });
         }
-        let evaluation = if !truthy { Some(false) } else if falsy == 0 && !empty_string { Some(true) } else { None };
+        let evaluation = if !truthy { Some(false) } else if falsy == 0 && !empty_string && !zero { Some(true) } else { None };
         let scratch = self.union_scratch.len();
         // Loose mode takes the possible falsy values from the widened
         // right side. If the right type is Match | 1, the result includes 0.
@@ -152,6 +189,10 @@ impl<'a> Checker<'a> {
                 if falsy & (1 << ty) != 0 {
                     self.push_union_arm(ty);
                 }
+            }
+            if zero {
+                let value = self.intern_number_literal(0.0);
+                self.push_union_arm(value);
             }
             if empty_string {
                 let empty = self.intern_string_range(pos, pos);
@@ -264,16 +305,10 @@ impl<'a> Checker<'a> {
         {
             // Only true survives the comparison. Overlapping Boolean
             // shapes need different union reduction or equality narrowing.
-            if left == TY_BOOLEAN && self.is_logical_object(right)
+            if left == TY_BOOLEAN && self.is_comparison(left_id) && self.is_logical_object(right)
                 && !self.is_assignable(right, TY_TRUE) && !self.is_assignable_to_boxed(BOX_BOOLEAN, right)
             {
-                let comparison = self.ast.node(unwrap_parens(self.ast, left_id));
-                if comparison.kind == NODE_BINARY_EXPRESSION {
-                    let op = self.ast.node(comparison.first_child).next_sibling;
-                    if matches!(op_category(self.ast.node(op).kind), 1 | 2) {
-                        return Some(self.union_of(TY_TRUE, right));
-                    }
-                }
+                return Some(self.union_of(TY_TRUE, right));
             }
             // The relation checks each arm and resolves deferred intersections.
             // Class pairs also require a derivation check before reduction.

@@ -113,6 +113,7 @@ def main():
                 'if ("y" in r) { const yy: number = r.y; }',
                 "interface V { valueOf(): boolean; } declare const n: number, v: V; "
                 "const r = n > 0 || v; if (r === true) { const t: true = r; }",
+                "declare const a: number[]; let x: number; if (a.length && (x = 1) === a[0]) { const n: number = x; }",
                 "interface P { [k: string]: number; a: number; } declare const p: P | undefined; "
                 "declare const u: { a: number; b: number } | { a: number; c: number }; const s: string = (p || u).b;",
             )
