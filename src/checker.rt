@@ -1937,6 +1937,8 @@ struct Checker<'a> {
     resolving_types: Vec<u32>,
     resolving_type_argument: bool,
     deferred_property_type_argument: Option<(u32, u32)>,
+    recursive_member_annotation: u32,
+    has_recursive_member_unions: bool,
     interface_alias_floor: usize,
     resolving_iface_bases: Vec<(u32, bool)>,
     alias_chain_guard: Vec<u32>,
@@ -2088,6 +2090,8 @@ impl<'a> Checker<'a> {
             resolving_types: Vec::new(),
             resolving_type_argument: false,
             deferred_property_type_argument: None,
+            recursive_member_annotation: NONE,
+            has_recursive_member_unions: false,
             interface_alias_floor: 0,
             resolving_iface_bases: Vec::new(),
             alias_chain_guard: Vec::new(),
@@ -2402,7 +2406,7 @@ impl<'a> Checker<'a> {
             }
         };
         if key.property == NONE {
-            return Some(self.resolved_property_alias_type(ty));
+            return Some(self.resolved_member_union(ty));
         }
         let name = self.flow_property_name(key.property);
         let prop = self.read_named_access(ty, name, hash_bytes(name), None)?;
@@ -7197,9 +7201,21 @@ impl<'a> Checker<'a> {
                 return Ok(ty);
             }
             let start = self.union_scratch.len();
+            let allow_recursive_arms = self.recursive_member_annotation != NONE
+                && self.is_recursive_member_union(id);
             let mut arm = n.first_child;
             while arm != NONE {
-                let ty = self.resolve_type_node(arm)?;
+                let alias = if allow_recursive_arms {
+                    self.recursive_member_alias(arm, self.interface_alias_floor)
+                } else {
+                    None
+                };
+                let ty = if let Some(alias) = alias {
+                    self.has_recursive_member_unions = true;
+                    self.defer_generic_interface_ref(alias, self.bindings.len())
+                } else {
+                    self.resolve_type_node(arm)?
+                };
                 self.push_union_arm(ty);
                 arm = self.ast.node(arm).next_sibling;
             }
@@ -7500,11 +7516,37 @@ impl<'a> Checker<'a> {
         if let Some(ty) = self.defer_recursive_property_type(id) {
             return Ok(ty);
         }
-        let previous = self.deferred_property_type_argument;
+        let previous_argument = self.deferred_property_type_argument;
+        let previous_annotation = self.recursive_member_annotation;
         self.deferred_property_type_argument = self.recursive_property_type_argument(id);
+        if self.interface_member && self.resolving_type_argument && self.interface_alias_floor != 0 {
+            self.recursive_member_annotation = id;
+        }
         let result = self.resolve_type_node(id);
-        self.deferred_property_type_argument = previous;
+        self.recursive_member_annotation = previous_annotation;
+        self.deferred_property_type_argument = previous_argument;
         result
+    }
+
+    fn is_recursive_member_union(&self, union: u32) -> bool {
+        if self.interface_alias_floor == 0 || !self.resolving_type_argument {
+            return false;
+        }
+        // Only a member's annotation or a named alias reached from it may
+        // close the cycle. An alias introduced inside the member is too late.
+        let mut root = self.recursive_member_annotation;
+        if !self.interface_member {
+            if self.resolving_types.len() <= self.interface_alias_floor {
+                return false;
+            }
+            let alias = self.resolving_types[self.resolving_types.len() - 1];
+            let declaration = declaration_head(self.ast, self.bound.symbols[alias as usize].type_decl);
+            root = self.ast.node(declaration).next_sibling;
+        }
+        while root != NONE && self.ast.node(root).kind == NODE_PARENTHESIZED_TYPE {
+            root = self.ast.node(root).first_child;
+        }
+        root == union
     }
 
     fn defer_recursive_property_type(&mut self, id: u32) -> Option<u32> {
@@ -7542,6 +7584,10 @@ impl<'a> Checker<'a> {
         if !self.interface_member || !self.resolving_type_argument || self.resolving_types.is_empty() {
             return None;
         }
+        self.recursive_member_alias(id, self.resolving_types.len())
+    }
+
+    fn recursive_member_alias(&self, id: u32, limit: usize) -> Option<u32> {
         if id == NONE {
             return None;
         }
@@ -7555,8 +7601,8 @@ impl<'a> Checker<'a> {
         }
         let alias = self.member_annotation_symbol(annotation.first_child)?;
         let info = &self.bound.symbols[alias as usize];
-        if info.flags & SYMBOL_TYPE_ALIAS == 0 || !self.resolving_types.contains(&alias)
-            || self.type_sym_types[alias as usize] != TY_RESOLVING
+        if info.flags & SYMBOL_TYPE_ALIAS == 0 || self.type_sym_types[alias as usize] != TY_RESOLVING
+            || !self.resolving_types[..limit].contains(&alias)
         {
             return None;
         }
@@ -9141,6 +9187,9 @@ impl<'a> Checker<'a> {
             self.resolving_types.pop();
             self.current_scope = save_scope;
             let resolved = res?;
+            if self.has_recursive_member_unions && self.recursive_union_has_alias(resolved, sym_id, 0) {
+                return Err(CheckError { pos: self.ast.node(name_id).data, reason: "recursive generic type argument" });
+            }
             self.type_sym_types[sym_id as usize] = resolved;
             return Ok(resolved);
         }
@@ -12628,7 +12677,7 @@ impl<'a> Checker<'a> {
         fallback_code: u32,
         capture_members: bool,
     ) -> Result<u32, CheckError> {
-        let target = self.resolved_property_alias_type(self.unwrap_no_infer(target));
+        let target = self.resolved_member_union(self.unwrap_no_infer(target));
         let expression = unwrap_parens(self.ast, expr_id);
         let asserted_operand = unwrap_non_null(self.ast, expression);
         let operand_kind = self.ast.node(asserted_operand).kind;

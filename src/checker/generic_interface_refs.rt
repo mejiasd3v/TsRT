@@ -8,17 +8,67 @@ impl<'a> Checker<'a> {
             && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_GENERIC_INTERFACE_REF
     }
 
+    fn deferred_member_alias(&self, ty: u32) -> Option<u32> {
+        if !self.has_generic_interface_refs || !self.has_generic_interface_ref(ty) {
+            return None;
+        }
+        let symbol = self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id;
+        (self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_ALIAS != 0).then_some(symbol)
+    }
+
     pub(super) fn resolved_property_alias_type(&self, ty: u32) -> u32 {
-        if self.has_generic_interface_refs && self.has_generic_interface_ref(ty) {
-            let symbol = self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id;
-            if self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_ALIAS != 0 {
-                let target = self.type_sym_types[symbol as usize];
-                if !matches!(target, TY_UNRESOLVED | TY_RESOLVING) {
-                    return target;
-                }
+        if let Some(alias) = self.deferred_member_alias(ty) {
+            let target = self.type_sym_types[alias as usize];
+            if !matches!(target, TY_UNRESOLVED | TY_RESOLVING) {
+                return target;
             }
         }
         ty
+    }
+
+    pub(super) fn recursive_union_has_alias(&self, ty: u32, alias: u32, depth: u32) -> bool {
+        if let Some(symbol) = self.deferred_member_alias(ty) {
+            if symbol == alias || depth >= MAX_STRUCT_DEPTH {
+                return true;
+            }
+            let target = self.type_sym_types[symbol as usize];
+            return !matches!(target, TY_UNRESOLVED | TY_RESOLVING)
+                && self.recursive_union_has_alias(target, alias, depth + 1);
+        }
+        self.union_range(ty).is_some_and(|(start, end)| {
+            self.type_list[start..end].iter().any(|&arm| self.recursive_union_has_alias(arm, alias, depth))
+        })
+    }
+
+    pub(super) fn resolved_member_union(&mut self, ty: u32) -> u32 {
+        let ty = self.resolved_property_alias_type(ty);
+        if !self.has_recursive_member_unions {
+            return ty;
+        }
+        let Some((start, end)) = self.union_range(ty) else { return ty; };
+        let Some(first) = (start..end).find(|&index| {
+            let arm = self.type_list[index];
+            self.resolved_property_alias_type(arm) != arm
+        }) else { return ty; };
+        let scratch = self.union_scratch.len();
+        self.union_scratch.extend_from_slice(&self.type_list[start..first]);
+        for index in first..end {
+            self.push_resolved_member_union_arms(self.type_list[index], 0);
+        }
+        self.finish_union(scratch)
+    }
+
+    fn push_resolved_member_union_arms(&mut self, ty: u32, depth: u32) {
+        let resolved = self.resolved_property_alias_type(ty);
+        if resolved != ty && depth < MAX_STRUCT_DEPTH {
+            if let Some((start, end)) = self.union_range(resolved) {
+                for index in start..end {
+                    self.push_resolved_member_union_arms(self.type_list[index], depth + 1);
+                }
+                return;
+            }
+        }
+        self.push_union_arm(resolved);
     }
 
     pub(super) fn member_returns_current_interface(&self, ty: u32, owner: u32) -> bool {
