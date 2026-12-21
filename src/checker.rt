@@ -2816,7 +2816,7 @@ impl<'a> Checker<'a> {
             ty = self.unwrap_no_infer(ty);
             let bound = self.type_parameter_constraint(ty);
             if bound == TY_UNRESOLVED {
-                return ty;
+                return self.resolved_property_alias_type(ty);
             }
             ty = bound;
         }
@@ -7449,8 +7449,51 @@ impl<'a> Checker<'a> {
     }
 
     fn resolve_property_type(&mut self, id: u32, optional: u32) -> Result<u32, CheckError> {
-        let ty = if id != NONE { self.resolve_type_node(id)? } else { TY_ANY };
+        let ty = if id == NONE {
+            TY_ANY
+        } else if let Some(alias) = self.recursive_interface_property_alias(id) {
+            self.defer_generic_interface_ref(alias, self.bindings.len())
+        } else {
+            self.resolve_type_node(id)?
+        };
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
+    }
+
+    fn recursive_interface_property_alias(&self, id: u32) -> Option<u32> {
+        if !self.interface_member || !self.resolving_type_argument || self.resolving_types.is_empty() {
+            return None;
+        }
+        let annotation = self.ast.node(id);
+        if annotation.kind != parser::NODE_TYPE_REFERENCE || annotation.first_child == NONE {
+            return None;
+        }
+        let name = self.ast.node(annotation.first_child);
+        if name.kind != Kind::Identifier as u16 || name.next_sibling != NONE {
+            return None;
+        }
+        let alias = self.bound.resolve_type(self.bytes, self.current_scope, self.node_bytes(annotation.first_child))?;
+        let info = &self.bound.symbols[alias as usize];
+        if info.flags & SYMBOL_TYPE_ALIAS == 0 || !self.resolving_types.contains(&alias)
+            || self.type_sym_types[alias as usize] != TY_RESOLVING
+        {
+            return None;
+        }
+        let scope = self.type_declaration_scope(info.type_decl, info.scope_id);
+        let scope_kind = self.bound.scopes[scope as usize].kind;
+        if !matches!(scope_kind, parser::NODE_SOURCE_FILE | NODE_MODULE_BLOCK | NODE_MODULE_DECLARATION) {
+            return None;
+        }
+        let declaration = declaration_head(self.ast, info.type_decl);
+        let rhs = self.ast.node(self.ast.node(declaration).next_sibling);
+        if rhs.kind != parser::NODE_TYPE_REFERENCE || rhs.first_child == NONE {
+            return None;
+        }
+        let base = self.ast.node(rhs.first_child);
+        if base.kind != Kind::Identifier as u16 || base.next_sibling == NONE {
+            return None;
+        }
+        let target = self.bound.resolve_type(self.bytes, scope, self.node_bytes(rhs.first_child))?;
+        (self.bound.symbols[target as usize].flags & SYMBOL_INTERFACE != 0).then_some(alias)
     }
 
     fn add_parameter(&mut self, declaration: &parser::ParameterParts, arity: &mut DeclaredArity) {
