@@ -389,6 +389,18 @@ const wrongReturn: (value: AnimalValue) => number = forAnimal;
     }))
     assert check("re-enabled.json", 2) == check("base.json", 2)
 
+    put(source, """\
+declare const host: { open(name: string): number; close(fd: number): void };
+const openFile = host.open && ((name: string) => host.open(name));
+function save(name: string) {
+    let fd: number;
+    try { fd = openFile(name); }
+    finally { if (fd !== undefined) host.close(fd); }
+    const bad: string = fd;
+}
+""")
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == ["source.ts(7,11): error TS2322"]
+
 
 def check_unused_options(compiler, oracles, directory):
     put(directory / "base.json", '{"compilerOptions":{"noLib":true,"strict":true,'

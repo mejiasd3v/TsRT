@@ -6,7 +6,9 @@ TsRT is an experimental TypeScript compiler written in Rattle. The Stage5 build 
 
 The checker now handles direct recursive object members and arrays in selected non-generic union and intersection aliases. It distributes binary intersections over object unions with at most 32 arm pairs. Conflicting required literal or same-enum tags can eliminate an arm.
 
-Recursive generic specialization remains limited. A recursive property that leads back through multiple inherited bases can still produce a false TS2310. Within an object arm of a recursive union `T`, annotations such as `T | undefined`, `T[][]` and `readonly T[]` can still produce a false TS2456. For an invalid indexed cycle such as `type X = { next: X }["next"] | { a: 1 }`, TsRT reports TS2456 but omits TS2502.
+References through properties and methods break the chain of `extends` edges used to detect circular inheritance. The checker still reports TS2310 for direct and mutual base cycles. Nested discriminants such as `base.next.tag` can fail to narrow `base.next`.
+
+Recursive generic specialization remains limited. Within an object arm of a recursive union `T`, annotations such as `T | undefined`, `T[][]` and `readonly T[]` can still produce a false TS2456. For an invalid indexed cycle such as `type X = { next: X }["next"] | { a: 1 }`, TsRT reports TS2456 but omits TS2502.
 
 An `as` or angle-bracket assertion can report a false TS2352 when a nested object literal matches a member of the target union.
 
@@ -16,7 +18,9 @@ A union in an interface member can refer to a later interface that specializes a
 
 The checker also supports selected optional callback guards and defaults, string guards with boolean or numeric results, and string-only constant template substitutions up to 1 MiB. A project can spread the default library's unaugmented `Array<T>` and `ReadonlyArray<T>` values. User-defined iterators and general template literal types remain unsupported. Diagnostics after reassigning a narrowed callback can differ from TypeScript. Comparing a constant string or template with a different literal can miss TS2367.
 
-Both builds passed 201 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Compiler stops at an assignment across a try block in `sys.ts:132:15`. Compiler-Unions stops at a computed write in a loop in `sys.ts:238:25`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+The checker allows selected direct assignments to explicit `number`, `string` and `any` variables across exception boundaries, and computed loop writes on `any` receivers with no active flow facts. Boolean writes that can narrow to `true` or `false` across a try block remain unsupported. With `strictNullChecks` off, a method can guard a callback using `&&`.
+
+Both builds passed 203 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Escaped property names stop Compiler at `utilities.ts:2540:9` and Compiler-Unions at `utilities.ts:2506:9`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

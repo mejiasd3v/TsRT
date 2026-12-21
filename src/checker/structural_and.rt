@@ -58,7 +58,12 @@ impl<'a> Checker<'a> {
         let (start, end) = range.unwrap_or((0, 1));
         for index in start..end {
             let arm = if range.is_some() { self.type_list[index] } else { left };
-            if self.is_logical_object(arm) {
+            // Strict mode also checks whether the right side uses the
+            // guarded function before deciding whether to report TS2774.
+            if self.is_logical_object(arm) || !self.opts.strict_null_checks
+                && left_kind == NODE_PROPERTY_ACCESS_EXPRESSION
+                && self.callable_type(arm).is_some() && self.callable_type(right).is_some()
+            {
                 object = true;
                 truthy = true;
             } else if arm == TY_STRING && matches!(right, TY_BOOLEAN | TY_NUMBER) {

@@ -87,16 +87,20 @@ def main():
                         print(f"supported_array.ts {field}\n  expected {want!r}\n  received {got!r}")
             else:
                 print("Checked 1 supported array input")
-            # Outside the supported grammar, require an explicit failure and no partial JS.
+            # Unsupported inputs must fail explicitly with no partial JS.
             source = Path(output) / "unsupported.ts"
-            for snippet in ("const xs = new C(...a);", "function f() { return 1;", "let n: Date = 2;"):
+            unsupported = (
+                "const xs = new C(...a);", "function f() { return 1;", "let n: Date = 2;",
+                "let b: boolean = false; try { b = true; } finally {} const v: true = b;",
+            )
+            for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)
                 result = subprocess.run([args.compiler.resolve(), source], capture_output=True)
                 if (result.returncode != 1 or result.stdout
                         or not re.match(rb"2:\d+ unsupported: ", result.stderr)):
                     print(f"Expected rejection of {snippet!r}, received {result}")
                     failures += 1
-            print("Checked 3 unsupported inputs")
+            print(f"Checked {len(unsupported)} unsupported inputs")
     print(f"{len(all_sources)} fixtures, {failures} failures")
     return int(bool(failures))
 

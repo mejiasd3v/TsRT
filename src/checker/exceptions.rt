@@ -31,7 +31,10 @@ impl<'a> Checker<'a> {
         }
         if cleanup != NONE {
             let normal_completion = self.reachable;
-            if normal_completion && self.flow_facts[start..].iter().any(|fact| !self.local_to_exception_region(fact.key.symbol, id)) {
+            if normal_completion && self.flow_facts[start..].iter().any(|fact| {
+                !self.local_to_exception_region(fact.key.symbol, id)
+                    && !(fact.assignment && fact.key.property == NONE && self.sym_types[fact.key.symbol as usize] == fact.ty)
+            }) {
                 return Err(CheckError { pos: self.ast.first_token_start(cleanup), reason: "narrowing through a finally clause" });
             }
             self.rewind_flow(start);
@@ -123,6 +126,21 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    // Both the normal and exceptional edges must see the declared type.
+    // A strict uninitialized local also needs definite assignment information.
+    fn stable_exception_target(&self, symbol: u32) -> bool {
+        let decl = self.bound.symbols[symbol as usize].value_decl;
+        if decl == NONE || self.ast.node(decl).kind != NODE_VARIABLE_DECLARATION || self.has_active_flow(symbol) {
+            return false;
+        }
+        let (_, annotation, init) = split_var_decl(self.ast, decl);
+        annotation != NONE && match self.sym_types[symbol as usize] {
+            TY_ANY => true,
+            TY_NUMBER | TY_STRING => !self.opts.strict_null_checks || init != NONE,
+            _ => false,
+        }
+    }
+
     fn guard_exception_write(&self, region: u32, id: u32, scope: u32) -> Result<(), CheckError> {
         let node = self.ast.node(id);
         let mut target = NONE;
@@ -175,10 +193,13 @@ impl<'a> Checker<'a> {
             while matches!(self.ast.node(base).kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION) {
                 base = unwrap_parens(self.ast, self.ast.node(base).first_child);
             }
-            let local = self.ast.node(base).kind == Kind::Identifier as u16 && self.bound.resolve(
+            let allowed = self.ast.node(base).kind == Kind::Identifier as u16 && self.bound.resolve(
                 self.bytes, scope, self.node_bytes(base),
-            ).is_some_and(|symbol| self.local_to_exception_region(symbol, region));
-            if !local {
+            ).is_some_and(|symbol| self.local_to_exception_region(symbol, region)
+                || target == base && node.kind == NODE_BINARY_EXPRESSION
+                    && self.ast.node(self.ast.node(target).next_sibling).kind == Kind::EqualsToken as u16
+                    && self.stable_exception_target(symbol));
+            if !allowed {
                 return Err(CheckError { pos: self.ast.first_token_start(target), reason: "outer assignment across an exception boundary" });
             }
         }
