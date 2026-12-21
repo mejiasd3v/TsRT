@@ -6638,7 +6638,7 @@ impl<'a> Checker<'a> {
             }
             let ty = self.resolve_type_symbol(symbol)?;
             if self.has_generic_interface_refs && self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_ALIAS != 0
-                && self.has_generic_interface_ref(ty) && !self.interface_member && pos != self.direct_alias_reference_pos
+                && self.has_generic_interface_ref(ty) && !self.interface_member && !self.is_direct_alias_reference(pos)
             {
                 return self.materialize_interface_alias(ty, pos);
             }
@@ -6710,7 +6710,7 @@ impl<'a> Checker<'a> {
         }
         let incomplete_interface = (self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE) != 0
             && (self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED) == 0;
-        if incomplete_interface && (self.interface_member || pos == self.direct_alias_reference_pos)
+        if incomplete_interface && (self.interface_member || self.is_direct_alias_reference(pos))
             && template != TY_ERROR
         {
             // Members and direct aliases can retain the interface and its arguments
@@ -6740,6 +6740,35 @@ impl<'a> Checker<'a> {
             result
         };
         Ok(result)
+    }
+
+    fn is_direct_alias_reference(&self, pos: u32) -> bool {
+        if pos == self.direct_alias_reference_pos {
+            return true;
+        }
+        let Some(&symbol) = self.resolving_types.last() else { return false; };
+        let declaration = self.bound.symbols[symbol as usize].type_decl;
+        let mut rhs = self.ast.node(declaration_head(self.ast, declaration)).next_sibling;
+        while self.ast.node(rhs).kind == NODE_PARENTHESIZED_TYPE {
+            rhs = self.ast.node(rhs).first_child;
+        }
+        if self.ast.node(rhs).kind != NODE_UNION_TYPE {
+            return false;
+        }
+        let mut arm = self.ast.node(rhs).first_child;
+        while arm != NONE {
+            let mut reference = arm;
+            while self.ast.node(reference).kind == NODE_PARENTHESIZED_TYPE {
+                reference = self.ast.node(reference).first_child;
+            }
+            if self.ast.node(reference).kind == parser::NODE_TYPE_REFERENCE
+                && self.ast.first_token_start(reference) == pos
+            {
+                return true;
+            }
+            arm = self.ast.node(arm).next_sibling;
+        }
+        false
     }
 
     fn check_invalid_type_arguments(&mut self, mut arg: u32, pos: u32) -> Result<u32, CheckError> {
