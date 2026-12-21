@@ -16712,6 +16712,17 @@ impl<'a> Checker<'a> {
         self.apply_guard(guard, false);
         let no = check_branch(self, otherwise)?;
         self.join_branch_facts(cond, start, joins_start, then_reaches);
+        // A mutable T[] is a subtype of the library ReadonlyArray<T>.
+        // Keep the readonly view for overloads and mutable array diagnostics.
+        if context == TY_UNRESOLVED || self.is_struct_array(context) {
+            for (library, array) in [(yes, no), (no, yes)] {
+                if self.is_struct_array(array) && self.library_array_element(library) == Some(self.array_elem_type(array))
+                    && self.indexes(library)[NUMBER_INDEX].readonly
+                {
+                    return Ok(library);
+                }
+            }
+        }
         let result = self.join_inferred(yes, no);
         if !returning && context != TY_UNRESOLVED && self.is_assignable(context, result) {
             let view = if self.has_intersections {
@@ -17341,7 +17352,7 @@ impl<'a> Checker<'a> {
         if let Some(ty) = self.read_array_element(ty) {
             return Ok(ty);
         }
-        if let Some(element) = self.library_array_element(ty) {
+        if let Some(element) = self.library_iteration_element(ty) {
             return Ok(element);
         }
         if self.is_struct_object(ty) || ty >= TY_STRUCT_BASE && self.literal_base(ty) == ty {

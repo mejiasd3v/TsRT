@@ -52,6 +52,9 @@ def check_array_key_mapping(compiler, oracles, directory):
     put(libraries / "lib.es5.d.ts", GLOBALS + """\
 declare const iterate: unique symbol;
 declare const flags: unique symbol;
+interface SymbolConstructor { readonly iterator: unique symbol; }
+declare const Symbol: SymbolConstructor;
+interface Iterable<T> { [Symbol.iterator](): { next(): { value: T; done: boolean; }; }; }
 
 interface Array<T> {
     length: number;
@@ -68,6 +71,7 @@ interface ReadonlyArray<T> {
     [iterate](): T;
 }
 interface ReadonlyArray<T> {
+    [Symbol.iterator](): { next(): { value: T; done: boolean; }; };
     readonly [flags]: { [K in keyof readonly any[]]?: boolean };
 }
 
@@ -87,6 +91,11 @@ const second: ReadonlyArray<string> = ["get", "set"];
 const both: ReadonlyArray<string> = [...first, ...second];
 const wrong: ReadonlyArray<number> = [...first, ...second];
 const badIndex: number = both[1];
+interface Nodes<T> extends ReadonlyArray<T> { start: number; }
+declare const nodes: Nodes<{ name: string }>;
+for (const node of nodes) { const invalid: number = node.name; }
+const copy: { name: string }[] = [...nodes];
+const badCopy: number[] = [...nodes];
 """, 2),
         ("""\
 declare const array: number[];
@@ -143,6 +152,14 @@ fixed[iterate] = true;
         native = run(compiler, directory, "-p", "native.json", *FLAGS, libs=libraries)
         for oracle in oracles:
             compare(native, run(oracle, directory, "-p", "reference.json", *FLAGS), status)
+
+    put(directory / "main.ts", """\
+interface Custom extends Iterable<string>, ReadonlyArray<number> {}
+declare const values: Custom;
+for (const item of values) { const n: number = item; }
+""")
+    custom = run(compiler, directory, "-p", "native.json", *FLAGS, libs=libraries)
+    assert custom.returncode == 1 and "custom iterable protocol" in custom.stderr, custom
 
 
 def check_declaration_policy(compiler, oracles, directory):
@@ -529,11 +546,21 @@ const items = filter(nodes, t => t.kind === "branch");
 const kids: Tree[] = items[0].children;
 const bad = items[0].text;
 const wrong = filter(nodes, t => t.bad);
+declare const leaf: Leaf;
+declare const readonlyLeaves: ReadonlyArray<Leaf>;
+const list = leaf.text === "" ? readonlyLeaves : [leaf];
+const filtered = filter(list, item => item.text !== "");
+filtered[0] = leaf;
+const other = leaf.text === "" ? [leaf] : readonlyLeaves;
+other[0] = leaf;
+const mutable: Leaf[] = leaf.text === "" ? readonlyLeaves : [leaf];
 """)
     for profile in ("base.json", "loose.json"):
         assert DIAGNOSTIC.findall(check(profile, 2)) == [
             "source.ts(12,7): error TS2322", "source.ts(13,1): error TS2542",
             "source.ts(16,22): error TS2339", "source.ts(17,36): error TS2339",
+            "source.ts(22,1): error TS2542", "source.ts(24,1): error TS2542",
+            "source.ts(25,7): error TS4104",
         ]
 
     put(source, """\

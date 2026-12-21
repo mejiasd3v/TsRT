@@ -42,9 +42,10 @@ impl<'a> Checker<'a> {
     // with its element type substituted. Only use this view as a source.
     // A derived target can require additional members.
     pub(super) fn library_array_source_element(&self, ty: u32) -> Option<u32> {
-        if let Some(element) = self.library_array_element(ty) {
-            return Some(element);
-        }
+        self.library_array_element(ty).or_else(|| self.inherited_array_index(ty).map(|(_, element)| element))
+    }
+
+    pub(super) fn inherited_array_index(&self, ty: u32) -> Option<(u32, u32)> {
         if self.opts.default_library_end == 0 || !self.is_struct_object(ty) {
             return None;
         }
@@ -61,12 +62,13 @@ impl<'a> Checker<'a> {
             return None;
         }
         let name: &[u8] = if index.readonly { b"ReadonlyArray" } else { b"Array" };
-        let base = &self.bound.symbols[self.bound.lookup(self.bytes, 0, name)? as usize];
+        let base_id = self.bound.lookup(self.bytes, 0, name)?;
+        let base = &self.bound.symbols[base_id as usize];
         if base.type_decl == NONE || self.array_augmented(base) {
             return None;
         }
         let decl = self.ast.node(base.type_decl);
-        (decl.kind == NODE_INTERFACE_DECLARATION && (decl.pos..decl.end).contains(&pos)).then_some(index.ty)
+        (decl.kind == NODE_INTERFACE_DECLARATION && (decl.pos..decl.end).contains(&pos)).then_some((base_id, index.ty))
     }
 
     pub(super) fn library_array_view(&mut self, ty: u32, element: u32) -> u32 {

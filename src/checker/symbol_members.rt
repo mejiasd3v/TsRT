@@ -98,6 +98,28 @@ impl<'a> Checker<'a> {
         Ok(Some(self.intern_unique_symbol(member)))
     }
 
+    pub(super) fn library_iteration_element(&mut self, ty: u32) -> Option<u32> {
+        if let Some(element) = self.library_array_element(ty) {
+            return Some(element);
+        }
+        // A derived interface may inherit the numeric index but replace
+        // the iterator. Only trust the element type if it inherits both.
+        let (base, element) = self.inherited_array_index(ty)?;
+        let owner = self.bound.resolve_type(self.bytes, 0, b"SymbolConstructor")?;
+        let member = self.find_declared_unique_key(owner, b"iterator")?;
+        if self.ast.node(member).pos >= self.opts.default_library_end {
+            return None;
+        }
+        let key = self.intern_unique_symbol(member);
+        let (_, iterator) = self.lookup_key_in_object(ty, ObjectKey::UniqueSymbol(key), symbol_key_hash(key))?;
+        // The iterable library adds the method in a separate declaration.
+        let pos = self.ast.node(iterator.node_id()).pos;
+        self.interface_declarations(base).into_iter().any(|id| {
+            let decl = self.ast.node(id);
+            (decl.pos..decl.end).contains(&pos)
+        }).then_some(element)
+    }
+
     fn find_declared_unique_key(&self, owner: u32, name: &[u8]) -> Option<u32> {
         let mut canonical = None;
         for declaration in self.interface_declarations(owner) {
