@@ -542,6 +542,7 @@ impl<'a> Checker<'a> {
                     pending.push(slot.type_sym_id);
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
+                STRUCT_STRING_MAPPING => pending.push(self.type_list[first]),
                 STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD
                 | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE => {
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);

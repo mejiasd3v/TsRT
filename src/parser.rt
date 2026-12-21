@@ -2369,7 +2369,6 @@ impl<'a> Parser<'a> {
         }
 
         let type_node = if self.token == Kind::IntrinsicKeyword && self.peek_token().0 != Kind::DotToken {
-            self.require_type_semantics(self.token_start(), "intrinsic type");
             self.parse_token_node()
         } else {
             self.parse_type()

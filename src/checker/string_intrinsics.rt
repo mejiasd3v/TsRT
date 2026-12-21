@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const DIAG_INVALID_INTRINSIC: u32 = 2795;
+const UPPERCASE: u32 = 0;
+const LOWERCASE: u32 = 1;
+const CAPITALIZE: u32 = 2;
+const UNCAPITALIZE: u32 = 3;
+
+fn map_string(operation: u32, text: &str) -> String {
+    match operation {
+        UPPERCASE => text.to_uppercase(),
+        LOWERCASE => text.to_lowercase(),
+        _ => {
+            let mut chars = text.chars();
+            let Some(first) = chars.next() else { return String::new(); };
+            let mut result = String::with_capacity(text.len());
+            if operation == CAPITALIZE {
+                for character in first.to_uppercase() {
+                    result.push(character);
+                }
+            } else {
+                for character in first.to_lowercase() {
+                    result.push(character);
+                }
+            }
+            result.push_str(chars.as_str());
+            result
+        }
+    }
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn resolve_intrinsic_alias(&mut self, alias: u32, first: u32, count: u32, pos: u32)
+        -> Result<u32, CheckError>
+    {
+        let operation = match self.node_bytes(alias) {
+            b"Uppercase" => Some(UPPERCASE),
+            b"Lowercase" => Some(LOWERCASE),
+            b"Capitalize" => Some(CAPITALIZE),
+            b"Uncapitalize" => Some(UNCAPITALIZE),
+            b"NoInfer" if count == 1 => return Err(CheckError { pos, reason: "NoInfer intrinsic" }),
+            _ => None,
+        };
+        let Some(operation) = operation.filter(|_| count == 1) else {
+            self.error_at(pos, DIAG_INVALID_INTRINSIC);
+            return Ok(TY_ERROR);
+        };
+        let symbol = self.bound.decl_symbols[first as usize];
+        let parameter = self.resolve_type_symbol(symbol)?;
+        Ok(self.defer_string_mapping(operation, parameter))
+    }
+
+    fn defer_string_mapping(&mut self, operation: u32, argument: u32) -> u32 {
+        self.has_string_mappings = true;
+        let constraint = self.effective_constraint(argument);
+        let string_domain = self.literal_base(constraint) == TY_STRING
+            || self.union_range(constraint).is_some_and(|(first, end)| {
+                self.type_list[first..end].iter().all(|&part| self.literal_base(part) == TY_STRING)
+            });
+        let domain = if string_domain { TY_STRING } else { TY_UNRESOLVED };
+        let scratch = self.tuple_scratch.len();
+        self.tuple_scratch.push(argument);
+        let hash = (argument ^ (operation + 1)).wrapping_mul(0x9E3779B1);
+        let ty = self.intern_type_list(STRUCT_STRING_MAPPING, scratch, scratch + 1, hash, operation, domain);
+        self.tuple_scratch.truncate(scratch);
+        ty
+    }
+
+    pub(super) fn string_mapping(&self, ty: u32) -> Option<(u32, u32)> {
+        let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+        if slot.kind == STRUCT_STRING_MAPPING {
+            Some((slot.table_mask, self.type_list[slot.prop_start as usize]))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn substitute_string_mapping(&mut self, slot: StructType, start: usize, pos: u32, depth: u32)
+        -> Result<u32, CheckError>
+    {
+        let argument = self.substitute_type(self.type_list[slot.prop_start as usize], start, pos, depth + 1)?;
+        self.apply_string_mapping(slot.table_mask, argument, pos)
+    }
+
+    fn apply_string_mapping(&mut self, operation: u32, ty: u32, pos: u32) -> Result<u32, CheckError> {
+        if let Some((start, end)) = self.union_range(ty) {
+            let scratch = self.union_scratch.len();
+            for i in start..end {
+                let arm = self.apply_string_mapping(operation, self.type_list[i], pos)?;
+                self.push_union_arm(arm);
+            }
+            return Ok(self.finish_union(scratch));
+        }
+        if let Some(value) = self.string_literal_bytes(ty).or_else(|| self.generated_string_bytes(ty)) {
+            let text = std::str::from_utf8(value).map_err(|_| CheckError { pos, reason: "intrinsic string encoding" })?;
+            let mapped = map_string(operation, text);
+            if mapped.as_bytes() == value {
+                return Ok(ty);
+            }
+            return Ok(self.intern_generated_string(mapped));
+        }
+        if self.string_mapping(ty).is_some_and(|(previous, _)| previous == operation) {
+            return Ok(ty);
+        }
+        if ty == TY_STRING || self.is_type_parameter(ty) || self.string_mapping(ty).is_some()
+            || self.index_type_parts(ty, STRUCT_INDEXED_ACCESS).is_some()
+            || ty >= TY_STRUCT_BASE && self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind == STRUCT_CONDITIONAL
+        {
+            return Ok(self.defer_string_mapping(operation, ty));
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn string_mapping_relation(&mut self, target: u32, source: u32) -> Option<bool> {
+        let (operation, operand) = self.string_mapping(target)?;
+        if let Some((source_operation, source_operand)) = self.string_mapping(source) {
+            return Some(operation == source_operation && self.is_assignable(operand, source_operand));
+        }
+        let Some(value) = self.string_literal_bytes(source).or_else(|| self.generated_string_bytes(source)) else {
+            return Some(false);
+        };
+        let Ok(text) = std::str::from_utf8(value) else { return Some(false); };
+        let mapped = self.apply_mapping_to_literal(operand, text, 0).map(|mapped| map_string(operation, &mapped));
+        Some(mapped.is_some_and(|mapped| mapped.as_bytes() == value))
+    }
+
+    fn apply_mapping_to_literal(&self, operand: u32, text: &str, depth: u32) -> Option<String> {
+        if operand == TY_STRING {
+            return Some(String::from(text));
+        }
+        if depth >= MAX_STRUCT_DEPTH {
+            return None;
+        }
+        let (operation, inner) = self.string_mapping(operand)?;
+        let input = self.apply_mapping_to_literal(inner, text, depth + 1)?;
+        Some(map_string(operation, &input))
+    }
+
+    fn intern_generated_string(&mut self, value: String) -> u32 {
+        if let Some(label) = typeof_label_from_bytes(value.as_bytes()) {
+            return label;
+        }
+        let hash = hash_bytes(value.as_bytes()) as u32;
+        let index = self.generated_strings.len() as u32;
+        self.generated_strings.push(value);
+        let ty = self.intern_literal_key(TY_STRING, index, NONE, hash);
+        let literal = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        if literal.prop_count != NONE || literal.prop_start != index {
+            self.generated_strings.pop();
+        }
+        ty
+    }
+
+    pub(super) fn generated_string_bytes(&self, ty: u32) -> Option<&[u8]> {
+        let slot = self.struct_types.get(ty.checked_sub(TY_STRUCT_BASE)? as usize)?;
+        if slot.kind == STRUCT_LITERAL && slot.table_mask == TY_STRING && slot.prop_count == NONE {
+            Some(self.generated_strings[slot.prop_start as usize].as_bytes())
+        } else {
+            None
+        }
+    }
+}

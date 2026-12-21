@@ -18,6 +18,7 @@
 mod classes;
 mod conditionals;
 mod mapped_types;
+mod string_intrinsics;
 mod tuple_packs;
 mod readonly_sequences;
 mod unused;
@@ -158,6 +159,7 @@ const STRUCT_MAPPED: u8 = 21;
 const STRUCT_RECURSIVE_CONDITIONAL_REF: u8 = 22;
 const STRUCT_NON_PRIMITIVE: u8 = 23;
 const STRUCT_CAPTURED_PARAMETER_SUFFIX: u8 = 24;
+const STRUCT_STRING_MAPPING: u8 = 26;
 
 fn is_callable_type_kind(kind: u8) -> bool {
     matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
@@ -777,6 +779,20 @@ fn is_typeof_label(ty: u32) -> bool {
     ty >= TY_LABEL_STRING && ty <= TY_LABEL_BIGINT
 }
 
+fn typeof_label_from_bytes(value: &[u8]) -> Option<u32> {
+    Some(match value {
+        b"string" => TY_LABEL_STRING,
+        b"number" => TY_LABEL_NUMBER,
+        b"boolean" => TY_LABEL_BOOLEAN,
+        b"undefined" => TY_LABEL_UNDEFINED,
+        b"object" => TY_LABEL_OBJECT,
+        b"function" => TY_LABEL_FUNCTION,
+        b"symbol" => TY_LABEL_SYMBOL,
+        b"bigint" => TY_LABEL_BIGINT,
+        _ => return None,
+    })
+}
+
 #[inline]
 fn is_type_node_kind(kind: u16) -> bool {
     kind == parser::NODE_TYPE_REFERENCE
@@ -954,6 +970,7 @@ impl CheckedProgram {
                     STRUCT_ARRAY => TAG_ARRAY,
                     STRUCT_UNION => TAG_UNION,
                     STRUCT_LITERAL => self.struct_types[idx].table_mask as u8,
+                    STRUCT_STRING_MAPPING if self.struct_types[idx].type_sym_id == TY_STRING => TAG_STRING,
                     STRUCT_TYPE_PARAMETER => TAG_TYPE_PARAMETER,
                     STRUCT_TUPLE => TAG_TUPLE,
                     STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD => TAG_CALLABLE,
@@ -1781,6 +1798,8 @@ struct Checker<'a> {
     relation_params: Vec<(u32, u32)>,
     boxed_types: [u32; 4],
     non_primitive: u32,
+    has_string_mappings: bool,
+    generated_strings: Vec<String>,
     box_symbols: [u32; 4],
     has_box_augmentations: bool,
     lib_signatures: [u32; LIB_SIGNATURE_COUNT],
@@ -1913,6 +1932,8 @@ impl<'a> Checker<'a> {
             relation_params: Vec::new(),
             boxed_types: [TY_UNRESOLVED; 4],
             non_primitive: TY_UNRESOLVED,
+            has_string_mappings: false,
+            generated_strings: Vec::new(),
             box_symbols: [NONE; 4],
             has_box_augmentations: false,
             lib_signatures: [TY_UNRESOLVED; LIB_SIGNATURE_COUNT],
@@ -2637,6 +2658,9 @@ impl<'a> Checker<'a> {
             if slot.kind == STRUCT_LITERAL {
                 return slot.table_mask;
             }
+            if slot.kind == STRUCT_STRING_MAPPING && slot.type_sym_id == TY_STRING {
+                return TY_STRING;
+            }
         }
         non_widening_nullish(ty)
     }
@@ -2716,18 +2740,7 @@ impl<'a> Checker<'a> {
 
     fn intern_string_range(&mut self, start: u32, end: u32) -> u32 {
         let value = &self.bytes[start as usize..end as usize];
-        let label = match value {
-            b"string" => TY_LABEL_STRING,
-            b"number" => TY_LABEL_NUMBER,
-            b"boolean" => TY_LABEL_BOOLEAN,
-            b"undefined" => TY_LABEL_UNDEFINED,
-            b"object" => TY_LABEL_OBJECT,
-            b"function" => TY_LABEL_FUNCTION,
-            b"symbol" => TY_LABEL_SYMBOL,
-            b"bigint" => TY_LABEL_BIGINT,
-            _ => TY_UNRESOLVED,
-        };
-        if label != TY_UNRESOLVED {
+        if let Some(label) = typeof_label_from_bytes(value) {
             label
         } else {
             self.intern_literal_key(TY_STRING, start, end, hash_bytes(value) as u32)
@@ -2749,7 +2762,7 @@ impl<'a> Checker<'a> {
         }
         if ty >= TY_STRUCT_BASE {
             let slot = &self.struct_types[(ty - TY_STRUCT_BASE) as usize];
-            if slot.kind == STRUCT_LITERAL && slot.table_mask == TY_STRING {
+            if slot.kind == STRUCT_LITERAL && slot.table_mask == TY_STRING && slot.prop_count != NONE {
                 return Some(&self.bytes[slot.prop_start as usize..slot.prop_count as usize]);
             }
         }
@@ -2842,8 +2855,8 @@ impl<'a> Checker<'a> {
             let slot = &self.struct_types[(id - TY_STRUCT_BASE) as usize];
             if slot.kind == STRUCT_LITERAL && slot.table_offset == hash && slot.table_mask == ty {
                 let same = if ty == TY_STRING {
-                    self.bytes[slot.prop_start as usize..slot.prop_count as usize]
-                        == self.bytes[key_lo as usize..key_hi as usize]
+                    self.literal_string_range(slot.prop_start, slot.prop_count)
+                        == self.literal_string_range(key_lo, key_hi)
                 } else {
                     slot.prop_start == key_lo && slot.prop_count == key_hi
                 };
@@ -2865,6 +2878,14 @@ impl<'a> Checker<'a> {
         self.type_slots[i] = id;
         self.type_slot_count += 1;
         id
+    }
+
+    fn literal_string_range(&self, first: u32, end: u32) -> &[u8] {
+        if end == NONE {
+            self.generated_strings[first as usize].as_bytes()
+        } else {
+            &self.bytes[first as usize..end as usize]
+        }
     }
 
     fn has_literal_arm(&self, ty: u32, base: u32) -> bool {
@@ -4747,6 +4768,11 @@ impl<'a> Checker<'a> {
             }
             return false;
         }
+        if self.has_string_mappings {
+            if let Some(result) = self.string_mapping_relation(target, source) {
+                return result;
+            }
+        }
         if target == self.non_primitive && target != TY_UNRESOLVED {
             return self.is_for_in_object(source);
         }
@@ -5579,7 +5605,7 @@ impl<'a> Checker<'a> {
                     pending.extend(self.indexes(ty).iter().filter(|index| index.node != NONE).map(|index| index.ty));
                 }
                 STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD
-                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => {
+                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING => {
                     let first = slot.prop_start as usize;
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
                     if is_callable_type_kind(slot.kind) {
@@ -5839,6 +5865,9 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos, reason: "generic substitution depth exceeded" });
         }
         let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        if slot.kind == STRUCT_STRING_MAPPING {
+            return self.substitute_string_mapping(slot, start, pos, depth);
+        }
         if slot.kind == STRUCT_CONDITIONAL {
             return self.substitute_conditional(ty, start, pos, depth);
         }
@@ -6242,8 +6271,12 @@ impl<'a> Checker<'a> {
         let key = self.enum_member_type(key).map_or(key, |member| member.prop_start);
         let mut storage = [0; 17];
         let fraction;
+        let generated;
         let name = if let Some(text) = self.string_literal_bytes(key) {
             Some(text)
+        } else if let Some(text) = self.generated_string_bytes(key) {
+            generated = text.to_vec();
+            Some(generated.as_slice())
         } else if let Some(value) = self.number_literal_value(key) {
             if let Some(integer) = self.enum_number(key) {
                 Some(signed_property_name(integer, &mut storage))
@@ -8193,7 +8226,11 @@ impl<'a> Checker<'a> {
             self.type_sym_types[sym_id as usize] = TY_RESOLVING;
             self.resolving_types.push(sym_id);
             self.prepare_type_parameters(first, count)?;
-            let res = self.resolve_type_node(rhs_id);
+            let res = if rhs_kind == Kind::IntrinsicKeyword as u16 {
+                self.resolve_intrinsic_alias(name_id, first, count, self.ast.node(rhs_id).data)
+            } else {
+                self.resolve_type_node(rhs_id)
+            };
             self.resolving_types.pop();
             self.current_scope = save_scope;
             let resolved = res?;
@@ -9662,6 +9699,16 @@ impl<'a> Checker<'a> {
         {
             return;
         }
+        if self.has_string_mappings {
+            if let Some((operation, operand)) = self.string_mapping(pattern) {
+                if let Some((other_operation, other_operand)) = self.string_mapping(actual) {
+                    if operation == other_operation {
+                        self.infer_type_argument(operand, other_operand, start, depth + 1, merge);
+                    }
+                }
+                return;
+            }
+        }
         if self.is_type_parameter(pattern) {
             if let Some(i) = self.matching_binding(pattern, start) {
                 let old = self.bindings[i].argument;
@@ -9960,7 +10007,7 @@ impl<'a> Checker<'a> {
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
                 STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE
-                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS => {
+                | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING => {
                     pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
                     if is_callable_type_kind(slot.kind) {
                         pending.push(slot.type_sym_id);
@@ -10137,7 +10184,8 @@ impl<'a> Checker<'a> {
             let value_arg = self.arg_nodes_buf[nodes + i];
             let arg = value_arg.node;
             let arg_pos = self.ast.first_token_start(arg);
-            let want = self.substitute_type(self.call_parameter_type(params, i), start, arg_pos, 0)?;
+            let pattern = self.call_parameter_type(params, i);
+            let want = self.substitute_type(pattern, start, arg_pos, 0)?;
             let before = self.diagnostics.len();
             if value_arg.ty != TY_UNRESOLVED || type_arg_count != 0 {
                 self.check_argument_assignable(value_arg, want)?;
@@ -10151,6 +10199,11 @@ impl<'a> Checker<'a> {
                 } else if is_callable_expression(inner) {
                     self.check_callable_assignment(unwrap_parens(self.ast, arg), arg_pos, want, inferred, DIAG_ARG_NOT_ASSIGNABLE);
                 } else {
+                    let inferred = if self.has_string_mappings && self.string_mapping(pattern).is_some() {
+                        self.contextual_literal(arg, inferred, want)?
+                    } else {
+                        inferred
+                    };
                     self.check_assignable(arg_pos, want, inferred, DIAG_ARG_NOT_ASSIGNABLE);
                 }
             }
@@ -11785,6 +11838,10 @@ impl<'a> Checker<'a> {
         if let Some(key) = self.string_literal_bytes(index) {
             return self.read_element_name(base, key, change);
         }
+        if let Some(key) = self.generated_string_bytes(index) {
+            let key = key.to_vec();
+            return self.read_element_name(base, &key, change);
+        }
         if index < TY_STRUCT_BASE {
             return None;
         }
@@ -11886,7 +11943,7 @@ impl<'a> Checker<'a> {
         if string_key {
             let quoted = self.node_bytes(inner_idx);
             self.guard_readonly_array_method(base_ty, &quoted[1..quoted.len() - 1], idx_pos)?;
-        } else if let Some(name) = self.string_literal_bytes(idx_ty) {
+        } else if let Some(name) = self.string_literal_bytes(idx_ty).or_else(|| self.generated_string_bytes(idx_ty)) {
             self.guard_readonly_array_method(base_ty, name, idx_pos)?;
         }
         if string_key && index_node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
