@@ -199,7 +199,9 @@ const NORMALIZED_PROP_NAME: u32 = 1 << 29;
 // Synthetic mapped names carry a literal TypeId rather than a source range.
 const MAPPED_PROP_NAME: u32 = 1 << 28;
 const SYMBOL_PROP_NAME: u32 = 1 << 27;
-const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME | MAPPED_PROP_NAME | SYMBOL_PROP_NAME;
+const PRIVATE_CLASS_PROP: u32 = 1 << 26;
+const PROP_FLAGS: u32 = OPTIONAL_PROP | READONLY_PROP | NORMALIZED_PROP_NAME | MAPPED_PROP_NAME
+    | SYMBOL_PROP_NAME | PRIVATE_CLASS_PROP;
 const MAX_SAFE_INTEGER: u64 = 9007199254740991;
 const LINEAR_PROP_THRESHOLD: usize = 8;
 const MAX_STRUCT_DEPTH: u32 = 64;
@@ -441,6 +443,11 @@ impl ObjectProp {
     #[inline]
     fn is_readonly(self) -> bool {
         self.decl_node & READONLY_PROP != 0
+    }
+
+    #[inline]
+    fn is_private(self) -> bool {
+        self.decl_node & PRIVATE_CLASS_PROP != 0
     }
 }
 
@@ -1854,6 +1861,7 @@ struct Checker<'a> {
     matched_buf: Vec<u8>,
     arg_nodes_buf: Vec<CallArgument>,
     resolving_types: Vec<u32>,
+    resolving_type_argument: bool,
     interface_alias_floor: usize,
     resolving_iface_bases: Vec<(u32, bool)>,
     alias_chain_guard: Vec<u32>,
@@ -1861,6 +1869,7 @@ struct Checker<'a> {
     struct_depth: u32,
     functions: Vec<FnInfo>,
     has_classes: bool,
+    private_object_shapes: Vec<u64>,
     class_receivers: Vec<(u32, u32)>,
     object_method_receivers: Vec<ObjectMethodReceiver>,
     params: Vec<ParamInfo>,
@@ -1992,6 +2001,7 @@ impl<'a> Checker<'a> {
             matched_buf: Vec::new(),
             arg_nodes_buf: Vec::new(),
             resolving_types: Vec::new(),
+            resolving_type_argument: false,
             interface_alias_floor: 0,
             resolving_iface_bases: Vec::new(),
             alias_chain_guard: Vec::new(),
@@ -1999,6 +2009,7 @@ impl<'a> Checker<'a> {
             struct_depth: 0,
             functions: Vec::with_capacity(fn_cap),
             has_classes,
+            private_object_shapes: Vec::new(),
             class_receivers: Vec::new(),
             object_method_receivers: Vec::new(),
             params: Vec::with_capacity(fn_cap * 2),
@@ -3252,6 +3263,9 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(index) = self.find_key_in_scratch(scratch, self.prop_scratch.len(), name, property.hash) {
                     let old = self.prop_scratch[index];
+                    if (old.is_private() || property.is_private()) && old.node_id() != property.node_id() {
+                        return Err(CheckError { pos, reason: "intersection of distinct private properties" });
+                    }
                     let ty = self.intersect_property_types(old.ty, property.ty, pos)?;
                     let common = old.decl_node & property.decl_node & (OPTIONAL_PROP | READONLY_PROP);
                     if ty == TY_NEVER && old.ty != TY_NEVER && property.ty != TY_NEVER
@@ -3799,6 +3813,10 @@ impl<'a> Checker<'a> {
             let property = self.props[(object.prop_start + i) as usize];
             let mut storage = [0; 16];
             let name = self.property_key(property, &mut storage);
+            if self.has_classes && !self.private_property_assignable(property, source, name) {
+                compared = Ok(false);
+                break;
+            }
             let other = self.lookup_property_key(source, name, property.hash);
             if let Some((ty, _)) = other {
                 compared = self.comparison_types_overlap(property.ty, ty, pos);
@@ -4223,6 +4241,9 @@ impl<'a> Checker<'a> {
         st.prop_count = count as u32;
         st.table_offset = table_offset;
         st.table_mask = table_mask;
+        if self.has_classes && self.props[prop_start..prop_start + count].iter().any(|property| property.is_private()) {
+            self.note_private_class_shape(ty);
+        }
         if !self.opts.strict_null_checks && self.props[prop_start..prop_start + count]
             .iter().any(|property| self.needs_widening(property.ty))
         {
@@ -4735,6 +4756,7 @@ impl<'a> Checker<'a> {
             match self.lookup_key_in_object(b, name, p.hash) {
                 Some((_, bp)) => {
                     if p.is_optional() != bp.is_optional() || p.is_readonly() != bp.is_readonly()
+                        || (p.is_private() || bp.is_private()) && p.node_id() != bp.node_id()
                         || !self.types_structurally_equal(p.ty, bp.ty)
                     {
                         eq = false;
@@ -4838,6 +4860,15 @@ impl<'a> Checker<'a> {
                     return true;
                 }
                 i += 1;
+            }
+            if self.has_generic_clauses && self.is_type_parameter(source) && self.struct_depth < MAX_STRUCT_DEPTH {
+                let constraint = self.effective_constraint(source);
+                if constraint != source && constraint != TY_ERROR {
+                    self.struct_depth += 1;
+                    let result = self.is_assignable(target, constraint);
+                    self.struct_depth -= 1;
+                    return result;
+                }
             }
             return false;
         }
@@ -5048,6 +5079,10 @@ impl<'a> Checker<'a> {
                 has_required |= !optional;
                 let mut storage = [0; 16];
                 let name = self.property_key(tp, &mut storage);
+                if self.has_classes && !self.private_property_assignable(tp, source, name) {
+                    ok = false;
+                    break;
+                }
                 match self.lookup_property_key(source, name, tp.hash) {
                     Some((sp_ty, sp_optional)) => {
                         has_match = true;
@@ -5881,7 +5916,11 @@ impl<'a> Checker<'a> {
             let argument = if i >= supplied {
                 TY_UNRESOLVED
             } else {
-                let ty = self.resolve_type_node(arg)?;
+                let saved = self.resolving_type_argument;
+                self.resolving_type_argument = true;
+                let result = self.resolve_type_node(arg);
+                self.resolving_type_argument = saved;
+                let ty = result?;
                 arg = self.ast.node(arg).next_sibling;
                 ty
             };
@@ -6579,11 +6618,20 @@ impl<'a> Checker<'a> {
         let first = slot.prop_start as usize;
         for i in first..first + slot.prop_count as usize {
             let property = self.props[i];
+            if property.is_private() {
+                continue;
+            }
             if property.decl_node & (MAPPED_PROP_NAME | SYMBOL_PROP_NAME) != 0 {
                 self.push_union_arm(property.name_start);
                 continue;
             }
-            let name = self.ast.node(property.node_id()).first_child;
+            let member = property.node_id();
+            let node = self.ast.node(member);
+            let name = if matches!(node.kind, parser::NODE_PROPERTY_DECLARATION | parser::NODE_METHOD_DECLARATION) {
+                self.class_member_name(member)?
+            } else {
+                node.first_child
+            };
             let name = if self.ast.node(name).kind == Kind::ReadonlyKeyword as u16 {
                 self.ast.node(name).next_sibling
             } else {
@@ -7552,7 +7600,7 @@ impl<'a> Checker<'a> {
             let resolved = self.resolve_type_symbol(base_sym_id)?;
             return self.check_interface_base_type(resolved, base_name_pos);
         }
-        if (bflags & SYMBOL_INTERFACE) != 0 {
+        if bflags & (SYMBOL_INTERFACE | SYMBOL_CLASS) != 0 {
             return self.resolve_type_symbol(base_sym_id);
         }
         self.error_at(base_name_pos, DIAG_EXTENDS_NON_OBJECT);
@@ -7738,7 +7786,7 @@ impl<'a> Checker<'a> {
                     // Inherited property from a base interface: allow safe narrower overrides,
                     // report TS2430 on the derived interface name otherwise.
                     if emit_diags {
-                        if !prev_prop.is_optional() && optional != 0 {
+                        if prev_prop.is_private() || !prev_prop.is_optional() && optional != 0 {
                             self.error_at(heritage_name_pos, DIAG_INCORRECTLY_EXTENDS);
                         } else if (self.has_receiver_methods && self.member_returns_receiver(pty)
                             && !self.member_returns_receiver(prev_prop.ty))
@@ -8236,6 +8284,9 @@ impl<'a> Checker<'a> {
             return Ok(cur_ty);
         }
         if cur_ty == TY_RESOLVING {
+            if self.resolving_type_argument && self.bound.symbols[sym_id as usize].flags & SYMBOL_TYPE_ALIAS != 0 {
+                return Err(CheckError { pos: self.bound.symbols[sym_id as usize].name_start, reason: "recursive generic type argument" });
+            }
             if self.conditionals.resolving != 0 && self.bound.symbols[sym_id as usize].flags & SYMBOL_TYPE_ALIAS != 0 {
                 return Err(CheckError { pos: self.bound.symbols[sym_id as usize].name_start, reason: "recursive conditional type alias" });
             }
@@ -11256,6 +11307,7 @@ impl<'a> Checker<'a> {
         let seen_start = self.prop_scratch.len();
         let before = self.diagnostics.len();
         let mut excess = NONE;
+        let mut matched_private = false;
         let mut reported_excess = false;
         let mut member = self.ast.node(obj_id).first_child;
         while member != NONE {
@@ -11279,6 +11331,7 @@ impl<'a> Checker<'a> {
                 let actual = match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
                     Some((local_idx, prop)) => {
                         self.matched_buf[matched_start + local_idx as usize] = 1;
+                        matched_private |= prop.is_private();
                         let r = self.check_object_member_value(member, init_id, target_obj, prop.ty, capture_members);
                         match r {
                             Ok(ty) => ty,
@@ -11337,6 +11390,7 @@ impl<'a> Checker<'a> {
                 let actual = match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
                     Some((local_idx, prop)) => {
                         self.matched_buf[matched_start + local_idx as usize] = 1;
+                        matched_private |= prop.is_private();
                         let val = self.contextual_literal(name_id, val_ty, prop.ty)?;
                         self.check_assignable(nn.data, prop.ty, val, DIAG_NOT_ASSIGNABLE);
                         val
@@ -11403,7 +11457,7 @@ impl<'a> Checker<'a> {
                 self.error_at(diag_pos, DIAG_MISSING_PROPERTY);
             } else if missing >= 2 {
                 self.error_at(diag_pos, DIAG_MISSING_PROPERTIES);
-            } else if incompatible_inherited {
+            } else if incompatible_inherited || matched_private && self.diagnostics.len() == before {
                 self.error_at(diag_pos, fallback_code);
             }
         }
@@ -11735,7 +11789,8 @@ impl<'a> Checker<'a> {
                     return self.check_array_literal_against(inner_id, selected, diag_pos, fallback_code);
                 }
                 if count > 1 && ik == NODE_OBJECT_LITERAL_EXPRESSION {
-                    return self.check_object_union_literal(inner_id, target, diag_pos, fallback_code);
+                    let context = self.object_literal_discriminant(inner_id, start, end)?.unwrap_or(target);
+                    return self.check_object_union_literal(inner_id, target, context, diag_pos, fallback_code);
                 }
                 if count > 1 {
                     // Contextually check each element, then require a single array arm
@@ -11802,14 +11857,70 @@ impl<'a> Checker<'a> {
         self.check_assignable(pos, want, got, code);
     }
 
+    fn object_literal_discriminant(&mut self, object: u32, start: usize, end: usize) -> Result<Option<u32>, CheckError> {
+        let mut selected = None;
+        let mut member = self.ast.node(object).first_child;
+        while member != NONE {
+            let property_node = member;
+            let node = *self.ast.node(property_node);
+            member = node.next_sibling;
+            if node.kind != NODE_PROPERTY_ASSIGNMENT {
+                continue;
+            }
+            let name = node.first_child;
+            let init = unwrap_parens(self.ast, self.ast.node(name).next_sibling);
+            if !matches!(self.ast.node(init).kind, k if k == Kind::StringLiteral as u16
+                || k == Kind::NumericLiteral as u16 || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16)
+            {
+                continue;
+            }
+            let property = self.named_property(property_node, name)?;
+            let mut storage = [0; 16];
+            let key = self.property_key(property, &mut storage);
+            let literal = self.intern_literal(init)?;
+            let mut candidate = None;
+            for i in start..end {
+                let arm = self.type_list[i];
+                let view = self.intersection_object_context(arm).unwrap_or(arm);
+                let Some((_, discriminant)) = self.is_struct_object(view)
+                    .then(|| self.lookup_key_in_object(view, key, property.hash)).flatten() else {
+                    candidate = None;
+                    break;
+                };
+                let base = self.literal_base(discriminant.ty);
+                if discriminant.is_optional() || base == discriminant.ty
+                    || !matches!(base, TY_BOOLEAN | TY_NUMBER | TY_STRING)
+                {
+                    candidate = None;
+                    break;
+                }
+                if literal == discriminant.ty {
+                    if candidate.is_some() {
+                        candidate = None;
+                        break;
+                    }
+                    candidate = Some(arm);
+                }
+            }
+            if let Some(candidate) = candidate {
+                if selected.is_some_and(|arm| arm != candidate) {
+                    return Ok(None);
+                }
+                selected = Some(candidate);
+            }
+        }
+        Ok(selected)
+    }
+
     fn check_object_union_literal(
         &mut self,
         id: u32,
         target: u32,
+        context: u32,
         pos: u32,
         code: u32,
     ) -> Result<u32, CheckError> {
-        let got = self.check_object_literal(id, target)?;
+        let got = self.check_object_literal(id, context)?;
         let (start, end) = match self.union_range(target) {
             Some(range) => range,
             None => return Ok(got),
@@ -12048,6 +12159,9 @@ impl<'a> Checker<'a> {
         }
         let nullish = self.report_nullish_operand(obj_id, obj_ty);
         let hash = hash_bytes(prop_bytes);
+        if self.has_classes && !self.check_private_property_access(obj_ty, prop_bytes, hash, prop_node.data) {
+            return Ok(TY_ERROR);
+        }
         self.guard_readonly_array_method(obj_ty, prop_bytes, prop_node.data)?;
         let change = self.access_change(mode, obj_id, obj_pos, prop_node.data);
         if let Some(ty) = self.read_named_access(obj_ty, prop_bytes, hash, change) {
@@ -12902,6 +13016,23 @@ impl<'a> Checker<'a> {
         self.is_assignable(target, source) || self.is_assignable(source, target)
     }
 
+    fn check_tuple_assertion(&mut self, id: u32, target: u32, pos: u32) -> Result<u32, CheckError> {
+        if self.tuple_range(target).is_none() || self.ast.node(id).flags & NODE_FLAG_ARRAY_SPREAD != 0 {
+            return Err(CheckError { pos, reason: "contextual tuple assertion" });
+        }
+        let scratch = self.tuple_scratch.len();
+        let mut element = self.ast.node(id).first_child;
+        let mut i = 0;
+        while element != NONE {
+            let context = self.tuple_element_context(target, i, 0);
+            let actual = self.check_conditional_value(element, context)?;
+            self.tuple_scratch.push(actual);
+            element = self.ast.node(element).next_sibling;
+            i += 1;
+        }
+        Ok(self.finish_tuple(scratch))
+    }
+
     fn check_type_assertion(&mut self, id: u32) -> Result<u32, CheckError> {
         let node = *self.ast.node(id);
         let operand = self.ast.assertion_operand(id);
@@ -12921,7 +13052,7 @@ impl<'a> Checker<'a> {
         let actual = match self.ast.node(inner).kind {
             NODE_OBJECT_LITERAL_EXPRESSION => self.check_object_literal(inner, target)?,
             NODE_ARRAY_LITERAL_EXPRESSION if self.has_tuple_arm(target) => {
-                return Err(CheckError { pos: self.ast.first_token_start(id), reason: "contextual tuple assertion" });
+                self.check_tuple_assertion(inner, target, self.ast.first_token_start(id))?
             }
             kind if is_callable_expression(kind) => self.check_callable_expression(inner, target)?,
             _ => self.check_expr(operand)?,
