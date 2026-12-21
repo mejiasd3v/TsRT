@@ -12,8 +12,9 @@ impl<'a> Checker<'a> {
         if !self.has_generic_interface_refs || !self.has_generic_interface_ref(ty) {
             return None;
         }
-        let symbol = self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id;
-        (self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_ALIAS != 0).then_some(symbol)
+        let reference = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        (reference.table_mask == 0 && self.bound.symbols[reference.type_sym_id as usize].flags & SYMBOL_TYPE_ALIAS != 0)
+            .then_some(reference.type_sym_id)
     }
 
     pub(super) fn resolved_property_alias_type(&self, ty: u32) -> u32 {
@@ -87,16 +88,16 @@ impl<'a> Checker<'a> {
         self.has_generic_interface_refs = true;
         let scratch = self.tuple_scratch.len();
         self.tuple_scratch.extend(self.bindings[start..].iter().map(|binding| binding.argument));
-        self.finish_generic_interface_ref(symbol, scratch)
+        self.finish_generic_interface_ref(symbol, scratch, 0)
     }
 
-    fn finish_generic_interface_ref(&mut self, symbol: u32, scratch: usize) -> u32 {
-        let mut hash = (symbol ^ 0xb93c2281).wrapping_mul(0x01000193);
+    fn finish_generic_interface_ref(&mut self, symbol: u32, scratch: usize, flags: u32) -> u32 {
+        let mut hash = (symbol ^ 0xb93c2281 ^ flags).wrapping_mul(0x01000193);
         for &argument in &self.tuple_scratch[scratch..] {
             hash = (hash ^ argument).wrapping_mul(0x01000193);
         }
         let result = self.intern_type_list(
-            STRUCT_GENERIC_INTERFACE_REF, scratch, self.tuple_scratch.len(), hash, 0, symbol,
+            STRUCT_GENERIC_INTERFACE_REF, scratch, self.tuple_scratch.len(), hash, flags, symbol,
         );
         self.tuple_scratch.truncate(scratch);
         result
@@ -116,13 +117,61 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        Ok(self.finish_generic_interface_ref(slot.type_sym_id, scratch))
+        Ok(self.finish_generic_interface_ref(slot.type_sym_id, scratch, 0))
+    }
+
+    pub(super) fn is_unfinished_interface_ref(&self, ty: u32) -> bool {
+        if !self.has_generic_interface_ref(ty) {
+            return false;
+        }
+        let symbol = self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id as usize;
+        self.bound.symbols[symbol].flags & SYMBOL_INTERFACE != 0
+            && self.sym_flags_ext[symbol] & EXT_IFACE_FINALIZED == 0
+    }
+
+    pub(super) fn defer_interface_intersection(&mut self, alias: u32, start: usize) -> u32 {
+        let scratch = self.tuple_scratch.len();
+        self.tuple_scratch.extend_from_slice(&self.intersection_scratch[start..]);
+        self.intersection_scratch.truncate(start);
+        self.finish_generic_interface_ref(alias, scratch, DEFERRED_INTERFACE_INTERSECTION)
+    }
+
+    fn resolve_interface_intersection(&mut self, ty: u32, reference: StructType, pos: u32) -> Result<u32, CheckError> {
+        let alias = reference.type_sym_id as usize;
+        let cached = self.type_sym_types[alias];
+        if cached != ty && !matches!(cached, TY_RESOLVING | TY_UNRESOLVED) {
+            return Ok(cached);
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "recursive generic interface intersection depth exceeded" });
+        }
+        let start = self.intersection_scratch.len();
+        let first = reference.prop_start as usize;
+        self.struct_depth += 1;
+        let result = (|| {
+            for index in first..first + reference.prop_count as usize {
+                let part = self.materialize_interface_alias(self.type_list[index], pos)?;
+                if self.is_struct_object(part) && self.struct_types[(part - TY_STRUCT_BASE) as usize].table_offset == NONE {
+                    return Err(CheckError { pos, reason: "intersection of an unfinished interface" });
+                }
+                self.push_intersection_part(part);
+            }
+            self.normalize_intersection(start, pos)
+        })();
+        self.struct_depth -= 1;
+        self.intersection_scratch.truncate(start);
+        if let Ok(actual) = result {
+            self.type_sym_types[alias] = actual;
+        }
+        result
     }
 
     fn interface_reference_arguments(&self, pattern: StructType, actual: u32) -> Option<&[u32]> {
         if self.has_generic_interface_ref(actual) {
             let actual = self.struct_types[(actual - TY_STRUCT_BASE) as usize];
-            if actual.type_sym_id != pattern.type_sym_id || actual.prop_count != pattern.prop_count {
+            if actual.type_sym_id != pattern.type_sym_id || actual.prop_count != pattern.prop_count
+                || actual.table_mask != pattern.table_mask
+            {
                 return None;
             }
             let start = actual.prop_start as usize;
@@ -206,6 +255,15 @@ impl<'a> Checker<'a> {
         let symbol = reference.type_sym_id;
         let info = &self.bound.symbols[symbol as usize];
         let pos = info.name_start;
+        if reference.table_mask == DEFERRED_INTERFACE_INTERSECTION {
+            return match self.resolve_interface_intersection(ty, reference, pos) {
+                Ok(actual) => Some(actual),
+                Err(error) => {
+                    self.conditionals.relation_error.get_or_insert(error);
+                    None
+                }
+            };
+        }
         if info.flags & SYMBOL_TYPE_ALIAS != 0 {
             let alias = self.type_sym_types[symbol as usize];
             if alias == TY_UNRESOLVED || alias == TY_RESOLVING {

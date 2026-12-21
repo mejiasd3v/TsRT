@@ -183,6 +183,7 @@ const STRUCT_RECURSIVE_CONDITIONAL_REF: u8 = 22;
 const STRUCT_NON_PRIMITIVE: u8 = 23;
 const STRUCT_CAPTURED_PARAMETER_SUFFIX: u8 = 24;
 const STRUCT_GENERIC_INTERFACE_REF: u8 = 25;
+const DEFERRED_INTERFACE_INTERSECTION: u32 = 1;
 const STRUCT_STRING_MAPPING: u8 = 26;
 const STRUCT_NO_INFER: u8 = 27;
 const STRUCT_TUPLE_UNION_CALLABLE: u8 = 28;
@@ -4917,7 +4918,26 @@ impl<'a> Checker<'a> {
         }
         let sa = self.struct_types[(a - TY_STRUCT_BASE) as usize];
         let sb = self.struct_types[(b - TY_STRUCT_BASE) as usize];
-        if sa.kind != sb.kind {
+        let compare_pending_intersections = if sa.kind == STRUCT_GENERIC_INTERFACE_REF || sb.kind == STRUCT_GENERIC_INTERFACE_REF {
+            let a_pending = sa.kind == STRUCT_GENERIC_INTERFACE_REF && sa.table_mask == DEFERRED_INTERFACE_INTERSECTION;
+            let b_pending = sb.kind == STRUCT_GENERIC_INTERFACE_REF && sb.table_mask == DEFERRED_INTERFACE_INTERSECTION;
+            if !a_pending && !b_pending {
+                if self.struct_depth >= MAX_STRUCT_DEPTH {
+                    return false;
+                }
+                self.struct_depth += 1;
+                let result = self.equivalent_generic_interface_references(a, b);
+                self.struct_depth -= 1;
+                return result;
+            }
+            if !(a_pending || sa.kind == STRUCT_INTERSECTION) || !(b_pending || sb.kind == STRUCT_INTERSECTION) {
+                return false;
+            }
+            true
+        } else {
+            false
+        };
+        if sa.kind != sb.kind && !compare_pending_intersections {
             return false;
         }
         if sa.kind == STRUCT_TYPE_PARAMETER {
@@ -4987,7 +5007,7 @@ impl<'a> Checker<'a> {
             self.struct_depth -= 1;
             return eq;
         }
-        if sa.kind == STRUCT_UNION || sa.kind == STRUCT_INTERSECTION {
+        if sa.kind == STRUCT_UNION || sa.kind == STRUCT_INTERSECTION || compare_pending_intersections {
             if sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
                 return false;
             }
@@ -6435,6 +6455,9 @@ impl<'a> Checker<'a> {
             return self.substitute_recursive_conditional_ref(ty, slot, start, pos, depth);
         }
         if slot.kind == STRUCT_GENERIC_INTERFACE_REF {
+            if slot.table_mask == DEFERRED_INTERFACE_INTERSECTION {
+                return Ok(ty);
+            }
             return self.substitute_generic_interface_ref(slot, start, pos, depth);
         }
         if slot.kind == STRUCT_CONDITIONAL_REST_CALLABLE {
@@ -6746,13 +6769,8 @@ impl<'a> Checker<'a> {
         if pos == self.direct_alias_reference_pos {
             return true;
         }
-        let Some(&symbol) = self.resolving_types.last() else { return false; };
-        let declaration = self.bound.symbols[symbol as usize].type_decl;
-        let mut rhs = self.ast.node(declaration_head(self.ast, declaration)).next_sibling;
-        while self.ast.node(rhs).kind == NODE_PARENTHESIZED_TYPE {
-            rhs = self.ast.node(rhs).first_child;
-        }
-        if self.ast.node(rhs).kind != NODE_UNION_TYPE {
+        let Some((_, rhs)) = self.direct_alias_body() else { return false; };
+        if !matches!(self.ast.node(rhs).kind, NODE_UNION_TYPE | NODE_INTERSECTION_TYPE) {
             return false;
         }
         let mut arm = self.ast.node(rhs).first_child;
@@ -6769,6 +6787,21 @@ impl<'a> Checker<'a> {
             arm = self.ast.node(arm).next_sibling;
         }
         false
+    }
+
+    fn direct_alias_body(&self) -> Option<(u32, u32)> {
+        let symbol = *self.resolving_types.last()?;
+        let info = &self.bound.symbols[symbol as usize];
+        let declaration = self.bound.symbols[symbol as usize].type_decl;
+        let scope = self.type_declaration_scope(declaration, info.scope_id);
+        if !matches!(self.bound.scopes[scope as usize].kind, parser::NODE_SOURCE_FILE | NODE_MODULE_BLOCK | NODE_MODULE_DECLARATION) {
+            return None;
+        }
+        let mut rhs = self.ast.node(declaration_head(self.ast, declaration)).next_sibling;
+        while self.ast.node(rhs).kind == NODE_PARENTHESIZED_TYPE {
+            rhs = self.ast.node(rhs).first_child;
+        }
+        (self.ast.node(rhs).kind != NODE_TYPE_PARAMETER).then_some((symbol, rhs))
     }
 
     fn check_invalid_type_arguments(&mut self, mut arg: u32, pos: u32) -> Result<u32, CheckError> {
@@ -7268,6 +7301,17 @@ impl<'a> Checker<'a> {
                 part = self.ast.node(part).next_sibling;
             }
             self.struct_depth -= 1;
+            if self.has_generic_interface_refs {
+                if let Some((alias, _)) = self.direct_alias_body().filter(|&(_, rhs)| rhs == id) {
+                    if self.intersection_scratch[start..].iter().any(|&part| self.is_unfinished_interface_ref(part))
+                        && self.intersection_scratch[start..].iter().all(|&part| {
+                            self.is_struct_object(part) || self.is_unfinished_interface_ref(part)
+                        })
+                    {
+                        return Ok(self.defer_interface_intersection(alias, start));
+                    }
+                }
+            }
             return self.finish_intersection(start, pos);
         }
         if k == parser::NODE_TYPE_REFERENCE {
