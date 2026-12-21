@@ -160,3 +160,97 @@ The timing replay uses the same pinned source groups, Stage5 and TSRS adapter as
 The bracketing values are inclusive interquartile intervals. Against the optimized Stage5 executable from the token study, the paired median change at 16 parses is −0.11% for Compiler and +0.07% for Compiler-Unions. Single-pass library wall time increases from 7.769 to 8.197 ms, a paired change of +5.16% with a +4.65% to +6.97% interquartile interval. The adjacent spread release comparison gives −0.07%, with an interval of −1.55% to +0.82%. Peak RSS increases by 300 KiB in each repeated group against the optimized executable.
 
 The measured SHA-256 values are `d0f514c2e5703bdecb739bf35c9fb6a42de5ab3377977d5eb4982fbf6c239766` for the published TsRT build, `30e7329874863ba12f5d5cd7a42d95ba88f340ebcdd1ac6cfe1692cd4dd951f0` for the optimized comparison build, and `cf6117ba23709b4ba993c24ecff86d60e6297d796c2d84f5d3b01535b0fb01b5` for the pinned TSRS parser adapter.
+
+## Frozen release replay
+
+The frozen TsRT revision is `370d63aedda2424bd7c6a2041459596849ce6ea6`. The earlier TsRT column uses `6ae9b9474b75deb93576a621c0ff32e1e85ef4c5`. Both use Rattle Stage5 `3237c1496bb7566637d2bacf51c67d8c984d4e56` with `--unproved -O3 --whole-program --no-fallback`. The TSRS parser adapter uses `9551cbe0ec390411cd563b46068ea008ab336dfb` and the inputs use Microsoft suite `41f652ab2df5077b1115f73eaeefc2fe9f674132`. TypeScript 7.1.2 provides the independent project oracle. The frozen rustc build participates in correctness checks.
+
+The original 40 and 35 source inputs and 13 shared libraries have identical full ASTs on the measured binaries. All timed processes verify traversal counts, checksums and statuses. The project eligibility checks still stop inside the checker, so zero of the 22 public project roots receive a TsRT whole-project timing. [Verified status and limits](../STATUS.md)
+
+### Public parser inputs
+
+The measurements use z440, an Intel Xeon E5-2690 v4 running Linux 7.3.6-17-omarchy with the `schedutil` governor. Samples run on CPU 11 with CPU 25 reserved as its SMT sibling. Each group uses two accepted warmups and 12 accepted rotated trials. The 16-parse groups accepted 42 of 48 attempts. The one-parse groups accepted all 42. The log retains four rejected warmup attempts and two rejected measured attempts. Each exceeded two busy ticks on CPU 25 or three unaccounted ticks on CPU 11.
+
+Each wall value sums child wall time for the files in the group. It covers process startup, file loading, fresh parsing, AST traversal and exit. The tables give medians with inclusive first and third quartiles in brackets. RSS uses the median, across accepted trials, of the largest child peak in each group, in KiB. Ratios divide TSRS wall time by frozen TsRT wall time within each matching trial.
+
+| Input group | Parses per file | Earlier TsRT wall ms | Frozen TsRT wall ms | TSRS wall ms | Paired TSRS/TsRT ratio | Peak RSS KiB, earlier / frozen / TSRS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 16 | 429.666 [429.496 to 430.011] | 433.049 [432.640 to 433.651] | 916.583 [914.848 to 917.972] | 2.116 [2.112 to 2.119] | 5,284 / 5,252 / 13,300 |
+| Compiler-Unions | 16 | 392.786 [392.213 to 393.302] | 396.136 [395.481 to 396.352] | 833.091 [830.946 to 833.567] | 2.102 [2.096 to 2.107] | 5,060 / 5,028 / 12,746 |
+| Libraries | 16 | 19.654 [19.611 to 19.727] | 19.553 [19.543 to 19.584] | 50.943 [50.908 to 51.060] | 2.607 [2.599 to 2.613] | 1,252 / 1,220 / 6,208 |
+| Compiler | 1 | 55.646 [55.584 to 55.751] | 55.466 [55.346 to 55.689] | 125.480 [125.273 to 125.691] | 2.263 [2.257 to 2.268] | 5,284 / 5,252 / 12,828 |
+| Compiler-Unions | 1 | 50.079 [50.016 to 50.163] | 49.854 [49.798 to 49.990] | 112.211 [111.921 to 112.299] | 2.251 [2.242 to 2.254] | 5,060 / 5,028 / 12,120 |
+| Libraries | 1 | 8.176 [8.147 to 8.210] | 7.971 [7.949 to 8.040] | 22.444 [22.349 to 22.555] | 2.814 [2.804 to 2.823] | 1,252 / 1,220 / 5,586 |
+
+Against the earlier Stage5 build, median paired 16-parse wall time rose 0.80% on Compiler and 0.84% on Compiler-Unions. Single-parse Compiler showed a small difference within trial variation. The single-parse Libraries group improved 2.74%. Frozen TsRT used 32 KiB less median peak RSS in each parser group.
+
+### Synthetic phase controls
+
+Checker and emitter times are reported by the compiler's phase clocks for eight repeats. Scanner times sum child wall, including process startup and file input. The six checker and emitter groups accepted all 84 attempts, and the five scanner groups accepted all 70. Each group includes two accepted warmups and 12 measured pairs. The check and emit traversal checksums and the scanner token checksums agree. The earlier TsRT column uses the same baseline as the parser table.
+
+| Workload | Earlier TsRT ms | Frozen TsRT ms | Paired change % | Peak RSS KiB, earlier / frozen |
+| --- | ---: | ---: | ---: | ---: |
+| Check methods | 15.555 [15.530 to 15.604] | 16.316 [16.251 to 16.363] | +4.97 [+4.58 to +5.14] | 4,776 / 4,936 |
+| Check tuples | 19.694 [19.644 to 19.728] | 19.946 [19.939 to 19.997] | +1.37 [+1.13 to +1.63] | 4,328 / 4,488 |
+| Check generic bases | 19.190 [19.159 to 19.226] | 19.768 [19.745 to 19.809] | +3.09 [+2.86 to +3.22] | 5,224 / 5,384 |
+| Emit methods | 8.007 [7.998 to 8.013] | 8.026 [8.019 to 8.033] | +0.16 [-0.03 to +0.62] | 4,968 / 5,000 |
+| Emit tuples | 10.463 [10.459 to 10.471] | 10.502 [10.493 to 10.520] | +0.37 [+0.30 to +0.59] | 4,744 / 4,776 |
+| Emit generic bases | 7.054 [7.046 to 7.069] | 7.086 [7.076 to 7.096] | +0.48 [+0.21 to +0.64] | 5,640 / 5,672 |
+| Scan 13 libraries, 64 times per file | 28.732 [28.678 to 28.785] | 28.790 [28.758 to 28.827] | +0.27 [+0.10 to +0.35] | 836 / 740 |
+| Scan small, once | 0.745 [0.719 to 0.773] | 0.719 [0.699 to 0.729] | -5.86 [-7.39 to +1.24] | 612 / 516 |
+| Scan small, 128 times | 22.940 [22.903 to 22.977] | 22.961 [22.919 to 23.063] | +0.07 [-0.16 to +0.82] | 612 / 516 |
+| Scan comment-heavy, 16 times | 16.051 [16.026 to 16.098] | 15.841 [15.806 to 15.888] | -1.46 [-1.72 to -1.14] | 2,628 / 2,532 |
+| Scan identifier-heavy, 16 times | 75.933 [75.867 to 76.038] | 77.742 [77.649 to 77.919] | +2.29 [+2.19 to +2.44] | 2,628 / 2,532 |
+
+The three synthetic checker times rose 1.37% to 4.97%. Emitter changes stayed within 0.5% in paired medians. The identifier and keyword scanner control rose 2.29% and the comment-heavy control improved 1.46%. Both small scanner controls have interquartile intervals that cross zero.
+
+The measured binaries have SHA-256 `cbe304c8ec15d56201912e294a66dce995a67d19fdc2f6cac906b44852f8676d` (frozen Stage5), `d0f514c2e5703bdecb739bf35c9fb6a42de5ab3377977d5eb4982fbf6c239766` (earlier Stage5) and `cf6117ba23709b4ba993c24ecff86d60e6297d796c2d84f5d3b01535b0fb01b5` (TSRS parser adapter).
+
+### Reproduce the measured modes
+
+Build both TsRT revisions in separate clean source archives with the pinned Stage5 and `THREADS=2 ./scripts/build-o3.sh`. Use the pinned Microsoft archive, TSRS CLI and parser driver, and the native TypeScript 7.1.2 from the locked test dependencies. Use the tracked eligibility check to produce `$out/eligibility/run.json`, with the frozen executable as `--tsrt`. [Pinned prerequisites and eligibility command](TSRS-PUBLIC.md#repeatable-eligibility-check)
+
+In the commands below, `$frozen` and `$earlier` are the two Stage5 executable paths, `$tsrs_parser` is the pinned adapter, and `$out` is a fresh results directory. The tracked parser harness takes the earlier Stage5 binary in its `--host` slot.
+
+```sh
+for repeats in 16 1; do
+    flock "$out/cpu11.lock" taskset -c 11 env GOMAXPROCS=2 \
+      python3 bench/tsrs_public_parser.py --cpu 11 \
+      --eligibility "$out/eligibility/run.json" --rattle "$frozen" \
+      --host "$earlier" --tsrs "$tsrs_parser" --warmups 2 --trials 12 \
+      --repeats "$repeats" --out "$out/parser-$repeats.json"
+done
+```
+
+Generate the exact synthetic files with the tracked generators. The same three members files feed both checker and emitter in this replay.
+
+```sh
+PYTHONPATH=bench python3 - "$out/workloads" <<'PYWORKLOADS'
+from pathlib import Path
+import sys
+import bench
+import members_workloads
+
+out = Path(sys.argv[1])
+out.mkdir()
+for name in ("methods", "tuples", "generic_bases"):
+    (out / f"{name}.ts").write_bytes(members_workloads.generate_workload_bytes(name))
+for name in ("small", "comment_heavy", "identifier_keyword"):
+    (out / f"{name}.ts").write_bytes(bench.generate_workload_bytes(name))
+PYWORKLOADS
+
+for exe in "$earlier" "$frozen"; do
+    for name in methods tuples generic_bases; do
+        taskset -c 11 "$exe" --check-time "$out/workloads/$name.ts" 8
+        taskset -c 11 "$exe" --emit-time "$out/workloads/$name.ts" 8
+    done
+    taskset -c 11 "$exe" "$out/workloads/small.ts" 1
+    taskset -c 11 "$exe" "$out/workloads/small.ts" 128
+    taskset -c 11 "$exe" "$out/workloads/comment_heavy.ts" 16
+    taskset -c 11 "$exe" "$out/workloads/identifier_keyword.ts" 16
+    jq -r '.projects.Compiler.files.lib[].path' "$out/eligibility/run.json" |
+      while IFS= read -r library; do taskset -c 11 "$exe" "$library" 64; done
+done
+```
+
+These commands reproduce the input bytes and executable modes. The tracked parser runner records sibling ticks but does not apply the local retry filter. The individual stage and scanner calls print their checksums. The local timing wrappers used for the tables add paired rotation, the attempt filter, wait4 measurements and raw logs.
