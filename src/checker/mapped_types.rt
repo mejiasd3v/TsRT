@@ -480,6 +480,11 @@ impl<'a> Checker<'a> {
         if let Some(name) = self.string_literal_bytes(key) {
             return Some(name);
         }
+        if let Some(name) = self.generated_string_bytes(key) {
+            let text = storage.get_mut(..name.len())?;
+            text.copy_from_slice(name);
+            return Some(text);
+        }
         let number = self.enum_number(key)?;
         if number < 0 || number as u64 > MAX_SAFE_INTEGER {
             return None;

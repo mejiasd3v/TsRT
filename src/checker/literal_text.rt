@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+use super::*;
+
+// Keep the source spelling for emit. Only the checker needs the cooked text.
+fn escape(raw: &[u8]) -> Option<(char, usize)> {
+    let code = match *raw.get(1)? {
+        b'0' if !raw.get(2).is_some_and(u8::is_ascii_digit) => 0,
+        b'b' => 8,
+        b't' => 9,
+        b'n' => 10,
+        b'v' => 11,
+        b'f' => 12,
+        b'r' => 13,
+        b'x' => return Some((char::from_u32(regexp::read_hex(&raw[2..], 2)?)?, 4)),
+        b'u' => return Some((char::from_u32(regexp::read_hex(&raw[2..], 4)?)?, 6)),
+        c @ (b'\'' | b'"' | b'\\' | b'\x60' | b'$') => c as u32,
+        _ => return None,
+    };
+    Some((char::from_u32(code)?, 2))
+}
+
+// Like a normalized numeric name, a single escape fits the property lookup buffer.
+pub(super) fn escaped_name<'b>(raw: &[u8], storage: &'b mut [u8; 16]) -> Option<&'b [u8]> {
+    let (ch, width) = escape(raw)?;
+    if width != raw.len() || raw[0] != b'\\' {
+        return None;
+    }
+    Some(ch.encode_utf8(storage).as_bytes())
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn literal_text(&self, id: u32) -> Result<Cow<'a, [u8]>, CheckError> {
+        let node = self.ast.node(id);
+        let token = self.node_bytes(id);
+        let end = if node.kind == Kind::TemplateHead as u16 || node.kind == Kind::TemplateMiddle as u16 {
+            token.len() - 2
+        } else {
+            token.len() - 1
+        };
+        let mut raw = &token[1..end];
+        if node.flags as u32 & FLAG_CONTAINS_ESCAPE == 0 && !raw.contains(&b'\r') {
+            return Ok(Cow::Borrowed(raw));
+        }
+        let mut bytes = Vec::with_capacity(raw.len());
+        while let Some(&first) = raw.first() {
+            if first == b'\\' {
+                let (ch, width) = escape(raw).ok_or(CheckError { pos: node.data, reason: "unsupported literal escape" })?;
+                bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                raw = &raw[width..];
+            } else if first == b'\r' {
+                bytes.push(b'\n');
+                raw = &raw[if raw.get(1) == Some(&b'\n') { 2 } else { 1 }..];
+            } else {
+                bytes.push(first);
+                raw = &raw[1..];
+            }
+        }
+        Ok(Cow::Owned(bytes))
+    }
+}

@@ -20,7 +20,11 @@ The checker also supports selected optional callback guards and defaults, string
 
 The checker allows selected direct assignments to explicit `number`, `string` and `any` variables across exception boundaries, and computed loop writes on `any` receivers with no active flow facts. Boolean writes that can narrow to `true` or `false` across a try block remain unsupported. With `strictNullChecks` off, a method can guard a callback using `&&`.
 
-Both builds passed 203 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. Escaped property names stop Compiler at `utilities.ts:2540:9` and Compiler-Unions at `utilities.ts:2506:9`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+The checker decodes common escapes, two-digit hex and four-digit Unicode scalar escapes in literal values and template fragments. It normalizes raw template line breaks to LF while preserving the original spelling in JavaScript. Quoted property declarations support a single escape as the whole name. Mixed escaped names, surrogate escapes and escaped binding names remain unsupported. Mapped keys and `in` guards need a plain source spelling for generated strings longer than 16 UTF-8 bytes.
+
+An element-access discriminant such as `u["t"] === "x"` can leave other members unnarrowed and cause a false TS2339. TS2322 on an object literal assigned to a union can point at the property value instead of the variable.
+
+Both builds passed 205 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites retained the same 91 exact matches and 96 explicit unsupported results, file by file. Both public projects still exit 1 after matching all 101 AST occurrences. A callback that references its own variable stops Compiler at `visitor.ts:1537:15` and Compiler-Unions at `visitor.ts:1520:15`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

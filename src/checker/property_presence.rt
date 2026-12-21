@@ -107,11 +107,7 @@ impl<'a> Checker<'a> {
         }
         let Some(name_type) = self.in_guard_key(left, key_ty)? else { return Ok(None); };
         let mut storage = [0; 16];
-        let name = if let Some(name) = self.string_literal_bytes(name_type) {
-            name
-        } else if let Some(number) = self.enum_number(name_type).filter(|&value| value >= 0) {
-            decimal_property_name(number as u64, &mut storage)
-        } else {
+        let Some(name) = self.mapped_key_name(name_type, &mut storage) else {
             return Err(CheckError { pos: self.ast.first_token_start(left), reason: "property key in in narrowing" });
         };
         let hash = hash_bytes(name);

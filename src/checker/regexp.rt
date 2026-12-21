@@ -475,7 +475,7 @@ fn hex(byte: u8) -> Option<u32> {
     }
 }
 
-fn read_hex(bytes: &[u8], len: usize) -> Option<u32> {
+pub(super) fn read_hex(bytes: &[u8], len: usize) -> Option<u32> {
     bytes.get(..len)?.iter().try_fold(0, |value, &byte| Some(value * 16 + hex(byte)?))
 }
 

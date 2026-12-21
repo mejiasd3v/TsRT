@@ -19,6 +19,8 @@ mod classes;
 mod conditionals;
 mod mapped_types;
 mod string_intrinsics;
+mod literal_text;
+use std::borrow::Cow;
 mod no_infer;
 mod unique_symbols;
 mod tuple_packs;
@@ -718,11 +720,7 @@ fn is_builtin_lib_type(name: &[u8]) -> bool {
 }
 
 #[inline]
-fn is_numeric_string_literal(s: &[u8]) -> bool {
-    if s.len() < 2 {
-        return false;
-    }
-    let inner = &s[1..s.len() - 1];
+fn is_numeric_string_literal(inner: &[u8]) -> bool {
     if inner.is_empty() {
         return false;
     }
@@ -2254,7 +2252,7 @@ impl<'a> Checker<'a> {
         } else if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
             let index = self.literal_origin(self.ast.node(n.first_child).next_sibling);
             let key = self.ast.node(index);
-            if !is_string_literal_expression(key.kind) || key.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
+            if !is_string_literal_expression(key.kind) || self.literal_text(index).is_err() {
                 return None;
             }
             (unwrap_non_null(self.ast, n.first_child), index)
@@ -2274,12 +2272,12 @@ impl<'a> Checker<'a> {
         Some(FlowKey { symbol, property })
     }
 
-    fn flow_property_name(&self, id: u32) -> &'a [u8] {
-        let bytes = self.node_bytes(id);
+    fn flow_property_name(&self, id: u32) -> Cow<'a, [u8]> {
         if is_string_literal_expression(self.ast.node(id).kind) {
-            &bytes[1..bytes.len() - 1]
+            // flow_key only records string keys with supported escapes.
+            self.literal_text(id).ok().expect("validated flow property")
         } else {
-            bytes
+            Cow::Borrowed(self.node_bytes(id))
         }
     }
 
@@ -2429,7 +2427,7 @@ impl<'a> Checker<'a> {
             return Some(self.resolved_member_union(ty));
         }
         let name = self.flow_property_name(key.property);
-        let prop = self.read_named_access(ty, name, hash_bytes(name), None)?;
+        let prop = self.read_named_access(ty, &name, hash_bytes(&name), None)?;
         let fact = self.flow_fact_index_before(key, self.flow_floor, ceiling);
         Some(if fact == NONE { prop } else { self.flow_facts[fact as usize].ty })
     }
@@ -2449,8 +2447,7 @@ impl<'a> Checker<'a> {
         let kind = self.ast.node(value).kind;
         let typeof_test = left.kind == NODE_TYPEOF_EXPRESSION;
         let target = if typeof_test && is_string_literal_expression(kind) {
-            let quoted = self.node_bytes(value);
-            match &quoted[1..quoted.len() - 1] {
+            match self.literal_text(value).ok()?.as_ref() {
                 b"string" => TY_STRING,
                 b"number" => TY_NUMBER,
                 b"bigint" => {
@@ -2670,12 +2667,12 @@ impl<'a> Checker<'a> {
         let ty = self.guard_value_type(root, pos)?;
         let (start, end) = self.union_range(ty)?;
         let name = self.flow_property_name(key.property);
-        let hash = hash_bytes(name);
+        let hash = hash_bytes(&name);
         let mut when_true = TY_NEVER;
         let mut when_false = TY_NEVER;
         for i in start..end {
             let arm = self.type_list[i];
-            match self.lookup_prop_on_type(arm, name, hash)? {
+            match self.lookup_prop_on_type(arm, &name, hash)? {
                 (TY_TRUE, false) => when_true = self.union_of(when_true, arm),
                 (TY_FALSE, false) => when_false = self.union_of(when_false, arm),
                 _ => return None,
@@ -2957,13 +2954,12 @@ impl<'a> Checker<'a> {
             return Ok(self.intern_number_literal(value));
         }
         if is_string_literal_expression(n.kind) {
-            if n.kind == Kind::NoSubstitutionTemplateLiteral as u16 {
-                self.validate_template_fragment(node)?;
-            } else {
+            if n.kind == Kind::StringLiteral as u16 {
                 self.validate_string(node)?;
             }
-            if (n.flags as u32 & FLAG_CONTAINS_ESCAPE) != 0 {
-                return Err(CheckError { pos: n.data, reason: "escaped string literal type" });
+            if let Cow::Owned(bytes) = self.literal_text(node)? {
+                let value = String::from_utf8(bytes).map_err(|_| CheckError { pos: n.data, reason: "literal text encoding" })?;
+                return Ok(self.intern_generated_string(value));
             }
             Ok(self.intern_string_range(n.data + 1, n.end - 1))
         } else if n.kind == Kind::TrueKeyword as u16 {
@@ -3098,6 +3094,13 @@ impl<'a> Checker<'a> {
                     slot.prop_start == key_lo && slot.prop_count == key_hi
                 };
                 if same {
+                    // A plain spelling can back a previously cooked key, even
+                    // when the text exceeds the mapped-name scratch buffer.
+                    if ty == TY_STRING && slot.prop_count == NONE && key_hi != NONE {
+                        let slot = &mut self.struct_types[(id - TY_STRUCT_BASE) as usize];
+                        slot.prop_start = key_lo;
+                        slot.prop_count = key_hi;
+                    }
                     return id;
                 }
             }
@@ -4546,6 +4549,9 @@ impl<'a> Checker<'a> {
         }
         let raw = &self.bytes[prop.name_start as usize..prop.name_end as usize];
         if prop.decl_node & NORMALIZED_PROP_NAME != 0 {
+            if raw.first() == Some(&b'\\') {
+                return literal_text::escaped_name(raw, storage).unwrap();
+            }
             decimal_property_name(numeric_property_value(raw).unwrap(), storage)
         } else {
             raw
@@ -4568,12 +4574,16 @@ impl<'a> Checker<'a> {
         let mut name_start = node.data;
         let mut name_end = node.end;
         let name = if node.kind == Kind::StringLiteral as u16 {
-            if node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
-                return Err(CheckError { pos: node.data, reason: "escaped property name" });
-            }
             name_start += 1;
             name_end -= 1;
-            &raw[1..raw.len() - 1]
+            let key = &raw[1..raw.len() - 1];
+            if node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
+                flags |= NORMALIZED_PROP_NAME;
+                literal_text::escaped_name(key, &mut storage)
+                    .ok_or(CheckError { pos: node.data, reason: "escaped property name" })?
+            } else {
+                key
+            }
         } else if node.kind == Kind::NumericLiteral as u16 {
             let value = numeric_property_value(raw).filter(|_| {
                 (node.flags as u32 & (FLAG_OCTAL | FLAG_CONTAINS_LEADING_ZERO)) == 0
@@ -6122,12 +6132,7 @@ impl<'a> Checker<'a> {
         let lk = self.ast.node(l).kind;
         let rk = self.ast.node(r).kind;
         if is_string_literal_expression(lk) && is_string_literal_expression(rk) {
-            let lb = self.node_bytes(l);
-            let rb = self.node_bytes(r);
-            if lb.len() >= 2 && rb.len() >= 2 {
-                return &lb[1..lb.len() - 1] != &rb[1..rb.len() - 1];
-            }
-            return false;
+            return matches!((self.literal_text(l), self.literal_text(r)), (Ok(a), Ok(b)) if a != b);
         }
         if (lk == Kind::TrueKeyword as u16 || lk == Kind::FalseKeyword as u16)
             && (rk == Kind::TrueKeyword as u16 || rk == Kind::FalseKeyword as u16)
@@ -7489,7 +7494,7 @@ impl<'a> Checker<'a> {
             } else {
                 name
             };
-            let key = if self.ast.node(name).kind == Kind::NumericLiteral as u16 {
+            let key = if self.ast.node(name).kind == Kind::NumericLiteral as u16 || property.decl_node & NORMALIZED_PROP_NAME != 0 {
                 self.intern_literal(name)?
             } else {
                 self.intern_string_range(property.name_start, property.name_end)
@@ -14088,11 +14093,6 @@ impl<'a> Checker<'a> {
         if origin != NONE {
             let node = *self.ast.node(origin);
             let kind = node.kind;
-            if is_string_literal_expression(kind) {
-                let quoted = self.node_bytes(origin);
-                let key = &quoted[1..quoted.len() - 1];
-                return self.read_element_name(base, key, change);
-            }
             if kind == Kind::NumericLiteral as u16 || kind == NODE_PREFIX_UNARY_EXPRESSION {
                 if let Some(value) = self.try_enum_integer(origin) {
                     let mut storage = [0; 17];
@@ -14217,15 +14217,13 @@ impl<'a> Checker<'a> {
         }
         let inner_idx = self.literal_origin(idx_id);
         let index_node = self.ast.node(inner_idx);
-        let string_key = is_string_literal_expression(index_node.kind);
-        if string_key {
-            let quoted = self.node_bytes(inner_idx);
-            self.guard_readonly_array_method(base_ty, &quoted[1..quoted.len() - 1], idx_pos)?;
-        } else if let Some(name) = self.string_literal_bytes(idx_ty).or_else(|| self.generated_string_bytes(idx_ty)) {
+        let string_key = if is_string_literal_expression(index_node.kind) {
+            Some(self.literal_text(inner_idx)?)
+        } else {
+            None
+        };
+        if let Some(name) = string_key.as_deref().or_else(|| self.string_literal_bytes(idx_ty)).or_else(|| self.generated_string_bytes(idx_ty)) {
             self.guard_readonly_array_method(base_ty, name, idx_pos)?;
-        }
-        if string_key && index_node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
-            return Err(CheckError { pos: idx_pos, reason: "escaped property key" });
         }
         let nullish = self.report_nullish_operand(base_id, base_ty);
         if (self.includes_type(idx_ty, TY_NULL) || self.includes_type(idx_ty, TY_UNDEFINED))
@@ -14247,7 +14245,12 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos: idx_pos, reason: "symbol index change through a union receiver" });
         }
         let change = self.access_change(mode, base_id, base_pos, idx_pos);
-        if let Some(ty) = self.read_known_element(base_ty, idx_ty, inner_idx, change) {
+        let known = if let Some(key) = &string_key {
+            self.read_element_name(base_ty, key, change)
+        } else {
+            self.read_known_element(base_ty, idx_ty, inner_idx, change)
+        };
+        if let Some(ty) = known {
             self.guard_pending_class_method(ty, idx_pos)?;
             if !writing && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
@@ -14268,7 +14271,7 @@ impl<'a> Checker<'a> {
                 return Err(CheckError { pos: idx_pos, reason: "read-modify-write through a tuple index" });
             }
             let before = self.diagnostics.len();
-            let element = self.check_tuple_index(base_ty, idx_ty, idx_id, base_pos);
+            let element = self.check_tuple_index(base_ty, idx_ty, idx_id, base_pos, string_key.as_deref());
             if mode != AccessMode::Read && before == self.diagnostics.len() && self.readonly_sequence_access(base_ty) {
                 self.error_at(base_pos, DIAG_READONLY_INDEX);
                 return Ok(TY_ERROR);
@@ -14277,7 +14280,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(elem_ty) = self.read_array_element(base_ty) {
             if matches!(idx_ty, TY_NUMBER | TY_ANY | TY_NEVER | TY_ERROR)
-                || (idx_ty == TY_STRING && string_key && is_numeric_string_literal(self.node_bytes(inner_idx)))
+                || (idx_ty == TY_STRING && string_key.as_deref().is_some_and(is_numeric_string_literal))
             {
                 if mode != AccessMode::Read && self.readonly_sequence_access(base_ty) {
                     self.error_at(base_pos, DIAG_READONLY_INDEX);
@@ -14322,13 +14325,15 @@ impl<'a> Checker<'a> {
         self.check_element_access_mode(access_id, AccessMode::Read, None)
     }
 
-    fn check_tuple_index(&mut self, base: u32, index_ty: u32, index_node: u32, base_pos: u32) -> u32 {
+    fn check_tuple_index(
+        &mut self, base: u32, index_ty: u32, index_node: u32, base_pos: u32, string_key: Option<&[u8]>,
+    ) -> u32 {
         let pos = self.ast.first_token_start(index_node);
         if let Some((start, end)) = self.union_range(index_ty) {
             let scratch = self.union_scratch.len();
             let mut i = start;
             while i < end {
-                let ty = self.check_tuple_index(base, self.type_list[i], index_node, base_pos);
+                let ty = self.check_tuple_index(base, self.type_list[i], index_node, base_pos, string_key);
                 self.push_union_arm(ty);
                 i += 1;
             }
@@ -14345,12 +14350,7 @@ impl<'a> Checker<'a> {
                 TupleIndex::Position(0) => TupleIndex::Position(0),
                 _ => TupleIndex::Negative,
             }
-        } else if is_string_literal_expression(node.kind) {
-            let text = self.node_bytes(origin);
-            let name = &text[1..text.len() - 1];
-            if let Some(ty) = self.read_property(base, name, hash_bytes(name)) {
-                return ty;
-            }
+        } else if let Some(name) = string_key {
             tuple_index_number(name, false)
         } else if index_ty == TY_NUMBER || index_ty == TY_ANY {
             TupleIndex::Numeric
@@ -14358,12 +14358,12 @@ impl<'a> Checker<'a> {
             return index_ty;
         } else if index_ty >= TY_STRUCT_BASE && self.literal_base(index_ty) == TY_NUMBER {
             self.number_literal_value(index_ty).map_or(TupleIndex::Missing, tuple_numeric_index)
-        } else if index_ty >= TY_STRUCT_BASE && self.literal_base(index_ty) == TY_STRING {
-            let slot = self.struct_types[(index_ty - TY_STRUCT_BASE) as usize];
-            let text = &self.bytes[slot.prop_start as usize..slot.prop_count as usize];
+        } else if let Some(text) = self.string_literal_bytes(index_ty) {
             if let Some(ty) = self.read_property(base, text, hash_bytes(text)) {
                 return ty;
             }
+            tuple_index_number(text, false)
+        } else if let Some(text) = self.generated_string_bytes(index_ty) {
             tuple_index_number(text, false)
         } else if self.literal_base(index_ty) == TY_STRING {
             TupleIndex::NonNumeric
@@ -14969,16 +14969,6 @@ impl<'a> Checker<'a> {
         TY_NUMBER
     }
 
-    fn validate_template_fragment(&self, id: u32) -> Result<(), CheckError> {
-        let node = self.ast.node(id);
-        if node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0
-            || self.bytes[node.data as usize..node.end as usize].contains(&b'\r')
-        {
-            return Err(CheckError { pos: node.data, reason: "template text requiring escape or line-ending normalization" });
-        }
-        Ok(())
-    }
-
     // As with quoted strings, ordinary inference uses string. Recover the
     // exact value for a literal context without rechecking substitutions.
     fn template_literal(&self, id: u32) -> Option<u32> {
@@ -14987,11 +14977,10 @@ impl<'a> Checker<'a> {
 
     fn check_template_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
         let head = self.ast.node(id).first_child;
-        self.validate_template_fragment(head)?;
+        let mut fragment = self.literal_text(head)?;
         let mut span = self.ast.node(head).next_sibling;
         let mut constant = true;
         let mut bytes = Vec::new();
-        let mut fragment = head;
         let mut exact = true;
         while span != NONE {
             let expression = self.ast.node(span).first_child;
@@ -15015,9 +15004,7 @@ impl<'a> Checker<'a> {
                 || matches!(ty, TY_NULL | TY_UNDEFINED) || base != ty && (base != TY_STRING || self.has_literal_arm(context, TY_STRING))
                 || self.enum_member_type(ty).is_some()
                 || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16;
-            self.validate_template_fragment(tail)?;
             if constant && exact {
-                let part = self.node_bytes(fragment);
                 let value = if is_string_literal_expression(kind) {
                     self.intern_literal(literal)?
                 } else {
@@ -15025,17 +15012,16 @@ impl<'a> Checker<'a> {
                 };
                 if let Some(text) = self.string_literal_bytes(value).or_else(|| self.generated_string_bytes(value)) {
                     // A chain of templates can double the expanded text at each declaration.
-                    if bytes.len() + part.len() - 3 + text.len() > 1 << 20 {
+                    if bytes.len() + fragment.len() + text.len() > 1 << 20 {
                         return Err(CheckError { pos: self.ast.node(id).data, reason: "constant template size limit" });
                     }
-                    // Skip the opening backtick or brace and the trailing `${`.
-                    bytes.extend_from_slice(&part[1..part.len() - 2]);
+                    bytes.extend_from_slice(&fragment);
                     bytes.extend_from_slice(text);
                 } else {
                     exact = false;
                 }
             }
-            fragment = tail;
+            fragment = self.literal_text(tail)?;
             span = self.ast.node(span).next_sibling;
         }
         if constant {
@@ -15043,11 +15029,10 @@ impl<'a> Checker<'a> {
             if !exact {
                 return Err(unsupported);
             }
-            let tail = self.node_bytes(fragment);
-            if bytes.len() + tail.len() - 2 > 1 << 20 {
+            if bytes.len() + fragment.len() > 1 << 20 {
                 return Err(CheckError { pos: self.ast.node(id).data, reason: "constant template size limit" });
             }
-            bytes.extend_from_slice(&tail[1..tail.len() - 1]);
+            bytes.extend_from_slice(&fragment);
             let value = String::from_utf8(bytes).map_err(|_| unsupported)?;
             let literal = self.intern_generated_string(value);
             self.template_literals.push((id, literal));
@@ -15332,7 +15317,7 @@ impl<'a> Checker<'a> {
             return self.check_regexp_literal(id);
         }
         if k == Kind::NoSubstitutionTemplateLiteral as u16 {
-            self.validate_template_fragment(id)?;
+            self.literal_text(id)?;
             return Ok(TY_STRING);
         }
         if k == NODE_TEMPLATE_EXPRESSION {
@@ -16156,7 +16141,7 @@ impl<'a> Checker<'a> {
                 let fact = self.flow_facts[i as usize];
                 if fact.key.property != NONE && self.flow_fact_index(fact.key, self.flow_floor) == i {
                     let name = self.flow_property_name(fact.key.property);
-                    let declared = self.read_property(ty, name, hash_bytes(name)).unwrap_or(TY_ERROR);
+                    let declared = self.read_property(ty, &name, hash_bytes(&name)).unwrap_or(TY_ERROR);
                     self.record_flow_fact(fact.key, declared, true);
                 }
                 i = fact.previous;

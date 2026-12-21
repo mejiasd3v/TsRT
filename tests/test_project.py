@@ -298,6 +298,12 @@ def check_strictness_overrides(compiler, oracles, directory):
         return native.stdout
 
     source = directory / "source.ts"
+    # Raw template CRLF cooks to LF. An escaped CR stays separate from a following LF.
+    put(source, 'const one: "a\\nb" = `a\r\nb`;\n'
+                'const two: "a\\nb" = `a\r\n${"b"}`;\n'
+                'const three: "a\\r\\nb" = `a\\r${"\\n"}b`;\n')
+    check("base.json", 0)
+
     put(source, """\
 declare const source: {value?: number} | null;
 const value: number = source.value;
