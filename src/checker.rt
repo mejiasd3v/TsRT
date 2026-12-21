@@ -3779,6 +3779,15 @@ impl<'a> Checker<'a> {
                 return Ok(a);
             }
         }
+        // Preserve overload groups and any separate invocation order for
+        // literal parameters. Structural equality checks signatures in order.
+        if let (Some(left), Some(right)) = (self.overload_slot(a), self.overload_slot(b)) {
+            if left.table_mask == right.table_mask && left.type_sym_id == right.type_sym_id
+                && self.types_structurally_equal(a, b)
+            {
+                return Ok(a);
+            }
+        }
         let left = self.union_range(a);
         let right = self.union_range(b);
         // A member already present in the union absorbs it, even for large enum domains.

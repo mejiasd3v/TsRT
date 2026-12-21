@@ -62,7 +62,9 @@ Callables can satisfy the global library `Function` interface. A user-supplied `
 
 When checking a generic callback, TsRT skips the search for free type parameters inside a finalized, non-generic interface declared outside a function. This lets a large recursive interface supply the callback parameter type. The checker still checks member reads and infers the callback return type.
 
-Both builds passed 218 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. Overlapping overloads in the intersection for `hasDynamicName(accessor)` stop Compiler at `utilities.ts:2859:28`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+An intersection can retain an overloaded member when both sides have structurally equal signatures in the same order, with the same overload grouping and invocation order. This includes callbacks on recursive types. Combining different overload sets remains unsupported.
+
+Both builds passed 219 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A logical `&&` between a numeric length and a comparison stops Compiler at `utilities.ts:2959:55`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 
