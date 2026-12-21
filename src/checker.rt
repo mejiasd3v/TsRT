@@ -20,6 +20,7 @@ mod conditionals;
 mod mapped_types;
 mod string_intrinsics;
 mod tuple_packs;
+mod tuple_rest_signatures;
 mod readonly_sequences;
 mod unused;
 
@@ -162,9 +163,10 @@ const STRUCT_NON_PRIMITIVE: u8 = 23;
 const STRUCT_CAPTURED_PARAMETER_SUFFIX: u8 = 24;
 const STRUCT_GENERIC_INTERFACE_REF: u8 = 25;
 const STRUCT_STRING_MAPPING: u8 = 26;
+const STRUCT_TUPLE_UNION_CALLABLE: u8 = 28;
 
 fn is_callable_type_kind(kind: u8) -> bool {
-    matches!(kind, STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
+    matches!(kind, STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_PACKED_CALLABLE)
 }
 
 const METHOD_CALLABLE: u32 = 1 << 31;
@@ -975,7 +977,7 @@ impl CheckedProgram {
                     STRUCT_STRING_MAPPING if self.struct_types[idx].type_sym_id == TY_STRING => TAG_STRING,
                     STRUCT_TYPE_PARAMETER => TAG_TYPE_PARAMETER,
                     STRUCT_TUPLE => TAG_TUPLE,
-                    STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD => TAG_CALLABLE,
+                    STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD => TAG_CALLABLE,
                     STRUCT_BOXED => TAG_OBJECT,
                     STRUCT_INTERSECTION => TAG_OBJECT,
                     _ => TAG_UNRESOLVED,
@@ -3288,7 +3290,7 @@ impl<'a> Checker<'a> {
         if ty >= TY_STRUCT_BASE {
             let mut slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
             slot.prop_count -= match slot.kind {
-                STRUCT_CALLABLE | STRUCT_PACKED_CALLABLE => 0,
+                STRUCT_CALLABLE | STRUCT_PACKED_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE => 0,
                 STRUCT_CALLABLE_RECEIVER => 1,
                 STRUCT_CALLABLE_PREDICATE => 2,
                 STRUCT_CALLABLE_RECEIVER_PREDICATE => 3,
@@ -3442,6 +3444,10 @@ impl<'a> Checker<'a> {
             (false, true) => STRUCT_CALLABLE_PREDICATE,
             (true, true) => STRUCT_CALLABLE_RECEIVER_PREDICATE,
         };
+        self.finish_callable_kind(kind, start, flags, ret)
+    }
+
+    fn finish_callable_kind(&mut self, kind: u8, start: usize, flags: u32, ret: u32) -> u32 {
         let end = self.callable_scratch.len();
         let mut hash = (flags ^ ret ^ 0x6a2c2f79).wrapping_mul(0x01000193);
         let mut i = start;
@@ -3697,10 +3703,12 @@ impl<'a> Checker<'a> {
             Ok((result, receiver, predicate))
         })();
         self.bindings.truncate(bindings);
+        let flags = signature.table_mask & !CALLABLE_TYPE_COUNT_MASK;
         match result {
-            Ok((result, receiver, predicate)) => Ok(self.finish_callable_signature(
-                scratch, signature.table_mask & !CALLABLE_TYPE_COUNT_MASK, result, receiver, predicate,
-            )),
+            Ok((result, _, _)) if signature.kind == STRUCT_TUPLE_UNION_CALLABLE => {
+                Ok(self.finish_callable_kind(signature.kind, scratch, flags, result))
+            }
+            Ok((result, receiver, predicate)) => Ok(self.finish_callable_signature(scratch, flags, result, receiver, predicate)),
             Err(error) => {
                 self.callable_scratch.truncate(scratch);
                 Err(error)
@@ -5648,7 +5656,7 @@ impl<'a> Checker<'a> {
                     pending.extend(self.props[first..first + slot.prop_count as usize].iter().map(|property| property.ty));
                     pending.extend(self.indexes(ty).iter().filter(|index| index.node != NONE).map(|index| index.ty));
                 }
-                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE | STRUCT_OVERLOAD
                 | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING => {
                     let first = slot.prop_start as usize;
                     pending.extend_from_slice(&self.type_list[first..first + slot.prop_count as usize]);
@@ -6000,6 +6008,9 @@ impl<'a> Checker<'a> {
             let receiver = self.substitute_type(self.signature_receiver(slot), start, pos, depth + 1)?;
             let predicate = self.substitute_predicate(self.signature_predicate(slot), start, pos, depth + 1)?;
             self.bindings.truncate(locals_start);
+            if slot.kind == STRUCT_TUPLE_UNION_CALLABLE {
+                return Ok(self.finish_callable_kind(slot.kind, scratch, slot.table_mask, ret));
+            }
             return Ok(self.finish_callable_signature(scratch, slot.table_mask, ret, receiver, predicate));
         }
         if slot.kind == STRUCT_OVERLOAD {
@@ -7010,6 +7021,7 @@ impl<'a> Checker<'a> {
         let first_param = cur;
         let mut arity = DeclaredArity::default();
         let mut captured_rest = None;
+        let mut tuple_union_rest = NONE;
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
             let parameter = self.ast.parameter_parts(cur);
             let name = parameter.name;
@@ -7027,7 +7039,14 @@ impl<'a> Checker<'a> {
                 prev = self.ast.node(prev).next_sibling;
             }
             self.add_parameter(&parameter, &mut arity);
-            if let Some(tuple) = self.tuple_rest_parameter(&parameter)? {
+            if self.ast.node(name).kind == parser::NODE_ARRAY_BINDING_PATTERN {
+                if !method || cur != first_param || receiver != TY_UNRESOLVED {
+                    return Err(CheckError { pos: self.ast.node(name).data, reason: "array rest binding requires a single method parameter" });
+                }
+                let tuple = self.resolve_method_rest_binding(&parameter)?;
+                self.observe_parameter_type(cur, tuple);
+                tuple_union_rest = tuple;
+            } else if let Some(tuple) = self.tuple_rest_parameter(&parameter)? {
                 if self.is_conditional_capture(tuple) && type_params != 0 {
                     return Err(CheckError { pos: self.ast.node(name).data, reason: "conditional capture with generic parameters" });
                 }
@@ -7050,6 +7069,9 @@ impl<'a> Checker<'a> {
         }
         let mut predicate = None;
         let ret = if self.ast.node(cur).kind == NODE_TYPE_PREDICATE {
+            if tuple_union_rest != NONE {
+                return Err(CheckError { pos: self.ast.first_token_start(cur), reason: "predicate on a tuple union rest signature" });
+            }
             if constructor {
                 self.error_at(self.ast.first_token_start(cur), DIAG_INVALID_PREDICATE_POSITION);
             } else {
@@ -7065,6 +7087,14 @@ impl<'a> Checker<'a> {
         let mut flags = self.signature_flags(&arity, type_params, self.ast.first_token_start(cur))?;
         if method {
             flags |= METHOD_CALLABLE;
+        }
+        if tuple_union_rest != NONE {
+            let Some(element) = self.empty_or_single_tuple_rest(tuple_union_rest) else {
+                return Err(CheckError { pos: self.ast.first_token_start(first_param), reason: "invalid method tuple rest binding" });
+            };
+            self.method_params.truncate(names_start);
+            let ty = self.finish_tuple_union_callable(scratch, flags, element, ret);
+            return Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty });
         }
         if let Some((tuple, pos)) = captured_rest {
             if predicate.is_some() {
@@ -9608,7 +9638,7 @@ impl<'a> Checker<'a> {
             if spread != NONE && !valid_type_count {
                 return Err(CheckError { pos: self.ast.node(spread).data, reason: "spread call with mismatched type argument count" });
             }
-            if !self.collect_call_arguments(first_arg, spread, Some((arity, false)))? {
+            if !self.collect_call_arguments(first_arg, spread, Some((arity, STRUCT_CALLABLE)))? {
                 self.direct_self_call = save_direct_self;
                 if generic_count != 0 {
                     return Ok(TY_ERROR);
@@ -10098,7 +10128,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 STRUCT_ARRAY => pending.push(slot.prop_start),
-                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE
+                STRUCT_UNION | STRUCT_INTERSECTION | STRUCT_TUPLE | STRUCT_OVERLOAD | STRUCT_CALLABLE | STRUCT_TUPLE_UNION_CALLABLE | STRUCT_CALLABLE_RECEIVER | STRUCT_CALLABLE_PREDICATE | STRUCT_CALLABLE_RECEIVER_PREDICATE
                 | STRUCT_KEYOF | STRUCT_INDEXED_ACCESS | STRUCT_STRING_MAPPING => {
                     pending.extend_from_slice(&self.type_list[start..start + slot.prop_count as usize]);
                     if is_callable_type_kind(slot.kind) {
@@ -10703,6 +10733,10 @@ impl<'a> Checker<'a> {
             let parameters = (type_count == 0).then_some(CallParams {
                 start: value_start as u32, arity, type_start: NONE, type_count: 0, arena: true,
             });
+            if sig.kind == STRUCT_TUPLE_UNION_CALLABLE {
+                self.check_tuple_union_excess_arguments(nodes, supplied, parameters)?;
+                return Ok(if type_count == 0 { sig.type_sym_id } else { TY_ERROR });
+            }
             self.check_call_arity_error(nodes, supplied, arity.required, arity.limit(), pos, parameters)?;
             return Ok(TY_ERROR);
         }

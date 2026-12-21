@@ -240,6 +240,13 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(element);
             return Ok(self.finish_callable_with_receiver(scratch, REST_PARAMETER, result, receiver));
         }
+        if let Some(element) = self.empty_or_single_tuple_rest(tuple) {
+            if receiver != TY_UNRESOLVED {
+                return Err(CheckError { pos, reason: "tuple union rest with an explicit receiver" });
+            }
+            let scratch = self.callable_scratch.len();
+            return Ok(self.finish_tuple_union_callable(scratch, 0, element, result));
+        }
         if self.is_type_parameter(tuple) || self.tuple_pack_slot(tuple).is_some() {
             return Ok(self.defer_conditional_rest(tuple, receiver, result, pos));
         }
@@ -248,6 +255,9 @@ impl<'a> Checker<'a> {
 
     fn capture_fixed_parameters(&mut self, signature: StructType, pos: u32) -> Result<u32, CheckError> {
         let arity = CallArity::from_signature(signature);
+        if signature.kind == STRUCT_TUPLE_UNION_CALLABLE && signature.table_mask & CALLABLE_TYPE_COUNT_MASK == 0 {
+            return Ok(self.capture_tuple_union_parameters(self.type_list[signature.prop_start as usize]));
+        }
         if arity.rest || arity.fixed != arity.required || signature.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 {
             return Err(CheckError { pos, reason: "capture of an optional, open or generic parameter tuple" });
         }

@@ -1,0 +1,84 @@
+#![dialect(Rust)]
+
+use super::*;
+
+impl<'a> Checker<'a> {
+    pub(super) fn resolve_method_rest_binding(&mut self, parameter: &parser::ParameterParts)
+        -> Result<u32, CheckError>
+    {
+        let pattern = self.ast.node(parameter.name);
+        let pos = pattern.data;
+        let error = CheckError { pos, reason: "rest parameter requires a single identifier binding" };
+        if parameter.rest == NONE || parameter.type_node == NONE || pattern.first_child == NONE
+            || self.ast.node(pattern.first_child).next_sibling != NONE
+        {
+            return Err(error);
+        }
+        let binding = self.ast.binding_element_parts(pattern.first_child);
+        if binding.name == NONE || self.ast.node(binding.name).kind != Kind::Identifier as u16
+            || binding.rest != NONE || binding.initializer != NONE
+        {
+            return Err(error);
+        }
+        let annotation = self.resolve_type_node(parameter.type_node)?;
+        if self.empty_or_single_tuple_rest(annotation).is_none() {
+            return Err(CheckError { pos, reason: "rest parameter binding requires an empty or single-element tuple union" });
+        }
+        Ok(annotation)
+    }
+
+    pub(super) fn empty_or_single_tuple_rest(&self, ty: u32) -> Option<u32> {
+        let (start, end) = self.union_range(ty)?;
+        if end - start != 2 {
+            return None;
+        }
+        let a = self.type_list[start];
+        let b = self.type_list[start + 1];
+        let (a_start, a_end) = self.tuple_range(a)?;
+        let (b_start, b_end) = self.tuple_range(b)?;
+        if self.readonly_sequence(a) || self.readonly_sequence(b) {
+            return None;
+        }
+        match (a_end - a_start, b_end - b_start) {
+            (0, 1) => Some(self.type_list[b_start]),
+            (1, 0) => Some(self.type_list[a_start]),
+            _ => None,
+        }
+    }
+
+    pub(super) fn finish_tuple_union_callable(&mut self, scratch: usize, flags: u32, element: u32, result: u32) -> u32 {
+        // The zero-argument arm affects arity only. A supplied element still
+        // has to satisfy the single-element arm, including explicit undefined.
+        let flags = (flags & !REST_PARAMETER) | OPTIONAL_LAST_PARAMETER;
+        self.callable_scratch.push(element);
+        self.finish_callable_kind(STRUCT_TUPLE_UNION_CALLABLE, scratch, flags, result)
+    }
+
+    pub(super) fn capture_tuple_union_parameters(&mut self, element: u32) -> u32 {
+        let start = self.tuple_scratch.len();
+        let empty = self.finish_tuple(start);
+        self.tuple_scratch.push(element);
+        let single = self.finish_tuple(start);
+        self.union_of(empty, single)
+    }
+
+    pub(super) fn check_tuple_union_excess_arguments(&mut self, nodes: usize, count: usize, parameters: Option<CallParams>)
+        -> Result<(), CheckError>
+    {
+        let start = if let Some(parameters) = parameters {
+            self.check_arguments_after_signature_error(parameters, nodes, 1, self.bindings.len())?;
+            1
+        } else {
+            0
+        };
+        for index in start..count {
+            let argument = self.arg_nodes_buf[nodes + index];
+            if argument.ty == TY_UNRESOLVED {
+                self.check_expr(argument.node)?;
+            }
+        }
+        let first = self.arg_nodes_buf[nodes].node;
+        self.error_at(self.ast.first_token_start(first), DIAG_ARG_NOT_ASSIGNABLE);
+        Ok(())
+    }
+}

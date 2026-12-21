@@ -2679,8 +2679,11 @@ impl<'a> Parser<'a> {
             && matches!(context, ParameterContext::MethodSignature | ParameterContext::FunctionType | ParameterContext::ObjectSignature
                 | ParameterContext::ConstructSignature)
         {
-            self.require_type_semantics(self.token_start(), "array rest parameter binding");
-            self.parse_binding_pattern(NODE_ARRAY_BINDING_PATTERN)
+            let declaration_method = context == ParameterContext::MethodSignature;
+            if !declaration_method {
+                self.require_type_semantics(self.token_start(), "array rest parameter binding");
+            }
+            self.parse_binding_pattern(NODE_ARRAY_BINDING_PATTERN, declaration_method)
         } else if context == ParameterContext::IndexSignature {
             self.parse_binding_identifier()
         } else {
@@ -2747,17 +2750,17 @@ impl<'a> Parser<'a> {
 
     fn parse_binding_name(&mut self) -> u32 {
         match self.token {
-            Kind::OpenBraceToken => self.parse_binding_pattern(NODE_OBJECT_BINDING_PATTERN),
-            Kind::OpenBracketToken => self.parse_binding_pattern(NODE_ARRAY_BINDING_PATTERN),
+            Kind::OpenBraceToken => self.parse_binding_pattern(NODE_OBJECT_BINDING_PATTERN, false),
+            Kind::OpenBracketToken => self.parse_binding_pattern(NODE_ARRAY_BINDING_PATTERN, false),
             _ => self.parse_binding_identifier(),
         }
     }
 
-    fn parse_binding_pattern(&mut self, kind: u16) -> u32 {
+    fn parse_binding_pattern(&mut self, kind: u16, allow_array_signature: bool) -> u32 {
         let pos = self.node_pos();
         let start = self.token_start();
         let object = kind == NODE_OBJECT_BINDING_PATTERN;
-        if !object {
+        if !object && !allow_array_signature {
             self.require_type_semantics(start, "array binding pattern");
         }
         let (close, close_error) = if object {
