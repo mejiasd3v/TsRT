@@ -35,6 +35,7 @@ pub use unused::{
 mod signatures;
 mod function_overloads;
 mod generic_interface_refs;
+mod generic_interface_merge;
 mod spreads;
 mod observer;
 mod regexp;
@@ -279,6 +280,7 @@ pub const DIAG_OVERLOAD_OPTIONALITY: u32 = 2386;
 pub const DIAG_SUBSEQUENT_VAR_TYPE: u32 = 2403;
 pub const DIAG_PROPERTY_INDEX_TYPE: u32 = 2411;
 pub const DIAG_NUMBER_INDEX_TYPE: u32 = 2413;
+pub const DIAG_INTERFACE_TYPE_PARAMETERS: u32 = 2428;
 pub const DIAG_INCORRECTLY_EXTENDS: u32 = 2430;
 pub const DIAG_BITWISE_BOOLEAN: u32 = 2447;
 pub const DIAG_BLOCK_SCOPED_USED_BEFORE_DECL: u32 = 2448;
@@ -4621,7 +4623,7 @@ impl<'a> Checker<'a> {
             self.struct_depth -= 1;
             return result;
         }
-        if sa.kind == STRUCT_LITERAL || sa.kind == STRUCT_BOXED || sa.kind == STRUCT_ENUM_MEMBER {
+        if matches!(sa.kind, STRUCT_LITERAL | STRUCT_BOXED | STRUCT_ENUM_MEMBER | STRUCT_UNIQUE_SYMBOL) {
             return false;
         }
         if let (Some(a_sig), Some(b_sig)) = (self.callable_type(a), self.callable_type(b)) {
@@ -7818,13 +7820,7 @@ impl<'a> Checker<'a> {
         while di < decls.len() {
             let d_id = decls[di];
             let name_id = declaration_head(self.ast, d_id);
-            let (first_after_name, count) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
-            if count != 0 && decls.len() != 1 {
-                return Err(CheckError {
-                    pos: self.ast.node(name_id).data,
-                    reason: "merged generic interfaces",
-                });
-            }
+            let (first_after_name, _) = self.skip_type_parameters(self.ast.node(name_id).next_sibling);
             if first_after_name != NONE && self.ast.node(first_after_name).kind == NODE_HERITAGE_CLAUSE {
                 if !has_heritage {
                     heritage_name_pos = self.ast.node(name_id).data;
@@ -8330,6 +8326,13 @@ impl<'a> Checker<'a> {
             let first = self.ast.node(declaration_head(self.ast, type_decl)).next_sibling;
             let (_, count) = self.skip_type_parameters(first);
             self.prepare_type_parameters(first, count)?;
+            if self.bound.symbols[sym_id as usize].extra_head != NONE
+                && !self.prepare_merged_interface_parameters(sym_id, type_decl, first, count)?
+            {
+                self.current_scope = save_scope;
+                self.type_sym_types[sym_id as usize] = TY_ERROR;
+                return Ok(TY_ERROR);
+            }
             let scratch_start = self.prop_scratch.len();
             let decl_scratch_start = self.prop_decl_scratch.len();
             let override_start = self.deferred_override_checks.len();
