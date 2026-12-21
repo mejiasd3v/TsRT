@@ -1886,6 +1886,7 @@ struct Checker<'a> {
     object_indexes: Vec<IndexSignatures>,
     signature_sets: Vec<ObjectSignatures>,
     interface_member: bool,
+    direct_alias_reference_pos: u32,
     has_receiver_methods: bool,
     has_callback_receiver_types: bool,
     interface_callback_first: u32,
@@ -2035,6 +2036,7 @@ impl<'a> Checker<'a> {
             object_indexes: Vec::new(),
             signature_sets: Vec::new(),
             interface_member: false,
+            direct_alias_reference_pos: NONE,
             has_receiver_methods: false,
             has_callback_receiver_types: false,
             interface_callback_first: NONE,
@@ -3243,6 +3245,14 @@ impl<'a> Checker<'a> {
         let end = self.intersection_scratch.len();
         if end - start > MAX_INTERSECTION_PARTS || self.struct_depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "intersection type limit" });
+        }
+        if self.has_generic_interface_refs {
+            for index in start..end {
+                let part = self.intersection_scratch[index];
+                if self.has_generic_interface_ref(part) {
+                    self.intersection_scratch[index] = self.materialize_interface_alias(part, pos)?;
+                }
+            }
         }
         let parts = &self.intersection_scratch[start..end];
         let require_object = self.non_primitive != TY_UNRESOLVED && parts.contains(&self.non_primitive);
@@ -6616,7 +6626,13 @@ impl<'a> Checker<'a> {
                     return Ok(self.boxed_type(family));
                 }
             }
-            return self.resolve_type_symbol(symbol);
+            let ty = self.resolve_type_symbol(symbol)?;
+            if self.has_generic_interface_refs && self.bound.symbols[symbol as usize].flags & SYMBOL_TYPE_ALIAS != 0
+                && self.has_generic_interface_ref(ty) && !self.interface_member && pos != self.direct_alias_reference_pos
+            {
+                return self.materialize_interface_alias(ty, pos);
+            }
+            return Ok(ty);
         }
         let (_, count) = self.skip_type_parameters(first);
         let first_arg = arg;
@@ -6684,9 +6700,11 @@ impl<'a> Checker<'a> {
         }
         let incomplete_interface = (self.bound.symbols[symbol as usize].flags & SYMBOL_INTERFACE) != 0
             && (self.sym_flags_ext[symbol as usize] & EXT_IFACE_FINALIZED) == 0;
-        if incomplete_interface && self.interface_member && template != TY_ERROR {
-            // An identity reference in a member still needs to accept later
-            // substitutions without traversing its unfinished interface.
+        if incomplete_interface && (self.interface_member || pos == self.direct_alias_reference_pos)
+            && template != TY_ERROR
+        {
+            // Members and direct aliases can retain the interface and its arguments
+            // until a structural operation needs the completed interface.
             return Ok(self.defer_generic_interface_ref(symbol, start));
         }
         let result = if identity || template == TY_ERROR {
@@ -6783,6 +6801,11 @@ impl<'a> Checker<'a> {
         }
         self.require_reduced_conditional(object, pos)?;
         self.require_reduced_conditional(key, key_pos)?;
+        let object = if self.has_generic_interface_refs && self.has_generic_interface_ref(object) {
+            self.materialize_interface_alias(object, pos)?
+        } else {
+            object
+        };
         if is_nullish(key) {
             self.error_at(key_pos, DIAG_CANNOT_USE_AS_INDEX);
             return Ok(TY_ERROR);
@@ -6955,6 +6978,11 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos, reason: "keyof nesting depth exceeded" });
         }
         self.require_reduced_conditional(ty, pos)?;
+        let ty = if self.has_generic_interface_refs && self.has_generic_interface_ref(ty) {
+            self.materialize_interface_alias(ty, pos)?
+        } else {
+            ty
+        };
         if ty == TY_ANY || ty == TY_NEVER {
             return Ok(self.property_key_type());
         }
@@ -8137,6 +8165,11 @@ impl<'a> Checker<'a> {
     }
 
     fn check_interface_base_type(&mut self, ty: u32, pos: u32) -> Result<u32, CheckError> {
+        let ty = if self.has_generic_interface_refs && self.has_generic_interface_ref(ty) {
+            self.materialize_interface_alias(ty, pos)?
+        } else {
+            ty
+        };
         if ty == TY_ERROR || self.is_struct_object(ty) {
             return Ok(ty);
         }
@@ -9037,11 +9070,18 @@ impl<'a> Checker<'a> {
             self.type_sym_types[sym_id as usize] = TY_RESOLVING;
             self.resolving_types.push(sym_id);
             self.prepare_type_parameters(first, count)?;
+            let alias_pos = self.direct_alias_reference_pos;
+            self.direct_alias_reference_pos = if count == 0 && rhs_kind == parser::NODE_TYPE_REFERENCE {
+                self.ast.first_token_start(self.ast.node(rhs_id).first_child)
+            } else {
+                NONE
+            };
             let res = if rhs_kind == Kind::IntrinsicKeyword as u16 {
                 self.resolve_intrinsic_alias(name_id, first, count, self.ast.node(rhs_id).data)
             } else {
                 self.resolve_type_node(rhs_id)
             };
+            self.direct_alias_reference_pos = alias_pos;
             self.resolving_types.pop();
             self.current_scope = save_scope;
             let resolved = res?;
