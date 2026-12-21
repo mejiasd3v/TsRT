@@ -1,0 +1,330 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const DIAG_OBJECT_SPREAD_REQUIRES_OBJECT: u32 = 2698;
+const DIAG_OBJECT_SPREAD_OVERWRITES_PROPERTY: u32 = 2783;
+
+struct ExplicitProperty {
+    property: ObjectProp,
+    pos: u32,
+    overwritten: bool,
+    duplicate: bool,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_object_spread_literal(
+        &mut self,
+        object: u32,
+        context: u32,
+        this_type: u32,
+        target: Option<(u32, u32, u32)>,
+    ) -> Result<u32, CheckError> {
+        let scratch = self.prop_scratch.len();
+        let result = self.collect_object_spread(object, context, this_type, target, scratch);
+        self.prop_scratch.truncate(scratch);
+        result
+    }
+
+    fn collect_object_spread(
+        &mut self,
+        object: u32,
+        context: u32,
+        this_type: u32,
+        target: Option<(u32, u32, u32)>,
+        scratch: usize,
+    ) -> Result<u32, CheckError> {
+        let mut explicit = Vec::<ExplicitProperty>::new();
+        // Keep the explicit origin for type errors on a final property. An
+        // optional spread can change its type while retaining that origin.
+        let mut origins = Vec::<Option<usize>>::new();
+        let mut invalid_operand = false;
+        let mut member = self.ast.node(object).first_child;
+        while member != NONE {
+            let node = *self.ast.node(member);
+            if node.kind == parser::NODE_SPREAD_ASSIGNMENT {
+                let operand = self.check_expr(node.first_child)?;
+                match self.object_spread_operand(operand, node.data)? {
+                    Some((shape, optional)) => {
+                        let start = shape.prop_start as usize;
+                        for index in start..start + shape.prop_count as usize {
+                            let mut property = self.props[index];
+                            property.decl_node &= !READONLY_PROP;
+                            if optional {
+                                property.decl_node |= OPTIONAL_PROP;
+                                property.ty = self.union_of(property.ty, TY_UNDEFINED);
+                            }
+                            let mut storage = [0; 16];
+                            let key = self.property_key(property, &mut storage);
+                            if self.opts.strict_null_checks && !property.is_optional() {
+                                for prior in &mut explicit {
+                                    if !prior.overwritten && self.property_key_matches(prior.property, key, property.hash) {
+                                        self.error_at(prior.pos, DIAG_OBJECT_SPREAD_OVERWRITES_PROPERTY);
+                                        prior.overwritten = true;
+                                    }
+                                }
+                            }
+                            self.merge_spread_property(property, None, scratch, &mut origins);
+                        }
+                    }
+                    None => invalid_operand = true,
+                }
+            } else {
+                if !matches!(node.kind, NODE_PROPERTY_ASSIGNMENT | NODE_SHORTHAND_PROPERTY_ASSIGNMENT) {
+                    return Err(CheckError { pos: self.ast.first_token_start(member), reason: "method or accessor mixed with object spread" });
+                }
+                let name = node.first_child;
+                let pos = self.ast.node(name).data;
+                let mut property = self.named_property(member, name)?;
+                let mut storage = [0; 16];
+                let key = self.property_key(property, &mut storage);
+                let mut duplicate = false;
+                for prior in &mut explicit {
+                    if self.property_key_matches(prior.property, key, property.hash) {
+                        prior.duplicate = true;
+                        duplicate = true;
+                    }
+                }
+                if duplicate {
+                    self.error_at(pos, DIAG_DUP_OBJECT_PROPERTY);
+                }
+                let expected = if self.is_struct_object(context) {
+                    self.spread_contextual_property(context, key, property.hash)
+                        .unwrap_or(TY_UNRESOLVED)
+                } else {
+                    TY_UNRESOLVED
+                };
+                let value = self.ast.node(name).next_sibling;
+                if node.kind == NODE_SHORTHAND_PROPERTY_ASSIGNMENT {
+                    let ty = self.resolve_shorthand_value(self.node_bytes(name), pos)?;
+                    property.ty = self.contextual_literal(name, ty, expected)?;
+                } else {
+                    let inner = unwrap_parens(self.ast, value);
+                    let kind = self.ast.node(inner).kind;
+                    let ty = if this_type != TY_UNRESOLVED
+                        && matches!(kind, NODE_OBJECT_LITERAL_EXPRESSION | parser::NODE_FUNCTION_EXPRESSION)
+                    {
+                        self.check_object_literal_member_expression(inner, expected, pos, this_type, true)?
+                    } else if expected != TY_UNRESOLVED && is_callable_expression(kind) {
+                        self.check_callable_expression(inner, expected)?
+                    } else if kind == NODE_OBJECT_LITERAL_EXPRESSION && expected != TY_UNRESOLVED {
+                        self.check_object_literal(inner, expected)?
+                    } else if kind == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(expected) {
+                        self.contextual_tuple(inner, expected, None)?
+                    } else {
+                        self.check_initializer_expression(value, pos)?
+                    };
+                    property.ty = self.contextual_literal(value, ty, expected)?;
+                }
+                let origin = explicit.len();
+                explicit.push(ExplicitProperty { property, pos, overwritten: false, duplicate });
+                self.merge_spread_property(property, Some(origin), scratch, &mut origins);
+            }
+            member = node.next_sibling;
+        }
+        if invalid_operand {
+            return Ok(TY_ERROR);
+        }
+        let result = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+        self.finalize_object_props(result, scratch);
+        if let Some((want, pos, code)) = target {
+            let before = self.diagnostics.len();
+            let final_shape = self.struct_types[(result - TY_STRUCT_BASE) as usize];
+            for (offset, origin) in origins.into_iter().enumerate() {
+                if let Some(index) = origin {
+                    let source = &mut explicit[index];
+                    let property = self.props[final_shape.prop_start as usize + offset];
+                    self.check_explicit_spread_property(context, property, source.pos);
+                    source.duplicate = false;
+                }
+            }
+            for source in explicit {
+                if source.duplicate {
+                    self.check_explicit_spread_property(context, source.property, source.pos);
+                }
+            }
+            if self.diagnostics.len() == before && !self.report_fresh_object_spread_excess(object, result, context, 0) {
+                self.check_assignable(pos, want, result, code);
+            }
+        }
+        Ok(result)
+    }
+
+    fn check_explicit_spread_property(&mut self, context: u32, property: ObjectProp, pos: u32) {
+        let mut storage = [0; 16];
+        let key = self.property_key(property, &mut storage);
+        if let Some(expected) = self.spread_contextual_property(context, key, property.hash) {
+            let member = self.ast.node(property.node_id());
+            if member.kind == NODE_PROPERTY_ASSIGNMENT {
+                let value = unwrap_parens(self.ast, self.ast.node(member.first_child).next_sibling);
+                let view = self.intersection_object_context(expected).unwrap_or(expected);
+                if self.ast.node(value).kind == NODE_OBJECT_LITERAL_EXPRESSION
+                    && self.report_fresh_object_spread_excess(value, property.ty, view, 0)
+                {
+                    return;
+                }
+            }
+            self.check_assignable(pos, expected, property.ty, DIAG_NOT_ASSIGNABLE);
+        }
+    }
+
+    pub(super) fn report_fresh_object_spread_excess(
+        &mut self, object: u32, actual: u32, context: u32, depth: u32,
+    ) -> bool {
+        if depth >= MAX_STRUCT_DEPTH || !self.is_struct_object(actual) || !self.is_struct_object(context)
+            || self.is_empty_spread_shape(context)
+        {
+            return false;
+        }
+        let shape = self.struct_types[(actual - TY_STRUCT_BASE) as usize];
+        let start = shape.prop_start as usize;
+        for index in start..start + shape.prop_count as usize {
+            let property = self.props[index];
+            let member = property.node_id();
+            let Some(direct) = self.spread_literal_member_origin(object, member, 0) else {
+                continue;
+            };
+            let name = self.ast.node(member).first_child;
+            let mut storage = [0; 16];
+            let key = self.property_key(property, &mut storage);
+            if let Some(expected) = self.spread_contextual_property(context, key, property.hash) {
+                if self.ast.node(member).kind == NODE_PROPERTY_ASSIGNMENT {
+                    let value = unwrap_parens(self.ast, self.ast.node(name).next_sibling);
+                    let expected = self.intersection_object_context(expected).unwrap_or(expected);
+                    if self.ast.node(value).kind == NODE_OBJECT_LITERAL_EXPRESSION
+                        && self.report_fresh_object_spread_excess(value, property.ty, expected, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            } else if direct {
+                self.error_at(self.ast.node(name).data, DIAG_EXCESS_PROPERTY);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn spread_literal_member_origin(&self, object: u32, member: u32, depth: u32) -> Option<bool> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return None;
+        }
+        let mut child = self.ast.node(object).first_child;
+        while child != NONE {
+            if member == child {
+                return Some(true);
+            }
+            let node = self.ast.node(child);
+            if node.kind == parser::NODE_SPREAD_ASSIGNMENT {
+                let operand = unwrap_parens(self.ast, node.first_child);
+                if self.ast.node(operand).kind == NODE_OBJECT_LITERAL_EXPRESSION
+                    && self.spread_literal_member_origin(operand, member, depth + 1).is_some()
+                {
+                    return Some(false);
+                }
+            }
+            child = node.next_sibling;
+        }
+        None
+    }
+
+    fn spread_contextual_property(&self, context: u32, key: ObjectKey<'_>, hash: u64) -> Option<u32> {
+        if let Some((_, property)) = self.lookup_key_in_object(context, key, hash) {
+            return Some(property.ty);
+        }
+        if let Some(name) = key.text() {
+            let index = self.index_for_name(self.indexes(context), name);
+            if index.node != NONE {
+                return Some(index.ty);
+            }
+        }
+        None
+    }
+
+    fn object_spread_operand(&mut self, ty: u32, pos: u32) -> Result<Option<(StructType, bool)>, CheckError> {
+        if ty == TY_ERROR {
+            return Ok(None);
+        }
+        let mut optional = false;
+        let mut shape = ty;
+        if let Some((start, end)) = self.union_range(ty) {
+            shape = NONE;
+            for index in start..end {
+                let arm = self.type_list[index];
+                if self.is_definitely_falsy(arm) {
+                    optional = true;
+                } else if arm < TY_STRUCT_BASE || self.literal_base(arm) != arm {
+                    self.error_at(pos, DIAG_OBJECT_SPREAD_REQUIRES_OBJECT);
+                    return Ok(None);
+                } else if shape == NONE {
+                    shape = arm;
+                } else if self.is_empty_spread_shape(arm) {
+                    optional = true;
+                } else if self.is_empty_spread_shape(shape) {
+                    optional = true;
+                    shape = arm;
+                } else {
+                    return Err(CheckError { pos, reason: "object spread with multiple nonempty union arms" });
+                }
+            }
+        }
+        if shape != NONE && self.is_struct_object(shape) {
+            let slot = self.struct_types[(shape - TY_STRUCT_BASE) as usize];
+            if self.bound.symbols.get(slot.type_sym_id as usize)
+                .is_some_and(|symbol| symbol.flags & SYMBOL_CLASS != 0)
+                || self.props[slot.prop_start as usize..(slot.prop_start + slot.prop_count) as usize].iter()
+                    .any(|property| self.ast.node(property.node_id()).kind == parser::NODE_PROPERTY_DECLARATION)
+                || self.indexes(shape).iter().any(|index| index.node != NONE)
+                || self.object_signatures(shape) != NO_SIGNATURES
+            {
+                return Err(CheckError { pos, reason: "object spread of a class, indexed or callable object" });
+            }
+            return Ok(Some((slot, optional)));
+        }
+        if shape == TY_ANY || shape != NONE && shape >= TY_STRUCT_BASE && self.literal_base(shape) == shape {
+            return Err(CheckError { pos, reason: "object spread operand shape" });
+        }
+        self.error_at(pos, DIAG_OBJECT_SPREAD_REQUIRES_OBJECT);
+        Ok(None)
+    }
+
+    fn is_empty_spread_shape(&self, ty: u32) -> bool {
+        self.is_struct_object(ty) && self.struct_types[(ty - TY_STRUCT_BASE) as usize].prop_count == 0
+            && self.indexes(ty).iter().all(|index| index.node == NONE)
+            && self.object_signatures(ty) == NO_SIGNATURES
+    }
+
+    fn merge_spread_property(
+        &mut self, mut property: ObjectProp, origin: Option<usize>, scratch: usize, origins: &mut Vec<Option<usize>>,
+    ) {
+        let mut storage = [0; 16];
+        let key = self.property_key(property, &mut storage);
+        if let Some(index) = self.find_key_in_scratch(scratch, self.prop_scratch.len(), key, property.hash) {
+            if property.is_optional() {
+                let prior = self.prop_scratch[index];
+                let start = self.union_scratch.len();
+                self.push_union_arm(prior.ty);
+                if let Some((from, end)) = self.union_range(property.ty) {
+                    for i in from..end {
+                        let ty = self.type_list[i];
+                        if ty != TY_UNDEFINED {
+                            self.push_union_arm(ty);
+                        }
+                    }
+                } else if property.ty != TY_UNDEFINED {
+                    self.push_union_arm(property.ty);
+                }
+                property.ty = self.finish_union(start);
+                if !prior.is_optional() {
+                    property.decl_node &= !OPTIONAL_PROP;
+                }
+            } else {
+                origins[index - scratch] = origin;
+            }
+            self.prop_scratch[index] = property;
+        } else {
+            self.prop_scratch.push(property);
+            origins.push(origin);
+        }
+    }
+}

@@ -38,6 +38,7 @@ mod generic_interface_refs;
 mod generic_interface_merge;
 mod array_bindings;
 mod spreads;
+mod object_spread;
 mod observer;
 mod regexp;
 mod deletion;
@@ -11548,6 +11549,9 @@ impl<'a> Checker<'a> {
     ) -> Result<u32, CheckError> {
         let context = self.boolean_discriminant_context(obj_id, context);
         let this_type = self.object_literal_this_type(context, inherited, self.ast.node(obj_id).data)?;
+        if self.ast.node(obj_id).flags & parser::NODE_FLAG_OBJECT_SPREAD != 0 {
+            return self.check_object_spread_literal(obj_id, context, this_type, None);
+        }
         let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
         let scratch_start = self.prop_scratch.len();
         let mut methods = Vec::new();
@@ -11781,10 +11785,16 @@ impl<'a> Checker<'a> {
         } else {
             target
         };
+        let this_type = self.object_literal_this_type(target, inherited, self.ast.node(obj_id).data)?;
+        if self.ast.node(obj_id).flags & parser::NODE_FLAG_OBJECT_SPREAD != 0 {
+            let actual = self.check_object_spread_literal(
+                obj_id, target_obj, this_type, Some((target, diag_pos, fallback_code)),
+            )?;
+            return Ok(if capture_members { actual } else { target });
+        }
         let target_count = self.struct_types[(target_obj - TY_STRUCT_BASE) as usize].prop_count as usize;
         let indexes = self.indexes(target_obj);
         let indexed = indexes.iter().any(|index| index.node != NONE);
-        let this_type = self.object_literal_this_type(target, inherited, self.ast.node(obj_id).data)?;
         let receiver = if this_type == TY_UNRESOLVED { target_obj } else { this_type };
         if target_count == 0 && !indexed && self.object_signatures(target_obj) == NO_SIGNATURES {
             // Empty object target `{}` accepts any object literal without excess property errors.
@@ -12428,6 +12438,9 @@ impl<'a> Checker<'a> {
         pos: u32,
         code: u32,
     ) -> Result<u32, CheckError> {
+        if self.ast.node(id).flags & parser::NODE_FLAG_OBJECT_SPREAD != 0 {
+            return Err(CheckError { pos: self.ast.node(id).data, reason: "object spread against an object union" });
+        }
         let got = self.check_object_literal(id, context)?;
         let (start, end) = match self.union_range(target) {
             Some(range) => range,
@@ -15124,8 +15137,13 @@ impl<'a> Checker<'a> {
     }
 
     fn conditional_excess_property(&mut self, id: u32, ty: u32, context: u32) -> bool {
-        if self.ast.node(unwrap_parens(self.ast, id)).kind != NODE_OBJECT_LITERAL_EXPRESSION {
+        let inner = unwrap_parens(self.ast, id);
+        let object = self.ast.node(inner);
+        if object.kind != NODE_OBJECT_LITERAL_EXPRESSION {
             return false;
+        }
+        if object.flags & parser::NODE_FLAG_OBJECT_SPREAD != 0 {
+            return self.report_fresh_object_spread_excess(inner, ty, context, 0);
         }
         let target = self.struct_types[(context - TY_STRUCT_BASE) as usize];
         let indexes = self.indexes(context);

@@ -133,6 +133,7 @@ pub const NODE_FLAG_MULTILINE: u16 = 1;
 pub const NODE_FLAG_TRAILING_COMMA: u16 = 2;
 // Set on array literals with a direct SpreadElement child.
 pub const NODE_FLAG_ARRAY_SPREAD: u16 = 4;
+pub const NODE_FLAG_OBJECT_SPREAD: u16 = 4;
 pub const NODE_FLAG_BINDING_ELEMENT_PROPERTY: u16 = 1;
 pub const NODE_FLAG_BINDING_ELEMENT_DEFAULT: u16 = 2;
 
@@ -4078,6 +4079,9 @@ impl<'a> Parser<'a> {
                 if self.error.is_some() {
                     return NONE;
                 }
+                if self.nodes[member as usize].kind == NODE_SPREAD_ASSIGNMENT {
+                    flags |= NODE_FLAG_OBJECT_SPREAD;
+                }
                 self.link_child(&mut first, &mut last, member);
                 if self.parse_optional(Kind::CloseBraceToken) {
                     break;
@@ -4105,7 +4109,7 @@ impl<'a> Parser<'a> {
     fn parse_object_literal_element(&mut self) -> u32 {
         let pos = self.node_pos();
         if self.token == Kind::DotDotDotToken {
-            return self.parse_spread(NODE_SPREAD_ASSIGNMENT, Some("spread property"));
+            return self.parse_spread(NODE_SPREAD_ASSIGNMENT, None);
         }
         let start = self.token_start();
         let mut first = NONE;

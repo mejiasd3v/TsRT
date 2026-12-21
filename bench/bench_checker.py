@@ -120,7 +120,7 @@ BODY_MUTATION_CASES: tuple[tuple[str, bytes, list[str]], ...] = (
     ),
 )
 UNSUPPORTED_SUBSET_SNIPPETS = (
-    "const xs = { ...{ count: 1 } };",
+    "declare const indexed: { [key: string]: number }; const xs = { ...indexed };",
     "function f() { return 1;",
     "let n: Date = 2;",
 )
