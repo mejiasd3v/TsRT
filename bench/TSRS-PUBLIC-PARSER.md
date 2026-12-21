@@ -10,7 +10,7 @@ Compiler | 40 | 5,012,001 | 417,391 | `fcc6065c5b41d9df4e7c3788601c890fb483e6d78
 Compiler-Unions | 35 | 4,607,824 | 382,122 | `bf785ec0c8fa38c810cee8d78fa54786f0f060c21e4b3037a11ecc26368ad869`
 Standard libraries | 13 | 311,307 | 15,381 | `12f08714fc6b174cf178f4612943a218494d7aa01c0e70bf017313dfb152ac99`
 
-The source order and original file paths come from the verified eligibility report for public suite `41f652ab2df5077b1115f73eaeefc2fe9f674132`. The two projects share the same 13 library paths and bytes. The library row measures those files once as a separate group. Both runs revalidated full AST dumps for every file and checked input and binary hashes before and after timing. Every sample checked its output node count, checksum, exit status, and stderr.
+The source order and original file paths come from the verified eligibility report for public suite `41f652ab2df5077b1115f73eaeefc2fe9f674132`. The two projects share the same 13 library paths and bytes. The library row measures those files once as a separate group. Across both project graphs there are 101 file occurrences and 87 byte-distinct inputs. The timing groups retain all 75 source occurrences and one copy of each of the 13 libraries. Both runs revalidated full AST dumps for every file and checked input and binary hashes before and after timing. Every sample checked its output node count, checksum, exit status, and stderr.
 
 | Engine | Build | Binary SHA-256 |
 |---|---|---|
