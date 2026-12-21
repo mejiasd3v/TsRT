@@ -1936,6 +1936,7 @@ struct Checker<'a> {
     arg_nodes_buf: Vec<CallArgument>,
     resolving_types: Vec<u32>,
     resolving_type_argument: bool,
+    deferred_property_type_argument: Option<(u32, u32)>,
     interface_alias_floor: usize,
     resolving_iface_bases: Vec<(u32, bool)>,
     alias_chain_guard: Vec<u32>,
@@ -2086,6 +2087,7 @@ impl<'a> Checker<'a> {
             arg_nodes_buf: Vec::new(),
             resolving_types: Vec::new(),
             resolving_type_argument: false,
+            deferred_property_type_argument: None,
             interface_alias_floor: 0,
             resolving_iface_bases: Vec::new(),
             alias_chain_guard: Vec::new(),
@@ -6285,7 +6287,11 @@ impl<'a> Checker<'a> {
             } else {
                 let saved = self.resolving_type_argument;
                 self.resolving_type_argument = true;
-                let result = self.resolve_type_node(arg);
+                let result = if let Some((_, alias)) = self.deferred_property_type_argument.filter(|&(node, _)| node == arg) {
+                    Ok(self.defer_generic_interface_ref(alias, self.bindings.len()))
+                } else {
+                    self.resolve_type_node(arg)
+                };
                 self.resolving_type_argument = saved;
                 let ty = result?;
                 arg = self.ast.node(arg).next_sibling;
@@ -7488,16 +7494,54 @@ impl<'a> Checker<'a> {
     fn resolve_property_type(&mut self, id: u32, optional: u32) -> Result<u32, CheckError> {
         let ty = if id == NONE {
             TY_ANY
-        } else if let Some(alias) = self.recursive_interface_property_alias(id) {
-            self.defer_generic_interface_ref(alias, self.bindings.len())
+        } else if let Some(ty) = self.defer_recursive_property_type(id) {
+            ty
         } else {
-            self.resolve_type_node(id)?
+            let previous = self.deferred_property_type_argument;
+            self.deferred_property_type_argument = self.recursive_property_type_argument(id);
+            let result = self.resolve_type_node(id);
+            self.deferred_property_type_argument = previous;
+            result?
         };
         Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
 
+    fn defer_recursive_property_type(&mut self, id: u32) -> Option<u32> {
+        if !self.interface_member || !self.resolving_type_argument || self.resolving_types.is_empty() {
+            return None;
+        }
+        let annotation = self.ast.node(id);
+        let array = annotation.kind == NODE_ARRAY_TYPE;
+        let reference = if array { annotation.first_child } else { id };
+        let alias = self.recursive_interface_property_alias(reference)?;
+        let ty = self.defer_generic_interface_ref(alias, self.bindings.len());
+        Some(if array { self.get_or_create_array_type(ty) } else { ty })
+    }
+
+    fn recursive_property_type_argument(&self, id: u32) -> Option<(u32, u32)> {
+        if !self.interface_member || !self.resolving_type_argument || self.resolving_types.is_empty() {
+            return None;
+        }
+        let annotation = self.ast.node(id);
+        if annotation.kind != parser::NODE_TYPE_REFERENCE || annotation.first_child == NONE {
+            return None;
+        }
+        let name_id = annotation.first_child;
+        let name = self.ast.node(name_id);
+        let argument = name.next_sibling;
+        if name.kind != Kind::Identifier as u16 || argument == NONE || self.ast.node(argument).next_sibling != NONE {
+            return None;
+        }
+        let alias = self.recursive_interface_property_alias(argument)?;
+        let interface = self.bound.resolve_type(self.bytes, self.current_scope, self.node_bytes(name_id))?;
+        (self.bound.symbols[interface as usize].flags & SYMBOL_INTERFACE != 0).then_some((argument, alias))
+    }
+
     fn recursive_interface_property_alias(&self, id: u32) -> Option<u32> {
         if !self.interface_member || !self.resolving_type_argument || self.resolving_types.is_empty() {
+            return None;
+        }
+        if id == NONE {
             return None;
         }
         let annotation = self.ast.node(id);
@@ -7522,6 +7566,9 @@ impl<'a> Checker<'a> {
         }
         let declaration = declaration_head(self.ast, info.type_decl);
         let rhs = self.ast.node(self.ast.node(declaration).next_sibling);
+        if rhs.kind == NODE_FUNCTION_TYPE {
+            return Some(alias);
+        }
         if rhs.kind == NODE_UNION_TYPE {
             let mut arm = rhs.first_child;
             while arm != NONE {

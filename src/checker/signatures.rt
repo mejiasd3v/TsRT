@@ -92,6 +92,7 @@ impl<'a> Checker<'a> {
     // Ordinary function types already are callable sets. Callable object types
     // retain their properties and expose the stored set only at a call boundary.
     pub(super) fn call_target(&self, ty: u32) -> u32 {
+        let ty = self.resolved_property_alias_type(ty);
         if !self.signature_sets.is_empty() {
             let from = self.effective_constraint(ty);
             let signature = self.object_signatures(from).call;
