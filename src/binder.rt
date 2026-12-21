@@ -20,7 +20,7 @@ use crate::parser::{
     Ast, NODE_ARRAY_BINDING_PATTERN, NODE_BINDING_ELEMENT, NODE_BLOCK, NODE_CASE_CLAUSE, NODE_ENUM_DECLARATION, NODE_FLAG_AMBIENT_CONTEXT, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FLAG_PARAMETER_DEFAULT, NODE_FUNCTION_DECLARATION, NODE_IF_STATEMENT, NODE_OBJECT_BINDING_PATTERN,
     NODE_INTERFACE_DECLARATION, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_PARAMETER, NODE_SOURCE_FILE, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_PARAMETER,
     NODE_CLASS_DECLARATION, NODE_CONSTRUCTOR, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT,
-    NODE_FOR_STATEMENT, NODE_METHOD_DECLARATION, NODE_SWITCH_STATEMENT,
+    NODE_FOR_STATEMENT, NODE_METHOD_DECLARATION, NODE_SWITCH_STATEMENT, NODE_TRY_STATEMENT,
     NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT, NODE_WHILE_STATEMENT, NONE,
 };
 use crate::scanner::Kind;
@@ -1675,6 +1675,31 @@ impl<'a> Binder<'a> {
         }
     }
 
+    fn bind_try_statement(&mut self, id: u32) {
+        let (body, catch, cleanup) = crate::parser::try_parts(self.ast, id);
+        self.bind_nested_block(body);
+        if catch != NONE {
+            let (declaration, block) = crate::parser::catch_parts(self.ast, catch);
+            let outer = self.block_scope_container;
+            let scope = self.push_scope(catch, outer);
+            self.block_scope_container = scope;
+            if declaration != NONE {
+                let name = self.ast.node(declaration_head(self.ast, declaration));
+                if name.kind == Kind::Identifier as u16 {
+                    if name.end - name.data == 4 || name.end - name.data == 9 {
+                        self.check_strict_mode_eval_or_arguments(name.data, name.end, scope);
+                    }
+                    self.declare_symbol(scope, declaration, SYMBOL_BLOCK_SCOPED_VARIABLE, SYMBOL_BLOCK_SCOPED_VARIABLE_EXCLUDES);
+                }
+            }
+            self.bind_nested_block(block);
+            self.block_scope_container = outer;
+        }
+        if cleanup != NONE {
+            self.bind_nested_block(cleanup);
+        }
+    }
+
     fn bind_nested_block(&mut self, block_id: u32) {
         let first_stmt = self.ast.node(block_id).first_child;
         if first_stmt == NONE {
@@ -1699,6 +1724,7 @@ impl<'a> Binder<'a> {
             } else if kind == NODE_VARIABLE_STATEMENT
                 || kind == NODE_BLOCK
                 || kind == NODE_IF_STATEMENT
+                || kind == NODE_TRY_STATEMENT
                 || kind == NODE_INTERFACE_DECLARATION
                 || kind == NODE_CLASS_DECLARATION
                 || kind == NODE_TYPE_ALIAS_DECLARATION
@@ -1741,6 +1767,8 @@ impl<'a> Binder<'a> {
             self.bind_namespace_declaration(stmt_id);
         } else if n.kind == NODE_ENUM_DECLARATION {
             self.bind_enum_declaration(stmt_id);
+        } else if n.kind == NODE_TRY_STATEMENT {
+            self.bind_try_statement(stmt_id);
         } else if n.kind == NODE_SWITCH_STATEMENT {
             self.bind_switch_statement(stmt_id);
         } else if let Some((list, body)) = loop_parts(self.ast, stmt_id) {

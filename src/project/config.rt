@@ -239,6 +239,7 @@ pub struct Config {
     pub skip_default_lib_check: bool,
     pub strict_null_checks: bool,
     pub strict_function_types: bool,
+    pub use_unknown_in_catch_variables: bool,
     pub no_unused_locals: bool,
     pub no_unused_parameters: bool,
     pub default_lib: String,
@@ -345,6 +346,7 @@ pub fn load(input: &str) -> Result<Config, String> {
         path, files: raw.files, include: raw.include, exclude: raw.exclude,
         lib: None, no_lib: false, skip_lib_check: false, skip_default_lib_check: false,
         strict_null_checks: true, strict_function_types: true,
+        use_unknown_in_catch_variables: true,
         no_unused_locals: false, no_unused_parameters: false,
         default_lib: String::from("es2026"),
         output_dirs: Vec::new(), semantic_limits: Vec::new(),
@@ -352,6 +354,7 @@ pub fn load(input: &str) -> Result<Config, String> {
     let mut strict = true;
     let mut strict_null_checks = None;
     let mut strict_function_types = None;
+    let mut use_unknown_in_catch_variables = None;
     let mut no_implicit_any = None;
     let mut no_implicit_this = None;
     let mut always_strict = None;
@@ -399,6 +402,7 @@ pub fn load(input: &str) -> Result<Config, String> {
             }
             "strictNullChecks" => strict_null_checks = Some(flag(&value, name.as_str())?),
             "strictFunctionTypes" => strict_function_types = Some(flag(&value, name.as_str())?),
+            "useUnknownInCatchVariables" => use_unknown_in_catch_variables = Some(flag(&value, name.as_str())?),
             "noImplicitAny" => no_implicit_any = Some(flag(&value, name.as_str())?),
             "noImplicitThis" => no_implicit_this = Some(flag(&value, name.as_str())?),
             "alwaysStrict" => always_strict = Some(flag(&value, name.as_str())?),
@@ -409,6 +413,7 @@ pub fn load(input: &str) -> Result<Config, String> {
     }
     config.strict_null_checks = strict_null_checks.unwrap_or(strict);
     config.strict_function_types = strict_function_types.unwrap_or(strict);
+    config.use_unknown_in_catch_variables = use_unknown_in_catch_variables.unwrap_or(strict);
     for (name, value) in [("noImplicitAny", no_implicit_any), ("noImplicitThis", no_implicit_this), ("alwaysStrict", always_strict)] {
         if !value.unwrap_or(strict) {
             config.semantic_limits.push(String::from(name));

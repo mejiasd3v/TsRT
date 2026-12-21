@@ -39,6 +39,7 @@ mod spreads;
 mod observer;
 mod regexp;
 mod deletion;
+mod exceptions;
 use deletion::{AccessChange, AccessMode};
 
 pub use observer::check_conformance;
@@ -73,7 +74,7 @@ use crate::parser::{
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SPREAD_ELEMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
     NODE_TEMPLATE_EXPRESSION,
-    NODE_THIS_TYPE, NODE_TYPE_PREDICATE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_DELETE_EXPRESSION, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
+    NODE_THIS_TYPE, NODE_TYPE_PREDICATE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_DELETE_EXPRESSION, NODE_THROW_STATEMENT, NODE_TRY_STATEMENT, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
     NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT,
@@ -266,6 +267,7 @@ pub const DIAG_OPERATOR_TYPES: u32 = 2365;
 pub const DIAG_COMPARISON_UNINTENTIONAL: u32 = 2367;
 pub const DIAG_MISSING_END_RETURN: u32 = 2366;
 pub const DIAG_EXPECT_RETURN: u32 = 2355;
+const DIAG_REACHABLE_NEVER_END: u32 = 2534;
 pub const DIAG_REST_PARAM_NOT_ARRAY: u32 = 2370;
 pub const DIAG_PARAM_REFERENCES_SELF: u32 = 2372;
 pub const DIAG_PARAM_REFERENCES_LATER: u32 = 2373;
@@ -347,6 +349,7 @@ const UNDEFINED_VALUE_NAME: &[u8] = b"undefined";
 #[derive(Clone, Copy)]
 pub struct CheckOptions {
     pub target_year: u16,
+    pub use_unknown_in_catch_variables: bool,
     pub strict_null_checks: bool,
     pub strict_function_types: bool,
     pub no_unused_locals: bool,
@@ -364,6 +367,7 @@ impl CheckOptions {
     pub fn compiler() -> CheckOptions {
         CheckOptions {
             target_year: 2026,
+            use_unknown_in_catch_variables: true,
             strict_null_checks: true,
             strict_function_types: true,
             no_unused_locals: false,
@@ -381,6 +385,7 @@ impl CheckOptions {
     pub fn check_cli() -> CheckOptions {
         CheckOptions {
             target_year: 2026,
+            use_unknown_in_catch_variables: true,
             strict_null_checks: true,
             strict_function_types: true,
             no_unused_locals: false,
@@ -8737,7 +8742,7 @@ impl<'a> Checker<'a> {
                 // A block or if body can contain functions, and only this embedded statement
                 // belongs to the loop (a do-body's next sibling is its condition).
                 let kind = self.ast.node(body).kind;
-                if kind == NODE_BLOCK || kind == NODE_IF_STATEMENT || kind == NODE_SWITCH_STATEMENT
+                if kind == NODE_BLOCK || kind == NODE_IF_STATEMENT || kind == NODE_SWITCH_STATEMENT || kind == NODE_TRY_STATEMENT
                     || loop_parts(self.ast, body).is_some()
                 {
                     let saved = self.current_scope;
@@ -8778,6 +8783,16 @@ impl<'a> Checker<'a> {
                     clause = self.ast.node(clause).next_sibling;
                 }
                 self.current_scope = saved;
+            } else if sn.kind == NODE_TRY_STATEMENT {
+                let (body, catch, cleanup) = parser::try_parts(self.ast, stmt);
+                self.collect_functions_in_list(body, self.ast.node(body).next_sibling)?;
+                if catch != NONE {
+                    let (_, block) = parser::catch_parts(self.ast, catch);
+                    self.collect_functions_in_list(block, NONE)?;
+                }
+                if cleanup != NONE {
+                    self.collect_functions_in_list(cleanup, NONE)?;
+                }
             } else if sn.kind == NODE_IF_STATEMENT {
                 let then = self.ast.node(sn.first_child).next_sibling;
                 self.collect_functions_in_list(then, NONE)?;
@@ -11791,7 +11806,7 @@ impl<'a> Checker<'a> {
             return Ok(obj_ty);
         }
         if obj_ty == TY_UNKNOWN {
-            if mode == AccessMode::Delete && !self.opts.strict_null_checks {
+            if !self.opts.strict_null_checks {
                 self.error_at(prop_node.data, DIAG_PROPERTY_MISSING_ON_TYPE);
                 return Ok(TY_ERROR);
             }
@@ -12163,7 +12178,7 @@ impl<'a> Checker<'a> {
             return Ok(base_ty);
         }
         if base_ty == TY_UNKNOWN {
-            let code = if mode == AccessMode::Delete && !self.opts.strict_null_checks {
+            let code = if !self.opts.strict_null_checks {
                 DIAG_ELEMENT_IMPLICITLY_ANY_INDEX
             } else {
                 DIAG_TYPE_UNKNOWN
@@ -14719,6 +14734,14 @@ impl<'a> Checker<'a> {
             self.reachable = false;
             return Ok(());
         }
+        if kind == NODE_THROW_STATEMENT {
+            self.check_expr(sn.first_child)?;
+            self.reachable = false;
+            return Ok(());
+        }
+        if kind == NODE_TRY_STATEMENT {
+            return self.check_try_statement(stmt_id);
+        }
         if kind == NODE_IF_STATEMENT {
             return self.check_if_statement(stmt_id);
         }
@@ -14936,6 +14959,11 @@ impl<'a> Checker<'a> {
                     DIAG_IMPLICIT_ANY_RETURN
                 };
                 self.functions[fn_id].ret_ty = self.widen_inferred(result, pos, code)?;
+            } else if !saw_void && !falls_through && matches!(
+                self.ast.node(self.functions[fn_id].node_id).kind,
+                parser::NODE_ARROW_FUNCTION | parser::NODE_FUNCTION_EXPRESSION
+            ) {
+                self.functions[fn_id].ret_ty = TY_NEVER;
             } else {
                 self.functions[fn_id].ret_ty = TY_VOID;
             }
@@ -14945,7 +14973,9 @@ impl<'a> Checker<'a> {
             let ann = self.functions[fn_id].ret_type_node;
             let pos = self.ast.first_token_start(ann);
             // Return presence is tracked even when the expected type is annotated.
-            if !saw_ret && !saw_void {
+            if annotated_ret == TY_NEVER {
+                self.error_at(pos, DIAG_REACHABLE_NEVER_END);
+            } else if !saw_ret && !saw_void {
                 self.error_at(pos, DIAG_EXPECT_RETURN);
             } else if self.opts.strict_null_checks && !self.is_assignable(annotated_ret, TY_UNDEFINED) {
                 self.error_at(pos, DIAG_MISSING_END_RETURN);

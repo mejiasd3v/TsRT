@@ -390,6 +390,7 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     options.reject_strict_mode_names = false;
     options.strict_null_checks = config.strict_null_checks;
     options.strict_function_types = config.strict_function_types;
+    options.use_unknown_in_catch_variables = config.use_unknown_in_catch_variables;
     options.no_unused_locals = config.no_unused_locals;
     options.no_unused_parameters = config.no_unused_parameters;
     let cwd = canonical(".")?;

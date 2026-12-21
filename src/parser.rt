@@ -2911,7 +2911,6 @@ impl<'a> Parser<'a> {
         if self.error.is_some() || !self.parse_semicolon() {
             return NONE;
         }
-        self.require_type_semantics(start, "throw statement");
         self.alloc_node(NODE_THROW_STATEMENT, 0, pos, self.node_pos(), expression, start)
     }
 
@@ -2941,7 +2940,6 @@ impl<'a> Parser<'a> {
         } else if last == block {
             return self.set_error(self.token_start(), "expected catch or finally");
         }
-        self.require_type_semantics(start, "try statement");
         self.alloc_node(NODE_TRY_STATEMENT, 0, pos, self.node_pos(), block, start)
     }
 
@@ -4288,6 +4286,25 @@ impl<'a> Parser<'a> {
         self.next_token();
         let end = self.node_pos();
         self.alloc_node(kind, tok_flags as u16, pos, end, NONE, tok_start)
+    }
+}
+
+pub(crate) fn try_parts(ast: &Ast, statement: u32) -> (u32, u32, u32) {
+    let body = ast.node(statement).first_child;
+    let next = ast.node(body).next_sibling;
+    if ast.node(next).kind == NODE_CATCH_CLAUSE {
+        (body, next, ast.node(next).next_sibling)
+    } else {
+        (body, NONE, next)
+    }
+}
+
+pub(crate) fn catch_parts(ast: &Ast, clause: u32) -> (u32, u32) {
+    let first = ast.node(clause).first_child;
+    if ast.node(first).kind == NODE_VARIABLE_DECLARATION {
+        (first, ast.node(first).next_sibling)
+    } else {
+        (NONE, first)
     }
 }
 

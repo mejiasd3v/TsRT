@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const CATCH_ANNOTATION: u32 = 1196;
+const CATCH_REDECLARATION: u32 = 2492;
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_try_statement(&mut self, id: u32) -> Result<(), CheckError> {
+        let (body, catch, cleanup) = parser::try_parts(self.ast, id);
+        self.guard_exception_region(body, true, cleanup != NONE)?;
+        if cleanup != NONE {
+            if catch != NONE {
+                self.guard_exception_region(catch, true, true)?;
+            }
+            self.guard_exception_region(cleanup, false, true)?;
+        }
+        let start = self.flow_facts.len();
+        let joins_start = self.flow_joins.len();
+        let reaches_body = self.reachable;
+        self.check_statement(body)?;
+        if catch != NONE {
+            let body_reaches = self.reachable;
+            if body_reaches {
+                self.save_branch_facts(start);
+            }
+            self.rewind_flow(start);
+            self.reachable = reaches_body;
+            self.check_catch_clause(catch)?;
+            self.join_branch_facts(id, start, joins_start, body_reaches);
+        }
+        if cleanup != NONE {
+            let normal_completion = self.reachable;
+            if normal_completion && self.flow_facts[start..].iter().any(|fact| !self.local_to_exception_region(fact.key.symbol, id)) {
+                return Err(CheckError { pos: self.ast.first_token_start(cleanup), reason: "narrowing through a finally clause" });
+            }
+            self.rewind_flow(start);
+            self.reachable = reaches_body;
+            self.check_statement(cleanup)?;
+            self.reachable &= normal_completion;
+        }
+        Ok(())
+    }
+
+    fn check_catch_clause(&mut self, clause: u32) -> Result<(), CheckError> {
+        let (declaration, block) = parser::catch_parts(self.ast, clause);
+        if declaration != NONE {
+            let (name, annotation, initializer) = split_var_decl(self.ast, declaration);
+            let pos = self.ast.first_token_start(name);
+            if self.ast.node(name).kind != Kind::Identifier as u16 {
+                return Err(CheckError { pos, reason: "destructured catch binding" });
+            }
+            if initializer != NONE {
+                return Err(CheckError { pos: self.ast.first_token_start(initializer), reason: "catch binding initializer" });
+            }
+            let ty = if annotation != NONE {
+                let annotated = self.resolve_type_node(annotation)?;
+                if matches!(annotated, TY_ANY | TY_UNKNOWN | TY_ERROR) {
+                    annotated
+                } else {
+                    self.error_at(self.ast.first_token_start(annotation), CATCH_ANNOTATION);
+                    TY_ERROR
+                }
+            } else if self.opts.use_unknown_in_catch_variables {
+                TY_UNKNOWN
+            } else {
+                TY_ANY
+            };
+            let symbol = self.bound.decl_symbols[declaration as usize];
+            if symbol == NONE {
+                return Err(CheckError { pos, reason: "missing catch binding" });
+            }
+            self.sym_types[symbol as usize] = ty;
+            if annotation == NONE {
+                let scope = self.node_scope[block as usize];
+                if scope != NONE {
+                    if let Some(local) = self.bound.lookup(self.bytes, scope, self.node_bytes(name)) {
+                        let local = &self.bound.symbols[local as usize];
+                        if local.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 {
+                            self.error_at(local.name_start, CATCH_REDECLARATION);
+                        }
+                    }
+                }
+            }
+        }
+        self.check_statement(block)
+    }
+
+    fn local_to_exception_region(&self, symbol: u32, region: u32) -> bool {
+        let scope = self.bound.symbols[symbol as usize].scope_id;
+        let owner = self.ast.node(self.bound.scopes[scope as usize].node_id);
+        let boundary = self.ast.node(region);
+        owner.pos >= boundary.pos && owner.end <= boundary.end
+    }
+
+    fn guard_exception_region(&self, region: u32, writes: bool, jumps: bool) -> Result<(), CheckError> {
+        let mut pending = vec![(self.ast.node(region).first_child, self.node_scope[region as usize])];
+        while let Some((mut id, inherited_scope)) = pending.pop() {
+            while id != NONE {
+                let node = self.ast.node(id);
+                if is_callable_expression(node.kind) || node.kind == NODE_FUNCTION_DECLARATION {
+                    id = node.next_sibling;
+                    continue;
+                }
+                if jumps && matches!(node.kind, NODE_BREAK_STATEMENT | NODE_CONTINUE_STATEMENT) {
+                    return Err(CheckError { pos: node.data, reason: "break or continue in a try/finally region" });
+                }
+                let declared_scope = self.node_scope[id as usize];
+                let scope = if declared_scope == NONE { inherited_scope } else { declared_scope };
+                if writes {
+                    self.guard_exception_write(region, id, scope)?;
+                }
+                if node.first_child != NONE {
+                    if node.next_sibling != NONE {
+                        pending.push((node.next_sibling, inherited_scope));
+                    }
+                    pending.push((node.first_child, scope));
+                    break;
+                }
+                id = node.next_sibling;
+            }
+        }
+        Ok(())
+    }
+
+    fn guard_exception_write(&self, region: u32, id: u32, scope: u32) -> Result<(), CheckError> {
+        let node = self.ast.node(id);
+        let mut target = NONE;
+        let mut declaration = NONE;
+        match node.kind {
+            NODE_BINARY_EXPRESSION => {
+                let operator = self.ast.node(self.ast.node(node.first_child).next_sibling).kind;
+                if operator >= Kind::EqualsToken as u16 && operator <= Kind::CaretEqualsToken as u16 {
+                    target = node.first_child;
+                }
+            }
+            NODE_PREFIX_UNARY_EXPRESSION | NODE_POSTFIX_UNARY_EXPRESSION => {
+                if node.flags == Kind::PlusPlusToken as u16 || node.flags == Kind::MinusMinusToken as u16 {
+                    target = node.first_child;
+                }
+            }
+            NODE_DELETE_EXPRESSION => {
+                let operand = unwrap_parens(self.ast, node.first_child);
+                if matches!(self.ast.node(operand).kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION) {
+                    target = operand;
+                }
+            }
+            NODE_FOR_IN_STATEMENT | NODE_FOR_OF_STATEMENT => {
+                let list = node.first_child;
+                if self.ast.node(list).kind == NODE_VARIABLE_DECLARATION_LIST {
+                    declaration = self.ast.node(list).first_child;
+                } else {
+                    target = list;
+                }
+            }
+            NODE_VARIABLE_DECLARATION => {
+                let (_, _, initializer) = split_var_decl(self.ast, id);
+                if initializer != NONE {
+                    declaration = id;
+                }
+            }
+            NODE_BINDING_ELEMENT => declaration = id,
+            _ => {}
+        }
+        if declaration != NONE {
+            let symbol = self.bound.decl_symbols[declaration as usize];
+            if symbol != NONE && !self.local_to_exception_region(symbol, region) {
+                return Err(CheckError {
+                    pos: self.ast.first_token_start(declaration), reason: "outer variable initialization across an exception boundary",
+                });
+            }
+        }
+        if target != NONE {
+            let mut base = unwrap_parens(self.ast, target);
+            while matches!(self.ast.node(base).kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION) {
+                base = unwrap_parens(self.ast, self.ast.node(base).first_child);
+            }
+            let local = self.ast.node(base).kind == Kind::Identifier as u16 && self.bound.resolve(
+                self.bytes, scope, self.node_bytes(base),
+            ).is_some_and(|symbol| self.local_to_exception_region(symbol, region));
+            if !local {
+                return Err(CheckError { pos: self.ast.first_token_start(target), reason: "outer assignment across an exception boundary" });
+            }
+        }
+        Ok(())
+    }
+}
