@@ -6864,6 +6864,155 @@ impl<'a> Checker<'a> {
         Ok(None)
     }
 
+    fn resolve_recursive_member_index(&mut self, object: u32, index: u32) -> Result<Option<u32>, CheckError> {
+        if self.interface_alias_floor == 0 || !self.interface_member || !self.resolving_type_argument {
+            return Ok(None);
+        }
+        let Some(alias) = self.recursive_member_alias(object, self.interface_alias_floor) else { return Ok(None); };
+        let node = self.ast.node(index);
+        if node.kind != NODE_LITERAL_TYPE || node.first_child == NONE {
+            return Ok(None);
+        }
+        let literal = self.ast.node(node.first_child);
+        if literal.kind != Kind::StringLiteral as u16 || literal.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 {
+            return Ok(None);
+        }
+        let bytes = self.node_bytes(node.first_child);
+        let key = &bytes[1..bytes.len() - 1];
+        let mut visits = Vec::new();
+        let mut fields = Vec::new();
+        if self.collect_recursive_index_fields(alias, key, &mut visits, &mut fields, 0).is_none() {
+            return Ok(None);
+        }
+        let scratch = self.union_scratch.len();
+        let saved_scope = self.current_scope;
+        let saved_member = self.interface_member;
+        let saved_method_floor = self.method_param_floor;
+        self.interface_member = false;
+        self.method_param_floor = self.method_params.len();
+        for (annotation, scope) in fields {
+            self.current_scope = scope;
+            match self.resolve_type_node(annotation) {
+                Ok(ty) => self.push_union_arm(ty),
+                Err(error) => {
+                    self.union_scratch.truncate(scratch);
+                    self.interface_member = saved_member;
+                    self.method_param_floor = saved_method_floor;
+                    self.current_scope = saved_scope;
+                    return Err(error);
+                }
+            }
+        }
+        self.interface_member = saved_member;
+        self.method_param_floor = saved_method_floor;
+        self.current_scope = saved_scope;
+        Ok(Some(self.finish_union(scratch)))
+    }
+
+    fn collect_recursive_index_fields(
+        &self, symbol: u32, key: &[u8], visits: &mut Vec<(u32, bool)>,
+        fields: &mut Vec<(u32, u32)>, depth: u32,
+    ) -> Option<()> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return None;
+        }
+        if let Some(&(_, completed)) = visits.iter().find(|&&(visited, _)| visited == symbol) {
+            return completed.then_some(());
+        }
+        let entry = visits.len();
+        visits.push((symbol, false));
+        let info = &self.bound.symbols[symbol as usize];
+        let decl = info.type_decl;
+        if decl == NONE {
+            return None;
+        }
+        let scope = self.type_declaration_scope(decl, info.scope_id);
+        let head = declaration_head(self.ast, decl);
+        let first = self.ast.node(head).next_sibling;
+        if first == NONE || self.ast.node(first).kind == NODE_TYPE_PARAMETER {
+            return None;
+        }
+        if info.flags & SYMBOL_TYPE_ALIAS != 0 {
+            let rhs = self.ast.node(first);
+            let union = rhs.kind == NODE_UNION_TYPE;
+            let mut arm = if union { rhs.first_child } else { first };
+            while arm != NONE {
+                let reference = self.ast.node(arm);
+                let name = reference.first_child;
+                if reference.kind != parser::NODE_TYPE_REFERENCE || name == NONE {
+                    return None;
+                }
+                let named = self.ast.node(name);
+                if named.kind != Kind::Identifier as u16 || named.next_sibling != NONE {
+                    return None;
+                }
+                let target = self.bound.resolve_type(self.bytes, scope, self.node_bytes(name))?;
+                self.collect_recursive_index_fields(target, key, visits, fields, depth + 1)?;
+                arm = if union { reference.next_sibling } else { NONE };
+            }
+        } else if info.flags & SYMBOL_INTERFACE != 0 && info.extra_head == NONE {
+            let annotation = self.recursive_index_field(first, key, scope)?;
+            fields.push((annotation, scope));
+        } else {
+            return None;
+        }
+        visits[entry].1 = true;
+        Some(())
+    }
+
+    // Only project a declared field with a closed type. Normal interface
+    // resolution still validates its inheritance and other members.
+    fn recursive_index_field(&self, mut member: u32, key: &[u8], scope: u32) -> Option<u32> {
+        let mut field = None;
+        while member != NONE {
+            let node = self.ast.node(member);
+            if matches!(node.kind, NODE_PROPERTY_SIGNATURE | NODE_METHOD_SIGNATURE) {
+                let name = self.member_name(member);
+                let token = self.ast.node(name);
+                let bytes = self.node_bytes(name);
+                if token.kind == parser::NODE_COMPUTED_PROPERTY_NAME {
+                    return None;
+                }
+                let text = if token.kind == Kind::StringLiteral as u16 {
+                    if token.flags as u32 & FLAG_CONTAINS_ESCAPE != 0 { return None; }
+                    &bytes[1..bytes.len() - 1]
+                } else {
+                    bytes
+                };
+                if text == key {
+                    let (annotation, optional) = self.property_annotation(name);
+                    if field.is_some() || node.kind != NODE_PROPERTY_SIGNATURE || annotation == NONE || optional != 0 {
+                        return None;
+                    }
+                    let node = self.ast.node(annotation);
+                    if node.kind != NODE_LITERAL_TYPE {
+                        if node.kind != parser::NODE_TYPE_REFERENCE || node.first_child == NONE {
+                            return None;
+                        }
+                        let qualified = self.ast.node(node.first_child);
+                        if qualified.kind != NODE_QUALIFIED_NAME || qualified.next_sibling != NONE
+                            || self.ast.node(qualified.first_child).kind != Kind::Identifier as u16
+                        {
+                            return None;
+                        }
+                        let qualifier = qualified.first_child;
+                        let owner = self.bound.resolve_type(self.bytes, scope, self.node_bytes(qualifier))?;
+                        let name = self.ast.node(qualifier).next_sibling;
+                        let member = self.bound.lookup_export(self.bytes, owner, self.node_bytes(name))?;
+                        if self.bound.symbols[owner as usize].flags & SYMBOL_ENUM == 0
+                            || self.bound.symbols[member as usize].flags & SYMBOL_ENUM_MEMBER == 0
+                        {
+                            return None;
+                        }
+                    }
+                    field = Some(annotation);
+                }
+            }
+            member = node.next_sibling;
+        }
+        field
+    }
+
     fn indexed_type_set(&mut self, object: u32, key: u32, pos: u32, key_pos: u32, depth: u32) -> Result<u32, CheckError> {
         if depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "indexed type nesting depth exceeded" });
@@ -7236,6 +7385,12 @@ impl<'a> Checker<'a> {
             }
             if k == NODE_TYPE_OPERATOR && n.flags != Kind::KeyOfKeyword as u16 {
                 return Err(CheckError { pos, reason: "type operator" });
+            }
+            if k == NODE_INDEXED_ACCESS_TYPE {
+                let index = self.ast.node(n.first_child).next_sibling;
+                if let Some(field) = self.resolve_recursive_member_index(n.first_child, index)? {
+                    return Ok(field);
+                }
             }
             self.struct_depth += 1;
             let object = self.resolve_type_node(n.first_child)?;
