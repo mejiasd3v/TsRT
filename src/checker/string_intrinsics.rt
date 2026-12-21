@@ -40,6 +40,9 @@ impl<'a> Checker<'a> {
             b"Lowercase" => Some(LOWERCASE),
             b"Capitalize" => Some(CAPITALIZE),
             b"Uncapitalize" => Some(UNCAPITALIZE),
+            b"BuiltinIteratorReturn" if count == 0 => {
+                return Ok(if self.opts.strict_builtin_iterator_return { TY_UNDEFINED } else { TY_ANY });
+            }
             b"NoInfer" if count == 1 => {
                 let symbol = self.bound.decl_symbols[first as usize];
                 let parameter = self.resolve_type_symbol(symbol)?;

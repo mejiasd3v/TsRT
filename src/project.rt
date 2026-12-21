@@ -17,9 +17,10 @@ struct Command<'a> {
     list_only: bool,
     skip_lib_check: Option<bool>,
     skip_default_lib_check: Option<bool>,
+    strict_builtin_iterator_return: Option<bool>,
 }
 
-fn skip_switch(args: &[String], index: &mut usize) -> bool {
+fn read_switch(args: &[String], index: &mut usize) -> bool {
     if let Some(value) = args.get(*index + 1) {
         match value.as_str() {
             "true" | "false" => {
@@ -40,6 +41,7 @@ fn options(args: &[String]) -> Result<Command<'_>, String> {
     let mut list_only = false;
     let mut skip_lib_check = None;
     let mut skip_default_lib_check = None;
+    let mut strict_builtin_iterator_return = None;
     let mut index = 1usize;
     while index < args.len() {
         let option = args[index].as_str();
@@ -67,10 +69,13 @@ fn options(args: &[String]) -> Result<Command<'_>, String> {
             }
             "--listFilesOnly" if !list_only => list_only = true,
             "--skipLibCheck" if skip_lib_check.is_none() => {
-                skip_lib_check = Some(skip_switch(args, &mut index));
+                skip_lib_check = Some(read_switch(args, &mut index));
             }
             "--skipDefaultLibCheck" if skip_default_lib_check.is_none() => {
-                skip_default_lib_check = Some(skip_switch(args, &mut index));
+                skip_default_lib_check = Some(read_switch(args, &mut index));
+            }
+            "--strictBuiltinIteratorReturn" if strict_builtin_iterator_return.is_none() => {
+                strict_builtin_iterator_return = Some(read_switch(args, &mut index));
             }
             _ => return Err(format!("unsupported project argument '{}'", option)),
         }
@@ -79,7 +84,10 @@ fn options(args: &[String]) -> Result<Command<'_>, String> {
     if !no_emit || !incremental || !pretty {
         return Err(String::from("project checking requires --noEmit --incremental false --pretty false"));
     }
-    Ok(Command { path: path.ok_or("missing --project")?, list_only, skip_lib_check, skip_default_lib_check })
+    Ok(Command {
+        path: path.ok_or("missing --project")?,
+        list_only, skip_lib_check, skip_default_lib_check, strict_builtin_iterator_return,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -391,6 +399,8 @@ fn check_project(command: Command<'_>) -> Result<ExitCode, String> {
     options.reject_strict_mode_names = false;
     options.strict_null_checks = config.strict_null_checks;
     options.strict_function_types = config.strict_function_types;
+    options.strict_builtin_iterator_return =
+        command.strict_builtin_iterator_return.unwrap_or(config.strict_builtin_iterator_return);
     options.use_unknown_in_catch_variables = config.use_unknown_in_catch_variables;
     options.no_unused_locals = config.no_unused_locals;
     options.no_unused_parameters = config.no_unused_parameters;
