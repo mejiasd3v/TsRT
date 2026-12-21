@@ -68,7 +68,7 @@ use crate::parser::{
     NODE_ELEMENT_ACCESS_EXPRESSION, NODE_EMPTY_STATEMENT, NODE_ENUM_DECLARATION,
     NODE_EXPRESSION_STATEMENT, NODE_FLAG_ARRAY_SPREAD, NODE_FLAG_CONST, NODE_FLAG_LET, NODE_FUNCTION_DECLARATION, NODE_FUNCTION_TYPE,
     NODE_HERITAGE_CLAUSE, NODE_IF_STATEMENT, NODE_INDEX_SIGNATURE, NODE_INDEXED_ACCESS_TYPE, NODE_INTERFACE_DECLARATION, NODE_INTERSECTION_TYPE, NODE_LITERAL_TYPE,
-    NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
+    NODE_METHOD_DECLARATION, NODE_METHOD_SIGNATURE, NODE_MODULE_BLOCK, NODE_MODULE_DECLARATION, NODE_QUALIFIED_NAME,
     NODE_OBJECT_BINDING_PATTERN, NODE_OBJECT_LITERAL_EXPRESSION, NODE_PARAMETER, NODE_PARENTHESIZED_EXPRESSION,
     NODE_PARENTHESIZED_TYPE, NODE_PREFIX_UNARY_EXPRESSION,
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
@@ -223,6 +223,7 @@ pub const DIAG_CONST_INIT: u32 = 1155;
 const DIAG_BINDING_REQUIRES_INITIALIZER: u32 = 1182;
 const DIAG_OPTIONAL_BINDING_PARAMETER: u32 = 2463;
 const DIAG_IMPLICIT_ANY_BINDING: u32 = 7031;
+const DIAG_IMPLICIT_ANY_THIS: u32 = 2683;
 pub const DIAG_CANNOT_FIND_NAME: u32 = 2304;
 pub const DIAG_RECURSIVE_BASE_TYPE: u32 = 2310;
 pub const DIAG_EXTENDS_NON_OBJECT: u32 = 2312;
@@ -503,6 +504,14 @@ pub struct ParamInfo {
 struct CheckedCallable {
     context: u32,
     ty: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ObjectMethodReceiver {
+    fn_id: u32,
+    ty: u32,
+    declared: u32,
+    inferred: bool,
 }
 
 pub struct CheckedProgram {
@@ -1848,6 +1857,7 @@ struct Checker<'a> {
     functions: Vec<FnInfo>,
     has_classes: bool,
     class_receivers: Vec<(u32, u32)>,
+    object_method_receivers: Vec<ObjectMethodReceiver>,
     params: Vec<ParamInfo>,
     args_buf: Vec<(u32, u32)>,
     diagnostics: Vec<CheckDiagnostic>,
@@ -1984,6 +1994,7 @@ impl<'a> Checker<'a> {
             functions: Vec::with_capacity(fn_cap),
             has_classes,
             class_receivers: Vec::new(),
+            object_method_receivers: Vec::new(),
             params: Vec::with_capacity(fn_cap * 2),
             args_buf: Vec::with_capacity(16),
             diagnostics: Vec::new(),
@@ -2115,6 +2126,9 @@ impl<'a> Checker<'a> {
         } else {
             (id, NONE)
         };
+        if self.ast.node(base).kind == Kind::ThisKeyword as u16 && self.object_method_receiver().is_some() {
+            return Some(FlowKey { property, ..self.receiver_flow_key() });
+        }
         if self.current_scope == NONE || self.ast.node(base).kind != Kind::Identifier as u16 {
             return None;
         }
@@ -2254,7 +2268,11 @@ impl<'a> Checker<'a> {
         let ty = if fact != NONE {
             self.flow_facts[fact as usize].ty
         } else if key.symbol as usize == self.sym_types.len() {
-            self.class_receiver(pos).ok()?
+            if let Some(receiver) = self.object_method_receiver() {
+                receiver.ty
+            } else {
+                self.class_receiver(pos).ok()?
+            }
         } else {
             let declared = self.sym_types[key.symbol as usize];
             let sym = &self.bound.symbols[key.symbol as usize];
@@ -9375,7 +9393,13 @@ impl<'a> Checker<'a> {
             self.callable_scratch.push(self.params[i as usize].ty);
             i += 1;
         }
-        Ok(self.finish_callable_signature(scratch, flags, ret, TY_UNRESOLVED, predicate))
+        let receiver = if method {
+            self.object_method_receivers.iter().find(|receiver| receiver.fn_id == fn_id as u32)
+                .map_or(TY_UNRESOLVED, |receiver| receiver.declared)
+        } else {
+            TY_UNRESOLVED
+        };
+        Ok(self.finish_callable_signature(scratch, flags, ret, receiver, predicate))
     }
 
     fn nullable_callable_context(&self, ty: u32) -> u32 {
@@ -9395,6 +9419,18 @@ impl<'a> Checker<'a> {
     }
 
     fn check_callable_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
+        self.check_callable_body(id, context, None)
+    }
+
+    fn check_object_method(
+        &mut self, id: u32, context: u32, receiver: u32, inferred: bool,
+    ) -> Result<u32, CheckError> {
+        self.check_callable_body(id, context, Some((receiver, inferred)))
+    }
+
+    fn check_callable_body(
+        &mut self, id: u32, context: u32, object_receiver: Option<(u32, bool)>,
+    ) -> Result<u32, CheckError> {
         let pos = self.ast.node(id).data;
         let context = self.nullable_callable_context(context);
         if self.callable_cache.is_empty() {
@@ -9409,7 +9445,12 @@ impl<'a> Checker<'a> {
         if self.callable_depth >= MAX_STRUCT_DEPTH {
             return Err(CheckError { pos, reason: "callable expression nesting depth exceeded" });
         }
-        let (name, first) = callable_expression_head(self.ast, id);
+        let (name, mut first) = if object_receiver.is_some() {
+            let name = self.ast.node(id).first_child;
+            (name, self.ast.node(name).next_sibling)
+        } else {
+            callable_expression_head(self.ast, id)
+        };
         let initializer_name = self.inference_name_pos;
         let target = self.call_target(context);
         let mut signature = self.callable_type(target);
@@ -9437,6 +9478,15 @@ impl<'a> Checker<'a> {
         self.current_scope = scope;
         if scope == NONE {
             return Err(CheckError { pos, reason: "missing callable expression binding scope" });
+        }
+        let mut declared_receiver = TY_UNRESOLVED;
+        if object_receiver.is_some() && self.ast.node(first).kind == NODE_PARAMETER
+            && self.ast.node(first).flags & parser::NODE_FLAG_PARAMETER_THIS != 0
+        {
+            let parameter = self.ast.parameter_parts(first);
+            declared_receiver = self.resolve_type_node(parameter.type_node)?;
+            self.observe_parameter_type(first, declared_receiver);
+            first = self.ast.node(first).next_sibling;
         }
         let (mut child, type_count, param_start, arity, binding_params) =
             self.collect_callable_parameters(first, signature, false)?;
@@ -9481,6 +9531,28 @@ impl<'a> Checker<'a> {
             has_circular_diag: false,
             default_state: if arity.defaults || binding_params { PARAM_DEFAULT_PENDING } else { 0 },
         });
+        let lexical_receiver = if self.ast.node(id).kind == parser::NODE_ARROW_FUNCTION
+            && self.default_fn == NONE
+        {
+            self.object_method_receiver()
+        } else {
+            None
+        };
+        if let Some((receiver, inferred)) = object_receiver {
+            let contextual_receiver = signature.map_or(TY_UNRESOLVED, |ty| self.signature_receiver(ty));
+            let (ty, inferred) = if declared_receiver != TY_UNRESOLVED {
+                (declared_receiver, false)
+            } else if contextual_receiver != TY_UNRESOLVED {
+                (contextual_receiver, false)
+            } else {
+                (receiver, inferred)
+            };
+            self.object_method_receivers.push(ObjectMethodReceiver {
+                fn_id: index as u32, ty, declared: declared_receiver, inferred,
+            });
+        } else if let Some(receiver) = lexical_receiver {
+            self.object_method_receivers.push(ObjectMethodReceiver { fn_id: index as u32, ..receiver });
+        }
         if symbol != NONE {
             self.sym_fn_id[symbol as usize] = index as u32;
         }
@@ -9497,7 +9569,12 @@ impl<'a> Checker<'a> {
         for nested in index + 1..end {
             self.check_function(nested)?;
         }
-        let ty = self.function_type(index)?;
+        let ty = if object_receiver.is_some() {
+            let ret = self.get_return_type_of_fn(index)?;
+            self.callable_value(index, ret, true)?
+        } else {
+            self.function_type(index)?
+        };
         self.callable_cache[id as usize] = Some(CheckedCallable { context, ty });
         self.callable_depth -= 1;
         self.inference_name_pos = initializer_name;
@@ -10913,13 +10990,84 @@ impl<'a> Checker<'a> {
         index.ty
     }
 
+    fn object_method_receiver(&self) -> Option<ObjectMethodReceiver> {
+        let owner = if self.default_fn != NONE { self.default_fn } else { self.current_fn_id };
+        self.object_method_receivers.iter().find(|receiver| receiver.fn_id == owner).copied()
+    }
+
+    fn boolean_discriminant_context(&self, object: u32, target: u32) -> u32 {
+        let Some((start, end)) = self.union_range(target) else { return target; };
+        let mut member = self.ast.node(object).first_child;
+        while member != NONE {
+            let property = self.ast.node(member);
+            if property.kind == NODE_PROPERTY_ASSIGNMENT {
+                let name = property.first_child;
+                let value = self.ast.node(name).next_sibling;
+                let kind = self.ast.node(unwrap_parens(self.ast, value)).kind;
+                let literal = if kind == Kind::TrueKeyword as u16 {
+                    TY_TRUE
+                } else if kind == Kind::FalseKeyword as u16 {
+                    TY_FALSE
+                } else {
+                    member = property.next_sibling;
+                    continue;
+                };
+                if let Ok(name) = self.named_property(member, name) {
+                    let mut storage = [0; 16];
+                    let bytes = self.property_name(name, &mut storage);
+                    let mut choice = TY_UNRESOLVED;
+                    let mut valid = true;
+                    for i in start..end {
+                        let arm = self.object_view(self.type_list[i]);
+                        if !self.is_struct_object(arm) {
+                            valid = false;
+                            break;
+                        }
+                        let Some((_, field)) = self.lookup_object_prop_with_hash(arm, bytes, name.hash) else {
+                            valid = false;
+                            break;
+                        };
+                        if field.is_optional() || !matches!(field.ty, TY_TRUE | TY_FALSE) {
+                            valid = false;
+                            break;
+                        }
+                        if field.ty == literal {
+                            if choice != TY_UNRESOLVED {
+                                valid = false;
+                                break;
+                            }
+                            choice = arm;
+                        }
+                    }
+                    if valid && choice != TY_UNRESOLVED {
+                        return choice;
+                    }
+                }
+            }
+            member = property.next_sibling;
+        }
+        target
+    }
+
     fn check_object_literal(&mut self, obj_id: u32, context: u32) -> Result<u32, CheckError> {
+        let context = self.boolean_discriminant_context(obj_id, context);
         let obj_ty = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
         let scratch_start = self.prop_scratch.len();
+        let mut methods = Vec::new();
         let mut member = self.ast.node(obj_id).first_child;
         while member != NONE {
             let mn = *self.ast.node(member);
-            if mn.kind == NODE_PROPERTY_ASSIGNMENT {
+            if mn.kind == NODE_METHOD_DECLARATION {
+                let name_id = mn.first_child;
+                let property = self.named_property(member, name_id)?;
+                let mut storage = [0; 16];
+                let name = self.property_name(property, &mut storage);
+                if self.find_prop_in_scratch(scratch_start, self.prop_scratch.len(), name, property.hash).is_some() {
+                    return Err(CheckError { pos: mn.data, reason: "duplicate object method" });
+                }
+                methods.push((member, self.prop_scratch.len() - scratch_start));
+                self.prop_scratch.push(property);
+            } else if mn.kind == NODE_PROPERTY_ASSIGNMENT {
                 let name_id = mn.first_child;
                 let init_id = self.ast.node(name_id).next_sibling;
                 let nn = *self.ast.node(name_id);
@@ -10933,8 +11081,11 @@ impl<'a> Checker<'a> {
                     TY_UNRESOLVED
                 };
                 let inner = unwrap_parens(self.ast, init_id);
-                let result = if expected != TY_UNRESOLVED && is_callable_expression(self.ast.node(inner).kind) {
+                let kind = self.ast.node(inner).kind;
+                let result = if expected != TY_UNRESOLVED && is_callable_expression(kind) {
                     self.check_callable_expression(inner, expected)
+                } else if kind == NODE_ARRAY_LITERAL_EXPRESSION && self.has_tuple_arm(expected) {
+                    self.contextual_tuple(inner, expected, None)
                 } else {
                     self.check_initializer_expression(init_id, nn.data)
                 };
@@ -10956,6 +11107,9 @@ impl<'a> Checker<'a> {
                     name_bytes,
                     phash,
                 ) {
+                    if methods.iter().any(|&(_, slot)| slot == prev_idx - scratch_start) {
+                        return Err(CheckError { pos: nn.data, reason: "duplicate object method" });
+                    }
                     self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
                     self.prop_scratch[prev_idx].ty = init_ty;
                 } else {
@@ -10974,6 +11128,9 @@ impl<'a> Checker<'a> {
                     name_bytes,
                     phash,
                 ) {
+                    if methods.iter().any(|&(_, slot)| slot == prev_idx - scratch_start) {
+                        return Err(CheckError { pos: nn.data, reason: "duplicate object method" });
+                    }
                     self.error_at(nn.data, DIAG_DUP_OBJECT_PROPERTY);
                     self.prop_scratch[prev_idx].ty = val_ty;
                 } else {
@@ -10995,6 +11152,22 @@ impl<'a> Checker<'a> {
             member = mn.next_sibling;
         }
         self.finalize_object_props(obj_ty, scratch_start);
+        let prop_start = self.struct_types[(obj_ty - TY_STRUCT_BASE) as usize].prop_start as usize;
+        let inferred = context == TY_UNRESOLVED;
+        let receiver = if inferred { obj_ty } else { context };
+        for (method, slot) in methods {
+            let index = prop_start + slot;
+            let property = self.props[index];
+            let mut storage = [0; 16];
+            let name = self.property_name(property, &mut storage);
+            let expected = if inferred {
+                TY_UNRESOLVED
+            } else {
+                self.contextual_property(context, name, property.hash)
+            };
+            let actual = self.check_object_method(method, expected, receiver, inferred)?;
+            self.props[index].ty = actual;
+        }
         Ok(obj_ty)
     }
 
@@ -11018,6 +11191,26 @@ impl<'a> Checker<'a> {
         }
         self.error_at(pos, DIAG_NO_VALUE_FOR_SHORTHAND);
         Ok(TY_ERROR)
+    }
+
+    fn check_object_member_value(
+        &mut self, member: u32, value: u32, receiver: u32, expected: u32, capture_members: bool,
+    ) -> Result<u32, CheckError> {
+        let node = self.ast.node(member);
+        let pos = self.ast.node(node.first_child).data;
+        if node.kind == NODE_METHOD_DECLARATION {
+            let ty = self.check_object_method(member, expected, receiver, false)?;
+            if expected != TY_UNRESOLVED {
+                self.check_callable_assignment(member, pos, expected, ty, DIAG_NOT_ASSIGNABLE);
+            }
+            Ok(ty)
+        } else if expected == TY_UNRESOLVED {
+            self.check_expr(value)
+        } else {
+            self.check_expr_assignable_to_with_members(
+                value, expected, pos, DIAG_NOT_ASSIGNABLE, capture_members,
+            )
+        }
     }
 
     fn check_object_literal_against(
@@ -11050,7 +11243,7 @@ impl<'a> Checker<'a> {
         let mut member = self.ast.node(obj_id).first_child;
         while member != NONE {
             let mn = *self.ast.node(member);
-            if mn.kind == NODE_PROPERTY_ASSIGNMENT {
+            if matches!(mn.kind, NODE_PROPERTY_ASSIGNMENT | NODE_METHOD_DECLARATION) {
                 let name_id = mn.first_child;
                 let init_id = self.ast.node(name_id).next_sibling;
                 let nn = *self.ast.node(name_id);
@@ -11069,13 +11262,7 @@ impl<'a> Checker<'a> {
                 let actual = match self.lookup_object_prop_with_hash(target_obj, name_bytes, phash) {
                     Some((local_idx, prop)) => {
                         self.matched_buf[matched_start + local_idx as usize] = 1;
-                        let r = self.check_expr_assignable_to_with_members(
-                            init_id,
-                            prop.ty,
-                            nn.data,
-                            DIAG_NOT_ASSIGNABLE,
-                            capture_members,
-                        );
+                        let r = self.check_object_member_value(member, init_id, target_obj, prop.ty, capture_members);
                         match r {
                             Ok(ty) => ty,
                             Err(e) => {
@@ -11088,7 +11275,7 @@ impl<'a> Checker<'a> {
                     None => {
                         let index = self.index_for_name(indexes, name_bytes);
                         if index.node != NONE {
-                            self.check_expr_assignable_to_with_members(init_id, index.ty, nn.data, DIAG_NOT_ASSIGNABLE, capture_members)?
+                            self.check_object_member_value(member, init_id, target_obj, index.ty, capture_members)?
                         } else {
                             if !is_dup && !indexed {
                                 self.error_at(nn.data, DIAG_EXCESS_PROPERTY);
@@ -11096,7 +11283,7 @@ impl<'a> Checker<'a> {
                             } else if !is_dup && excess == NONE {
                                 excess = nn.data;
                             }
-                            self.check_expr(init_id)?
+                            self.check_object_member_value(member, init_id, target_obj, TY_UNRESOLVED, capture_members)?
                         }
                     }
                 };
@@ -11404,6 +11591,12 @@ impl<'a> Checker<'a> {
         diag_pos: u32,
         code: u32,
     ) -> Result<u32, CheckError> {
+        self.contextual_tuple(id, target, Some((diag_pos, code)))
+    }
+
+    fn contextual_tuple(
+        &mut self, id: u32, target: u32, assignment: Option<(u32, u32)>,
+    ) -> Result<u32, CheckError> {
         if self.ast.node(id).flags & NODE_FLAG_ARRAY_SPREAD != 0 {
             return Err(self.array_spread_limit(id, "spread in a fixed tuple or tuple-like context"));
         }
@@ -11425,16 +11618,22 @@ impl<'a> Checker<'a> {
             let actual = if context == TY_UNRESOLVED {
                 self.check_expr(elem)?
             } else {
-                let pos = self.ast.first_token_start(elem);
-                self.check_expr_assignable_to(elem, context, pos, DIAG_NOT_ASSIGNABLE)?
+                if assignment.is_some() {
+                    let pos = self.ast.first_token_start(elem);
+                    self.check_expr_assignable_to(elem, context, pos, DIAG_NOT_ASSIGNABLE)?
+                } else {
+                    self.check_conditional_value(elem, context)?
+                }
             };
             self.tuple_scratch.push(actual);
             elem = self.ast.node(elem).next_sibling;
             i += 1;
         }
         let actual = self.finish_tuple(scratch);
-        if target != TY_UNRESOLVED && before == self.diagnostics.len() {
-            self.check_assignable(diag_pos, target, actual, code);
+        if let Some((pos, code)) = assignment {
+            if target != TY_UNRESOLVED && before == self.diagnostics.len() {
+                self.check_assignable(pos, target, actual, code);
+            }
         }
         Ok(actual)
     }
@@ -11792,7 +11991,24 @@ impl<'a> Checker<'a> {
                 return self.check_namespace_member(namespace, prop_bytes, prop_node.data, writing, None);
             }
         }
-        let obj_ty = self.check_expr(obj_id)?;
+        let obj_ty = if !self.object_method_receivers.is_empty()
+            && self.ast.node(unwrap_parens(self.ast, obj_id)).kind == Kind::ThisKeyword as u16
+        {
+            if let Some(binding) = self.object_method_receiver()
+                .filter(|binding| binding.inferred && self.default_fn == NONE)
+            {
+                if self.lookup_object_prop_with_hash(binding.ty, prop_bytes, hash_bytes(prop_bytes))
+                    .is_some_and(|(_, prop)| prop.ty == TY_UNRESOLVED)
+                {
+                    return Err(CheckError { pos: prop_node.data, reason: "receiver access to an unresolved object method" });
+                }
+                binding.ty
+            } else {
+                self.check_expr(obj_id)?
+            }
+        } else {
+            self.check_expr(obj_id)?
+        };
         if let Some(receiver) = receiver {
             *receiver = obj_ty;
         }
@@ -12887,7 +13103,20 @@ impl<'a> Checker<'a> {
         let n = *self.ast.node(id);
         let k = n.kind;
         if k == Kind::ThisKeyword as u16 {
-            let receiver = self.class_receiver(n.data)?;
+            let receiver = if let Some(receiver) = self.object_method_receiver() {
+                if self.default_fn != NONE && receiver.declared == TY_UNRESOLVED
+                    && self.ast.node(self.functions[self.default_fn as usize].node_id).kind == NODE_METHOD_DECLARATION
+                {
+                    self.error_at(n.data, DIAG_IMPLICIT_ANY_THIS);
+                    return Ok(TY_ANY);
+                }
+                if receiver.inferred {
+                    return Err(CheckError { pos: n.data, reason: "inferred object method receiver used as a value" });
+                }
+                receiver.ty
+            } else {
+                self.class_receiver(n.data)?
+            };
             return Ok(self.flow_type(self.receiver_flow_key(), receiver));
         }
         if k == NODE_NEW_EXPRESSION {

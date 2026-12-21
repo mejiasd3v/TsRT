@@ -1479,6 +1479,10 @@ impl<'a> Binder<'a> {
             if cn.kind == NODE_TYPE_PARAMETER {
                 self.declare_symbol(fn_scope, child, SYMBOL_TYPE_PARAMETER, SYMBOL_TYPE);
             } else if cn.kind == NODE_PARAMETER {
+                if cn.flags & crate::parser::NODE_FLAG_PARAMETER_THIS != 0 {
+                    child = cn.next_sibling;
+                    continue;
+                }
                 let pname = self.ast.node(declaration_head(self.ast, child));
                 has_parameter_initializer |= cn.flags & NODE_FLAG_PARAMETER_DEFAULT != 0;
                 if pname.kind == NODE_OBJECT_BINDING_PATTERN {
@@ -1523,7 +1527,12 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_callable_expression(&mut self, id: u32, parent: u32) {
-        let (name, first) = callable_expression_head(self.ast, id);
+        let (name, first) = if self.ast.node(id).kind == NODE_METHOD_DECLARATION {
+            let name = self.ast.node(id).first_child;
+            (NONE, self.ast.node(name).next_sibling)
+        } else {
+            callable_expression_head(self.ast, id)
+        };
         let parent = if name != NONE {
             let lexical = self.push_scope(name, parent);
             let token = self.ast.node(name);
@@ -1558,21 +1567,22 @@ impl<'a> Binder<'a> {
     fn bind_callable_expressions(&mut self, first: u32, root_scope: u32) {
         let mut by_node = vec![NONE; self.ast.nodes.len()];
         self.register_scope_nodes(0, &mut by_node);
-        let mut pending = vec![(first, root_scope)];
-        while let Some((mut id, enclosing)) = pending.pop() {
+        let mut pending = vec![(first, root_scope, false)];
+        while let Some((mut id, enclosing, object_member)) = pending.pop() {
             while id != NONE {
                 let node = *self.ast.node(id);
-                if is_callable_expression(node.kind) {
+                if is_callable_expression(node.kind) || object_member && node.kind == NODE_METHOD_DECLARATION {
                     let start = self.scopes.len();
                     self.bind_callable_expression(id, enclosing);
                     self.register_scope_nodes(start, &mut by_node);
                 }
                 if node.first_child != NONE {
                     if node.next_sibling != NONE {
-                        pending.push((node.next_sibling, enclosing));
+                        pending.push((node.next_sibling, enclosing, object_member));
                     }
                     let owner = by_node[id as usize];
-                    pending.push((node.first_child, if owner == NONE { enclosing } else { owner }));
+                    pending.push((node.first_child, if owner == NONE { enclosing } else { owner },
+                        node.kind == crate::parser::NODE_OBJECT_LITERAL_EXPRESSION));
                     break;
                 }
                 id = node.next_sibling;
@@ -1813,7 +1823,22 @@ impl<'a> Binder<'a> {
             self.block_scope_container = root_scope;
             let first = self.ast.node(self.ast.root).first_child;
             self.bind_each_statement_functions_first(first);
-            if self.ast.nodes.iter().any(|node| is_callable_expression(node.kind)) {
+            if self.ast.nodes.iter().any(|node| {
+                if is_callable_expression(node.kind) {
+                    return true;
+                }
+                if node.kind == crate::parser::NODE_OBJECT_LITERAL_EXPRESSION {
+                    let mut member = node.first_child;
+                    while member != NONE {
+                        let element = self.ast.node(member);
+                        if element.kind == NODE_METHOD_DECLARATION {
+                            return true;
+                        }
+                        member = element.next_sibling;
+                    }
+                }
+                false
+            }) {
                 self.bind_callable_expressions(first, root_scope);
             }
         }

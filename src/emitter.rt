@@ -2343,6 +2343,26 @@ impl<'a> Emitter<'a> {
         self.w.write_ascii('(');
 
         let mut prev_end = lparen_pos + 1;
+        if cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER
+            && self.ast.node(cur).flags & parser::NODE_FLAG_PARAMETER_THIS != 0
+        {
+            prev_end = self.ast.node(cur).end;
+            cur = self.ast.node(cur).next_sibling;
+            let limit = if self.ast.node(cur).kind == NODE_PARAMETER {
+                self.ast.first_token_start(cur)
+            } else {
+                rparen_limit
+            };
+            if let Some(comma) = find_byte_outside_comments(self.bytes, prev_end as usize, limit as usize, b',') {
+                prev_end = comma as u32 + 1;
+            }
+            if self.ast.node(cur).kind != NODE_PARAMETER {
+                if let Some(close) = find_byte_outside_comments(self.bytes, prev_end as usize, limit as usize, b')') {
+                    prev_end = close as u32;
+                }
+            }
+            self.skip_comments_to(prev_end);
+        }
         let mut first = true;
         let mut has_params = false;
         while cur != NONE && self.ast.node(cur).kind == NODE_PARAMETER {
