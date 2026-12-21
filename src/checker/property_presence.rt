@@ -1,0 +1,230 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Required,
+    Possible,
+    Absent,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn check_in_expression(&mut self, id: u32, left: u32, right: u32) -> Result<u32, CheckError> {
+        let key = self.check_expr(left)?;
+        let object = self.check_expr(right)?;
+        let key_ok = self.check_in_operand(left, key, true);
+        let object_ok = self.check_in_operand(right, object, false);
+        if key_ok && object_ok {
+            if let Some(guard) = self.in_property_guard(left, key, right, object)? {
+                self.store_condition_guard(id, Ok(guard));
+            }
+        }
+        Ok(TY_BOOLEAN)
+    }
+
+    fn check_in_operand(&mut self, id: u32, ty: u32, property_key: bool) -> bool {
+        let pos = self.ast.first_token_start(id);
+        let ty = self.effective_constraint(ty);
+        if matches!(ty, TY_ANY | TY_NEVER | TY_ERROR) {
+            return true;
+        }
+        if ty == TY_UNKNOWN {
+            self.error_at(pos, if self.opts.strict_null_checks { DIAG_TYPE_UNKNOWN } else { DIAG_NOT_ASSIGNABLE });
+            return false;
+        }
+        let nullish = if is_nullish(ty) || self.opts.strict_null_checks {
+            self.report_nullish_operand(id, ty)
+        } else {
+            false
+        };
+        let other = if is_nullish(ty) { TY_NEVER } else { self.without_nullish(ty) };
+        let accepted = if other == TY_NEVER {
+            true
+        } else if property_key {
+            let keys = self.property_key_type();
+            self.is_assignable(keys, other)
+        } else {
+            self.is_in_object(other)
+        };
+        if !accepted {
+            self.error_at(pos, DIAG_NOT_ASSIGNABLE);
+        }
+        accepted && !nullish
+    }
+
+    fn is_in_object(&self, ty: u32) -> bool {
+        let ty = self.effective_constraint(ty);
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().all(|&arm| self.is_in_object(arm));
+        }
+        if let Some(slot) = self.intersection(ty) {
+            let start = slot.prop_start as usize;
+            return self.type_list[start..start + slot.prop_count as usize].iter()
+                .any(|&part| self.is_in_object(part));
+        }
+        ty == TY_NEVER || self.is_for_in_object(ty)
+    }
+
+    fn in_guard_key(&mut self, expression: u32, ty: u32) -> Result<Option<u32>, CheckError> {
+        if self.union_range(ty).is_some() {
+            return Ok(None);
+        }
+        let base = self.literal_base(ty);
+        if ty != base && matches!(base, TY_STRING | TY_NUMBER) {
+            return Ok(Some(ty));
+        }
+        let literal = self.literal_origin(expression);
+        let kind = self.ast.node(literal).kind;
+        if is_string_literal_expression(kind) || self.numeric_literal_number(literal).is_some() {
+            return Ok(Some(self.intern_literal(literal)?));
+        }
+        Ok(None)
+    }
+
+    fn property_presence(&mut self, ty: u32, name: &[u8], hash: u64) -> Presence {
+        let ty = self.effective_constraint(ty);
+        if let Some((_, optional)) = self.lookup_prop_on_type(ty, name, hash) {
+            return if optional { Presence::Possible } else { Presence::Required };
+        }
+        if self.index_for_name(self.indexes(self.object_view(ty)), name).node != NONE
+            || self.is_struct_array(ty) && is_numeric_property_name(name)
+        {
+            return Presence::Possible;
+        }
+        Presence::Absent
+    }
+
+    fn in_property_guard(
+        &mut self, left: u32, key_ty: u32, right: u32, object: u32,
+    ) -> Result<Option<Guard>, CheckError> {
+        let Some(key) = self.flow_key(right) else { return Ok(None); };
+        if matches!(object, TY_ANY | TY_NEVER | TY_ERROR) {
+            return Ok(None);
+        }
+        if self.is_unique_symbol(key_ty) {
+            return Err(CheckError { pos: self.ast.first_token_start(left), reason: "unique symbol in property presence narrowing" });
+        }
+        let Some(name_type) = self.in_guard_key(left, key_ty)? else { return Ok(None); };
+        let mut storage = [0; 16];
+        let name = if let Some(name) = self.string_literal_bytes(name_type) {
+            name
+        } else if let Some(number) = self.enum_number(name_type).filter(|&value| value >= 0) {
+            decimal_property_name(number as u64, &mut storage)
+        } else {
+            return Err(CheckError { pos: self.ast.first_token_start(left), reason: "property key in in narrowing" });
+        };
+        let hash = hash_bytes(name);
+        let mut members = Vec::new();
+        let mut known = false;
+        if let Some((start, end)) = self.union_range(object) {
+            for i in start..end {
+                let ty = self.type_list[i];
+                let presence = self.property_presence(ty, name, hash);
+                known |= presence != Presence::Absent;
+                members.push((ty, presence));
+            }
+        } else {
+            let presence = self.property_presence(object, name, hash);
+            known = presence != Presence::Absent;
+            members.push((object, presence));
+        }
+        let scratch = self.union_scratch.len();
+        if known {
+            for &(ty, presence) in &members {
+                if presence != Presence::Absent {
+                    self.push_union_arm(ty);
+                }
+            }
+        } else {
+            let record = self.alloc_struct_slot(STRUCT_OBJECT, NONE);
+            let props = self.prop_scratch.len();
+            self.prop_scratch.push(ObjectProp {
+                hash, name_start: name_type, name_end: 0, ty: TY_UNKNOWN,
+                decl_node: left | MAPPED_PROP_NAME,
+            });
+            self.finalize_object_props(record, props);
+            for &(ty, _) in &members {
+                let intersection = self.intersection_scratch.len();
+                self.intersection_scratch.push(ty);
+                self.intersection_scratch.push(record);
+                let result = self.finish_intersection(intersection, self.ast.first_token_start(right));
+                self.intersection_scratch.truncate(intersection);
+                self.push_union_arm(result?);
+            }
+        }
+        let when_true = self.finish_union(scratch);
+        for (ty, presence) in members {
+            if presence != Presence::Required {
+                self.push_union_arm(ty);
+            }
+        }
+        let when_false = self.finish_union(scratch);
+        Ok(Some(Guard { key, when_true, when_false, predicate: false }))
+    }
+
+    fn is_in_condition(&self, expression: u32) -> bool {
+        let id = unwrap_parens(self.ast, expression);
+        let node = self.ast.node(id);
+        if node.kind == NODE_PREFIX_UNARY_EXPRESSION && node.flags == Kind::ExclamationToken as u16 {
+            return self.is_in_condition(node.first_child);
+        }
+        node.kind == NODE_BINARY_EXPRESSION && (
+            self.ast.node(self.ast.node(node.first_child).next_sibling).kind == Kind::InKeyword as u16
+            || self.condition_guards.get(id as usize).copied().flatten().is_some_and(|guard| {
+                guard.is_ok_and(|guard| !guard.predicate)
+            })
+        )
+    }
+
+    pub(super) fn preserve_in_condition_guard(
+        &mut self, id: u32, left: u32, right: u32, left_guard: Option<Guard>, and: bool, checkpoint: usize,
+    ) -> Result<(), CheckError> {
+        if !self.is_in_condition(left) && !self.is_in_condition(right) {
+            return Ok(());
+        }
+        let right_guard = self.condition_guard(right)?;
+        let assigned = |guard: Guard| {
+            self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment && fact.key.symbol == guard.key.symbol)
+        };
+        let left_guard = left_guard.filter(|&guard| !assigned(guard));
+        let right_guard = right_guard.filter(|&guard| !assigned(guard));
+        let pos = self.ast.first_token_start(id);
+        let same_target = |left: FlowKey, right: FlowKey| {
+            left.symbol == right.symbol && (left.property == right.property
+                || left.property != NONE && right.property != NONE
+                    && self.flow_property_name(left.property) == self.flow_property_name(right.property))
+        };
+        if let (Some(left), Some(right)) = (left_guard, right_guard) {
+            if same_target(left.key, right.key) {
+                let (when_true, when_false) = if and {
+                    (right.when_true, self.union_of(left.when_false, right.when_false))
+                } else {
+                    (self.union_of(left.when_true, right.when_true), right.when_false)
+                };
+                self.store_condition_guard(id, Ok(Guard { when_true, when_false, ..left }));
+                return Ok(());
+            }
+        }
+        let left_fact = left_guard.and_then(|guard| {
+            self.guard_value_type_before(guard.key, pos, checkpoint).map(|incoming| (guard, incoming))
+        });
+        let right_pos = self.ast.first_token_start(right);
+        let right_fact = right_guard.and_then(|guard| {
+            self.guard_value_type(guard.key, right_pos)
+                .filter(|&incoming| if and { guard.when_true != incoming } else { guard.when_false != incoming })?;
+            self.guard_value_type_before(guard.key, pos, checkpoint).map(|incoming| (guard, incoming))
+        });
+        let left_fact = left_fact.filter(|&(guard, incoming)| {
+            if and { guard.when_true != incoming } else { guard.when_false != incoming }
+        });
+        if left_fact.is_some() && right_fact.is_some() {
+            return Err(CheckError { pos, reason: "property presence condition with different flow targets" });
+        }
+        if let Some((guard, incoming)) = left_fact.or(right_fact) {
+            let (when_true, when_false) = if and { (guard.when_true, incoming) } else { (incoming, guard.when_false) };
+            self.store_condition_guard(id, Ok(Guard { when_true, when_false, ..guard }));
+        }
+        Ok(())
+    }
+}

@@ -40,6 +40,7 @@ mod observer;
 mod regexp;
 mod deletion;
 mod exceptions;
+mod property_presence;
 use deletion::{AccessChange, AccessMode};
 
 pub use observer::check_conformance;
@@ -1896,7 +1897,7 @@ struct Checker<'a> {
     widening_return_pos: Vec<u32>,
     relation: TypeRelation,
     predicate_arguments: Vec<Option<PredicateArgument>>,
-    predicate_compounds: Vec<Option<Result<Guard, CheckError>>>,
+    condition_guards: Vec<Option<Result<Guard, CheckError>>>,
 }
 
 impl<'a> Checker<'a> {
@@ -2033,7 +2034,7 @@ impl<'a> Checker<'a> {
             widening_return_pos: Vec::new(),
             relation: TypeRelation::Assignment,
             predicate_arguments: Vec::new(),
-            predicate_compounds: Vec::new(),
+            condition_guards: Vec::new(),
         }
     }
 
@@ -2401,6 +2402,13 @@ impl<'a> Checker<'a> {
         Some(narrowed.map(|(when_true, when_false)| Guard { key, when_true, when_false, predicate: false }))
     }
 
+    fn store_condition_guard(&mut self, id: u32, guard: Result<Guard, CheckError>) {
+        if self.condition_guards.is_empty() {
+            self.condition_guards.resize(self.ast.nodes.len(), None);
+        }
+        self.condition_guards[id as usize] = Some(guard);
+    }
+
     fn condition_guard(&mut self, id: u32) -> Result<Option<Guard>, CheckError> {
         let node = unwrap_parens(self.ast, id);
         let n = *self.ast.node(node);
@@ -2414,10 +2422,12 @@ impl<'a> Checker<'a> {
                 return self.predicate_condition_guard(argument);
             }
         }
-        if n.kind == NODE_BINARY_EXPRESSION && !self.predicate_arguments.is_empty() {
-            if let Some(compound) = self.predicate_compounds.get(node as usize).copied().flatten() {
-                return compound.map(Some);
+        if n.kind == NODE_BINARY_EXPRESSION {
+            if let Some(guard) = self.condition_guards.get(node as usize).copied().flatten() {
+                return guard.map(Some);
             }
+        }
+        if n.kind == NODE_BINARY_EXPRESSION && !self.predicate_arguments.is_empty() {
             let left = n.first_child;
             let operator = self.ast.node(left).next_sibling;
             let op = *self.ast.node(operator);
@@ -13135,8 +13145,8 @@ impl<'a> Checker<'a> {
             return self.check_update(n.first_child);
         }
         if k == NODE_BINARY_EXPRESSION {
-            if !self.predicate_compounds.is_empty() {
-                self.predicate_compounds[id as usize] = None;
+            if !self.condition_guards.is_empty() {
+                self.condition_guards[id as usize] = None;
             }
             let left_id = n.first_child;
             let op_id = self.ast.node(left_id).next_sibling;
@@ -13147,6 +13157,9 @@ impl<'a> Checker<'a> {
                 return self.check_assignment(left_id, right_id);
             }
             if !self.opts.reject_extended_syntax {
+                if op_kind == Kind::InKeyword as u16 {
+                    return self.check_in_expression(id, left_id, right_id);
+                }
                 if op_kind == Kind::CommaToken as u16 {
                     if !self.discarded_comma_value(left_id) {
                         return Err(CheckError { pos: op_pos, reason: "comma operator left operand" });
@@ -13183,11 +13196,11 @@ impl<'a> Checker<'a> {
                     Err(error) => Some(Err(error)),
                 };
                 if let Some(compound) = compound {
-                    if self.predicate_compounds.is_empty() {
-                        self.predicate_compounds.resize(self.ast.nodes.len(), None);
-                    }
-                    self.predicate_compounds[id as usize] = Some(compound);
+                    self.store_condition_guard(id, compound);
                 }
+            }
+            if (and || or) && self.condition_guards.get(id as usize).is_none_or(|guard| guard.is_none()) {
+                self.preserve_in_condition_guard(id, left_id, right_id, left_guard, and, flow_checkpoint)?;
             }
             if cat == 6 {
                 self.join_short_circuit_writes(left_id, op_kind, flow_checkpoint);

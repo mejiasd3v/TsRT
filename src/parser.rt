@@ -3656,7 +3656,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            if matches!(op, Kind::InKeyword | Kind::InstanceOfKeyword) {
+            if op == Kind::InstanceOfKeyword {
                 self.require_type_semantics(self.token_start(), "relational operator");
             }
             let op_node = self.parse_token_node();
