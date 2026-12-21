@@ -18,6 +18,7 @@
 mod classes;
 mod conditionals;
 mod tuple_packs;
+mod readonly_sequences;
 mod unused;
 
 pub use unused::{
@@ -36,6 +37,7 @@ use spreads::CallArgument;
 
 use signatures::{ObjectSignatures, NO_SIGNATURES};
 use function_overloads::{FunctionOverloads, DIAG_OVERLOAD_PARAMETER_INITIALIZER};
+use readonly_sequences::{DIAG_READONLY_TO_MUTABLE, READONLY_ARRAY_FLAG, READONLY_TUPLE_MARKER};
 use conditionals::Conditionals;
 use tuple_packs::TuplePackPart;
 
@@ -1771,6 +1773,7 @@ struct Checker<'a> {
     instance_args: Vec<u32>,
     has_generic_clauses: bool,
     has_indexed_types: bool,
+    has_readonly_sequences: bool,
     checking_type_default: u32,
     instance_slots: Vec<u32>,
     instances: Vec<GenericInstance>,
@@ -1900,6 +1903,7 @@ impl<'a> Checker<'a> {
             instance_args: Vec::new(),
             has_generic_clauses: false,
             has_indexed_types: false,
+            has_readonly_sequences: false,
             checking_type_default: TY_UNRESOLVED,
             instance_slots: Vec::new(),
             instances: Vec::new(),
@@ -3151,6 +3155,10 @@ impl<'a> Checker<'a> {
     }
 
     fn finish_tuple(&mut self, start: usize) -> u32 {
+        self.finish_tuple_with_readonly(start, false)
+    }
+
+    fn finish_tuple_with_readonly(&mut self, start: usize, readonly: bool) -> u32 {
         let end = self.tuple_scratch.len();
         let length = (end - start) as u32;
         let length_ty = self.intern_number_literal(length as f64);
@@ -3160,7 +3168,14 @@ impl<'a> Checker<'a> {
             hash = (hash ^ self.tuple_scratch[i]).wrapping_mul(0x01000193);
             i += 1;
         }
-        let ty = self.intern_type_list(STRUCT_TUPLE, start, end, hash, length_ty, NONE);
+        let marker = if readonly {
+            self.has_readonly_sequences = true;
+            hash ^= 0x9E3779B1u32;
+            READONLY_TUPLE_MARKER
+        } else {
+            NONE
+        };
+        let ty = self.intern_type_list(STRUCT_TUPLE, start, end, hash, length_ty, marker);
         if !self.opts.strict_null_checks && self.tuple_scratch[start..end].iter().any(|&item| self.needs_widening(item)) {
             self.mark_widening(ty);
         }
@@ -3759,15 +3774,24 @@ impl<'a> Checker<'a> {
     }
 
     fn get_or_create_array_type(&mut self, elem_ty: u32) -> u32 {
+        self.intern_array_type(elem_ty, 0)
+    }
+
+    fn array_intern_hash(elem_ty: u32, flags: u32) -> usize {
+        (elem_ty ^ flags.wrapping_mul(0x729ab5c3u32)).wrapping_mul(0x9E3779B1u32) as usize
+    }
+
+    fn intern_array_type(&mut self, elem_ty: u32, flags: u32) -> u32 {
         if !self.array_intern_slots.is_empty() {
             let mask = self.array_intern_slots.len() - 1;
-            let mut idx = (elem_ty.wrapping_mul(0x9E3779B1u32) as usize) & mask;
+            let mut idx = Self::array_intern_hash(elem_ty, flags) & mask;
             loop {
                 let sidx = self.array_intern_slots[idx];
                 if sidx == NONE {
                     break;
                 }
-                if self.struct_types[sidx as usize].prop_start == elem_ty {
+                let slot = self.struct_types[sidx as usize];
+                if slot.prop_start == elem_ty && slot.table_mask == flags {
                     return TY_STRUCT_BASE + sidx;
                 }
                 idx = (idx + 1) & mask;
@@ -3779,9 +3803,10 @@ impl<'a> Checker<'a> {
             prop_start: elem_ty,
             prop_count: 0,
             table_offset: 0,
-            table_mask: 0,
+            table_mask: flags,
             type_sym_id: NONE,
         });
+        self.has_readonly_sequences |= flags == READONLY_ARRAY_FLAG;
         self.insert_array_intern(elem_ty, sidx);
         let ty = TY_STRUCT_BASE + sidx;
         if !self.opts.strict_null_checks && self.needs_widening(elem_ty) {
@@ -3801,8 +3826,8 @@ impl<'a> Checker<'a> {
             while i < self.array_intern_slots.len() {
                 let existing = self.array_intern_slots[i];
                 if existing != NONE {
-                    let ety = self.struct_types[existing as usize].prop_start;
-                    let mut idx = (ety.wrapping_mul(0x9E3779B1u32) as usize) & new_mask;
+                    let slot = self.struct_types[existing as usize];
+                    let mut idx = Self::array_intern_hash(slot.prop_start, slot.table_mask) & new_mask;
                     while new_slots[idx] != NONE {
                         idx = (idx + 1) & new_mask;
                     }
@@ -3813,7 +3838,7 @@ impl<'a> Checker<'a> {
             self.array_intern_slots = new_slots;
         }
         let mask = self.array_intern_slots.len() - 1;
-        let mut idx = (elem_ty.wrapping_mul(0x9E3779B1u32) as usize) & mask;
+        let mut idx = Self::array_intern_hash(elem_ty, self.struct_types[sidx as usize].table_mask) & mask;
         while self.array_intern_slots[idx] != NONE {
             idx = (idx + 1) & mask;
         }
@@ -3997,7 +4022,7 @@ impl<'a> Checker<'a> {
         match slot.kind {
             STRUCT_ARRAY => {
                 let element = self.widen_nullish_values(slot.prop_start, pos, depth + 1)?;
-                Ok(self.get_or_create_array_type(element))
+                Ok(self.intern_array_type(element, slot.table_mask))
             }
             STRUCT_UNION => {
                 let scratch = self.union_scratch.len();
@@ -4013,7 +4038,7 @@ impl<'a> Checker<'a> {
                     let item = self.widen_nullish_values(self.type_list[i], pos, depth + 1)?;
                     self.tuple_scratch.push(item);
                 }
-                Ok(self.finish_tuple(scratch))
+                Ok(self.finish_tuple_with_readonly(scratch, slot.type_sym_id == READONLY_TUPLE_MARKER))
             }
             STRUCT_OBJECT => {
                 let scratch = self.prop_scratch.len();
@@ -4155,6 +4180,11 @@ impl<'a> Checker<'a> {
             {
                 if st.kind == STRUCT_ARRAY && name == b"length" {
                     return Some((TY_NUMBER, false));
+                }
+                if st.kind == STRUCT_ARRAY || st.kind == STRUCT_TUPLE {
+                    if let Some(method) = self.array_sequence_method(ty, name) {
+                        return Some((method, false));
+                    }
                 }
                 return self.lookup_boxed_member(BOX_OBJECT, name, hash);
             }
@@ -4333,7 +4363,7 @@ impl<'a> Checker<'a> {
             return ok;
         }
         if sa.kind == STRUCT_ARRAY {
-            if self.struct_depth >= MAX_STRUCT_DEPTH {
+            if sa.table_mask != sb.table_mask || self.struct_depth >= MAX_STRUCT_DEPTH {
                 return false;
             }
             self.struct_depth += 1;
@@ -4342,7 +4372,7 @@ impl<'a> Checker<'a> {
             return eq;
         }
         if sa.kind == STRUCT_TUPLE {
-            if sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
+            if sa.type_sym_id != sb.type_sym_id || sa.prop_count != sb.prop_count || self.struct_depth >= MAX_STRUCT_DEPTH {
                 return false;
             }
             self.struct_depth += 1;
@@ -4625,6 +4655,9 @@ impl<'a> Checker<'a> {
             return result;
         }
         if self.is_struct_array(target) {
+            if self.readonly_into_mutable(target, source) {
+                return false;
+            }
             let t_elem = self.array_elem_type(target);
             self.coinductive_pairs.push((target, source));
             self.struct_depth += 1;
@@ -4649,6 +4682,9 @@ impl<'a> Checker<'a> {
             return ok;
         }
         if let Some((want, end)) = self.tuple_range(target) {
+            if self.readonly_into_mutable(target, source) {
+                return false;
+            }
             if let Some((got, got_end)) = self.tuple_range(source) {
                 if end - want == got_end - got {
                     self.coinductive_pairs.push((target, source));
@@ -5063,6 +5099,10 @@ impl<'a> Checker<'a> {
     #[inline]
     fn check_assignable(&mut self, pos: u32, want: u32, got: u32, code: u32) {
         if self.is_assignable(want, got) {
+            return;
+        }
+        if self.readonly_into_mutable(self.effective_constraint(want), self.effective_constraint(got)) {
+            self.error_at(pos, DIAG_READONLY_TO_MUTABLE);
             return;
         }
         if self.has_intersections && self.intersection(want).is_some() {
@@ -5684,7 +5724,7 @@ impl<'a> Checker<'a> {
         }
         if slot.kind == STRUCT_ARRAY {
             let elem = self.substitute_type(slot.prop_start, start, pos, depth + 1)?;
-            return Ok(if elem == slot.prop_start { ty } else { self.get_or_create_array_type(elem) });
+            return Ok(if elem == slot.prop_start { ty } else { self.intern_array_type(elem, slot.table_mask) });
         }
         if let Some(slot) = self.callable_type(ty) {
             let scratch = self.callable_scratch.len();
@@ -5750,7 +5790,7 @@ impl<'a> Checker<'a> {
                 self.tuple_scratch.push(actual);
                 i += 1;
             }
-            return Ok(self.finish_tuple(scratch));
+            return Ok(self.finish_tuple_with_readonly(scratch, slot.type_sym_id == READONLY_TUPLE_MARKER));
         }
         if slot.kind == STRUCT_UNION {
             let scratch = self.union_scratch.len();
@@ -6237,6 +6277,9 @@ impl<'a> Checker<'a> {
         }
         if k == NODE_INDEXED_ACCESS_TYPE || k == NODE_TYPE_OPERATOR {
             let pos = self.ast.first_token_start(id);
+            if k == NODE_TYPE_OPERATOR && n.flags == Kind::ReadonlyKeyword as u16 {
+                return self.resolve_readonly_operator(n.first_child, pos);
+            }
             if self.struct_depth >= MAX_STRUCT_DEPTH {
                 return Err(CheckError { pos, reason: "indexed type nesting depth exceeded" });
             }
@@ -6379,6 +6422,9 @@ impl<'a> Checker<'a> {
                     return self.check_invalid_type_arguments(name_node.next_sibling, name_node.data);
                 }
                 return Ok(self.property_key_type());
+            }
+            if name_bytes == b"ReadonlyArray" {
+                return self.resolve_readonly_array_reference(name_node.next_sibling, name_node.data);
             }
             if is_builtin_lib_type(name_bytes) {
                 return Err(CheckError {
@@ -11235,6 +11281,7 @@ impl<'a> Checker<'a> {
         }
         let nullish = self.report_nullish_operand(obj_id, obj_ty);
         let hash = hash_bytes(prop_bytes);
+        self.guard_readonly_array_method(obj_ty, prop_bytes, prop_node.data)?;
         let write_pos = if writing && !self.writes_own_constructor_receiver(obj_id) {
             Some((prop_node.data, obj_pos))
         } else {
@@ -11263,7 +11310,12 @@ impl<'a> Checker<'a> {
         if let Some((start, end)) = self.union_range(ty) {
             return self.type_list[start..end].iter().any(|&arm| self.has_readonly_property(arm, name, hash));
         }
-        if name == b"length" && (self.literal_base(ty) == TY_STRING || self.boxed_family(ty) == Some(BOX_STRING)) {
+        if name == b"length" && (self.literal_base(ty) == TY_STRING || self.boxed_family(ty) == Some(BOX_STRING)
+            || self.readonly_sequence_access(ty))
+        {
+            return true;
+        }
+        if self.readonly_sequence(ty) && self.tuple_range(ty).is_some() && numeric_property_position(name).is_some() {
             return true;
         }
         if self.has_intersections {
@@ -11354,6 +11406,15 @@ impl<'a> Checker<'a> {
                 }
             }
             return Some(ty);
+        }
+        if self.readonly_sequence_access(base) && !self.has_tuple_arm(base) && is_numeric_property_name(key) {
+            if let Some(element) = self.read_array_element(base) {
+                if let Some((_, pos)) = write_pos {
+                    self.error_at(pos, DIAG_READONLY_INDEX);
+                    return Some(TY_ERROR);
+                }
+                return Some(element);
+            }
         }
         if self.object_indexes.is_empty() {
             return None;
@@ -11545,6 +11606,12 @@ impl<'a> Checker<'a> {
         let inner_idx = self.literal_origin(idx_id);
         let index_node = self.ast.node(inner_idx);
         let string_key = is_string_literal_expression(index_node.kind);
+        if string_key {
+            let quoted = self.node_bytes(inner_idx);
+            self.guard_readonly_array_method(base_ty, &quoted[1..quoted.len() - 1], idx_pos)?;
+        } else if let Some(name) = self.string_literal_bytes(idx_ty) {
+            self.guard_readonly_array_method(base_ty, name, idx_pos)?;
+        }
         if string_key && index_node.flags as u32 & FLAG_CONTAINS_ESCAPE != 0
             && (writing || !self.object_indexes.is_empty())
         {
@@ -11577,17 +11644,25 @@ impl<'a> Checker<'a> {
             if modifying {
                 return Err(CheckError { pos: idx_pos, reason: "read-modify-write through a tuple index" });
             }
-            return Ok(self.check_tuple_index(base_ty, idx_ty, idx_id, base_pos));
+            let before = self.diagnostics.len();
+            let element = self.check_tuple_index(base_ty, idx_ty, idx_id, base_pos);
+            if writing && before == self.diagnostics.len() && self.readonly_sequence_access(base_ty) {
+                self.error_at(base_pos, DIAG_READONLY_INDEX);
+                return Ok(TY_ERROR);
+            }
+            return Ok(element);
         }
         if let Some(elem_ty) = self.read_array_element(base_ty) {
-            if idx_ty == TY_NUMBER || idx_ty == TY_ANY || idx_ty == TY_NEVER || idx_ty == TY_ERROR {
+            if matches!(idx_ty, TY_NUMBER | TY_ANY | TY_NEVER | TY_ERROR)
+                || (idx_ty == TY_STRING && string_key && is_numeric_string_literal(self.node_bytes(inner_idx)))
+            {
+                if writing && self.readonly_sequence_access(base_ty) {
+                    self.error_at(base_pos, DIAG_READONLY_INDEX);
+                    return Ok(TY_ERROR);
+                }
                 return Ok(elem_ty);
             }
             if idx_ty == TY_STRING {
-                if string_key && is_numeric_string_literal(self.node_bytes(inner_idx))
-                {
-                    return Ok(elem_ty);
-                }
                 self.error_at(idx_pos, DIAG_IMPLICIT_ANY_INDEX);
                 return Ok(TY_ANY);
             }

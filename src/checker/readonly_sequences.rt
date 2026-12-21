@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+use super::*;
+
+pub(super) const READONLY_ARRAY_FLAG: u32 = 1;
+pub(super) const READONLY_TUPLE_MARKER: u32 = TY_TRUE;
+pub(super) const DIAG_READONLY_TO_MUTABLE: u32 = 4104;
+const DIAG_READONLY_OPERAND: u32 = 1354;
+
+impl<'a> Checker<'a> {
+    pub(super) fn resolve_readonly_operator(&mut self, operand: u32, pos: u32) -> Result<u32, CheckError> {
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "readonly type nesting depth exceeded" });
+        }
+        if !matches!(self.ast.node(operand).kind, NODE_ARRAY_TYPE | NODE_TUPLE_TYPE) {
+            self.error_at(pos, DIAG_READONLY_OPERAND);
+            self.struct_depth += 1;
+            let actual = self.resolve_type_node(operand);
+            self.struct_depth -= 1;
+            return actual;
+        }
+        let ty = self.resolve_type_node(operand)?;
+        if self.is_struct_array(ty) {
+            return Ok(self.intern_array_type(self.array_elem_type(ty), READONLY_ARRAY_FLAG));
+        }
+        if let Some((first, end)) = self.tuple_range(ty) {
+            let scratch = self.tuple_scratch.len();
+            self.tuple_scratch.extend_from_slice(&self.type_list[first..end]);
+            return Ok(self.finish_tuple_with_readonly(scratch, true));
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn resolve_readonly_array_reference(&mut self, argument: u32, pos: u32) -> Result<u32, CheckError> {
+        if argument == NONE || self.ast.node(argument).next_sibling != NONE {
+            self.error_at(pos, DIAG_GENERIC_TYPE_ARITY);
+            return self.check_invalid_type_arguments(argument, pos);
+        }
+        if self.struct_depth >= MAX_STRUCT_DEPTH {
+            return Err(CheckError { pos, reason: "readonly type nesting depth exceeded" });
+        }
+        self.struct_depth += 1;
+        let element = self.resolve_type_node(argument);
+        self.struct_depth -= 1;
+        Ok(self.intern_array_type(element?, READONLY_ARRAY_FLAG))
+    }
+
+    #[inline]
+    pub(super) fn readonly_sequence(&self, ty: u32) -> bool {
+        if !self.has_readonly_sequences || ty < TY_STRUCT_BASE {
+            return false;
+        }
+        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        match slot.kind {
+            STRUCT_ARRAY => slot.table_mask == READONLY_ARRAY_FLAG,
+            STRUCT_TUPLE => slot.type_sym_id == READONLY_TUPLE_MARKER,
+            _ => false,
+        }
+    }
+
+    pub(super) fn readonly_sequence_access(&self, ty: u32) -> bool {
+        if !self.has_readonly_sequences {
+            return false;
+        }
+        let ty = self.effective_constraint(ty);
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().any(|&arm| self.readonly_sequence(self.effective_constraint(arm)));
+        }
+        if let Some(slot) = self.intersection(ty) {
+            return self.intersection_array(slot).is_some_and(|part| self.readonly_sequence(part));
+        }
+        self.readonly_sequence(ty)
+    }
+
+    #[inline]
+    pub(super) fn readonly_into_mutable(&self, target: u32, source: u32) -> bool {
+        self.readonly_sequence(source) && !self.readonly_sequence(target)
+            && (self.is_struct_array(target) || self.tuple_range(target).is_some())
+    }
+
+    pub(super) fn array_sequence_method(&mut self, ty: u32, name: &[u8]) -> Option<u32> {
+        let optional = OPTIONAL_LAST_PARAMETER;
+        let (first, second, flags, result) = match name {
+            b"slice" => {
+                let elem = self.read_array_element(ty)?;
+                let result = self.get_or_create_array_type(elem);
+                (TY_NUMBER, TY_NUMBER, 2 * optional, result)
+            }
+            b"join" => (TY_STRING, TY_UNRESOLVED, optional, TY_STRING),
+            b"indexOf" | b"lastIndexOf" => (self.read_array_element(ty)?, TY_NUMBER, optional, TY_NUMBER),
+            b"includes" => (self.read_array_element(ty)?, TY_NUMBER, optional, TY_BOOLEAN),
+            b"at" => {
+                let elem = self.read_array_element(ty)?;
+                (TY_NUMBER, TY_UNRESOLVED, 0, self.union_of(elem, TY_UNDEFINED))
+            }
+            b"push" | b"unshift" if !self.readonly_sequence(ty) => {
+                (self.read_array_element(ty)?, TY_UNRESOLVED, REST_PARAMETER, TY_NUMBER)
+            }
+            b"pop" | b"shift" if !self.readonly_sequence(ty) => {
+                let elem = self.read_array_element(ty)?;
+                let result = self.union_of(elem, TY_UNDEFINED);
+                return Some(self.finish_callable(self.callable_scratch.len(), 0, result));
+            }
+            _ => return None,
+        };
+        let start = self.callable_scratch.len();
+        let first = if flags == 2 * optional || (flags == optional && second == TY_UNRESOLVED) {
+            self.union_of(first, TY_UNDEFINED)
+        } else {
+            first
+        };
+        self.callable_scratch.push(first);
+        if second != TY_UNRESOLVED {
+            let second = self.union_of(second, TY_UNDEFINED);
+            self.callable_scratch.push(second);
+        }
+        Some(self.finish_callable(start, flags, result))
+    }
+
+    pub(super) fn guard_readonly_array_method(&self, ty: u32, name: &[u8], pos: u32) -> Result<(), CheckError> {
+        if self.readonly_sequence_access(ty) && matches!(name,
+            b"concat" | b"every" | b"filter" | b"find" | b"findIndex" | b"findLast" | b"findLastIndex"
+            | b"flat" | b"flatMap" | b"forEach" | b"map" | b"reduce" | b"reduceRight" | b"some"
+            | b"entries" | b"keys" | b"values" | b"toReversed" | b"toSorted" | b"toSpliced" | b"with"
+        ) {
+            return Err(CheckError { pos, reason: "readonly array method" });
+        }
+        Ok(())
+    }
+}

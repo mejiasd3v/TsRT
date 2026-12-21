@@ -1081,7 +1081,7 @@ impl<'a> Parser<'a> {
         }
         let pos = self.node_pos();
         let start = self.token_start();
-        if operator != Kind::KeyOfKeyword {
+        if operator == Kind::UniqueKeyword {
             self.require_type_semantics(start, "type operator");
         }
         self.next_token();

@@ -1,0 +1,32 @@
+interface LocalTemplateStringsArray {
+    readonly [index: number]: string;
+    readonly raw: readonly string[];
+}
+declare const parts: LocalTemplateStringsArray;
+type View<T> = readonly T[];
+type Pair<T> = readonly [T, string];
+declare function first<T>(value: readonly T[]): T;
+declare function readOnly(input: readonly number[]): readonly number[];
+const raw: View<string> = parts.raw;
+const standard: ReadonlyArray<string> = raw;
+const text: string = standard[0];
+const literalText: string = raw["0"];
+const templateText: string = parts[0];
+const mutable: number[] = [1, 2];
+const numbers: View<number> = mutable;
+const pair: Pair<number> = [1, "two"];
+const mutablePair: [number, string] = [1, "two"];
+const readonlyPair: Pair<number> = mutablePair;
+const items: readonly (number | string)[] = pair;
+const read: number = first(numbers);
+const passed: readonly number[] = readOnly(mutable);
+const copied: string[] = raw.slice(0, 1);
+const joined: string = raw.join(",");
+const index: number = raw.indexOf("ready");
+const tail: string | undefined = raw.at(-1);
+const count: 2 = pair.length;
+declare const zero: "0";
+const keyed: string = raw[zero];
+const copySize: number = copied.push("copied");
+const last: string | undefined = copied.pop();
+const widened: readonly (string | number)[] = raw;
