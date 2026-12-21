@@ -30,6 +30,8 @@ mod function_overloads;
 mod spreads;
 mod observer;
 mod regexp;
+mod deletion;
+use deletion::{AccessChange, AccessMode};
 
 pub use observer::check_conformance;
 
@@ -61,7 +63,7 @@ use crate::parser::{
     NODE_PROPERTY_ACCESS_EXPRESSION, NODE_PROPERTY_ASSIGNMENT, NODE_PROPERTY_SIGNATURE,
     NODE_RETURN_STATEMENT, NODE_SHORTHAND_PROPERTY_ASSIGNMENT, NODE_SPREAD_ELEMENT, NODE_SWITCH_STATEMENT, NODE_TYPE_ALIAS_DECLARATION, NODE_TYPE_ASSERTION_EXPRESSION,
     NODE_TEMPLATE_EXPRESSION,
-    NODE_THIS_TYPE, NODE_TYPE_PREDICATE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
+    NODE_THIS_TYPE, NODE_TYPE_PREDICATE, NODE_TUPLE_TYPE, NODE_TYPE_LITERAL, NODE_TYPEOF_EXPRESSION, NODE_DELETE_EXPRESSION, NODE_TYPE_OPERATOR, NODE_TYPE_PARAMETER, NODE_UNION_TYPE,
     NODE_FLAG_TYPE_PARAMETER_CONSTRAINT, NODE_FLAG_TYPE_PARAMETER_DEFAULT,
     NODE_CONTINUE_STATEMENT, NODE_DO_STATEMENT, NODE_FOR_IN_STATEMENT, NODE_FOR_OF_STATEMENT, NODE_FOR_STATEMENT,
     NODE_POSTFIX_UNARY_EXPRESSION, NODE_VARIABLE_DECLARATION, NODE_VARIABLE_DECLARATION_LIST, NODE_VARIABLE_STATEMENT,
@@ -9269,7 +9271,7 @@ impl<'a> Checker<'a> {
                 };
                 (pos, TY_IS_ERROR, NONE)
             } else {
-                let obj_ty = self.check_property_access_mode(inner_callee_id, false, false, Some(&mut receiver_ty))?;
+                let obj_ty = self.check_property_access_mode(inner_callee_id, AccessMode::Read, Some(&mut receiver_ty))?;
                 let pos = if is_paren_callee {
                     outer_callee_pos
                 } else {
@@ -9328,7 +9330,7 @@ impl<'a> Checker<'a> {
             | NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION | NODE_CONDITIONAL_EXPRESSION | NODE_NEW_EXPRESSION)
         {
             let ty = if callee_node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
-                self.check_element_access_mode(inner_callee_id, false, false, Some(&mut receiver_ty))?
+                self.check_element_access_mode(inner_callee_id, AccessMode::Read, Some(&mut receiver_ty))?
             } else {
                 self.check_expr(inner_callee_id)?
             };
@@ -11320,8 +11322,10 @@ impl<'a> Checker<'a> {
     }
 
     fn check_property_access_mode(
-        &mut self, access_id: u32, writing: bool, modifying: bool, mut receiver: Option<&mut u32>,
+        &mut self, access_id: u32, mode: AccessMode, mut receiver: Option<&mut u32>,
     ) -> Result<u32, CheckError> {
+        let writing = mode.is_assignment();
+        let modifying = mode == AccessMode::Update;
         let n = *self.ast.node(access_id);
         let obj_id = n.first_child;
         let prop_id = self.ast.node(obj_id).next_sibling;
@@ -11330,6 +11334,9 @@ impl<'a> Checker<'a> {
         let prop_bytes = &self.bytes[prop_node.data as usize..prop_node.end as usize];
         if self.bound.has_enums {
             if let Some(symbol) = self.enum_receiver(obj_id) {
+                if mode == AccessMode::Delete {
+                    return Err(CheckError { pos: obj_pos, reason: "delete of a enum member" });
+                }
                 if let Some(ty) = self.read_enum_member(symbol, prop_bytes, prop_node.data, writing)? {
                     return Ok(ty);
                 }
@@ -11339,6 +11346,9 @@ impl<'a> Checker<'a> {
         }
         if self.bound.has_namespaces() {
             if let Some(namespace) = self.namespace_receiver(obj_id, 0) {
+                if mode == AccessMode::Delete {
+                    return Err(CheckError { pos: obj_pos, reason: "delete of a namespace member" });
+                }
                 if let Some(ty) = receiver.as_deref_mut() {
                     *ty = TY_UNRESOLVED;
                 }
@@ -11359,19 +11369,19 @@ impl<'a> Checker<'a> {
             return Ok(obj_ty);
         }
         if obj_ty == TY_UNKNOWN {
+            if mode == AccessMode::Delete && !self.opts.strict_null_checks {
+                self.error_at(prop_node.data, DIAG_PROPERTY_MISSING_ON_TYPE);
+                return Ok(TY_ERROR);
+            }
             self.error_at(obj_pos, DIAG_TYPE_UNKNOWN);
             return Ok(TY_ANY);
         }
         let nullish = self.report_nullish_operand(obj_id, obj_ty);
         let hash = hash_bytes(prop_bytes);
         self.guard_readonly_array_method(obj_ty, prop_bytes, prop_node.data)?;
-        let write_pos = if writing && !self.writes_own_constructor_receiver(obj_id) {
-            Some((prop_node.data, obj_pos))
-        } else {
-            None
-        };
-        if let Some(ty) = self.read_named_access(obj_ty, prop_bytes, hash, write_pos) {
-            if !writing && !self.flow_heads.is_empty() {
+        let change = self.access_change(mode, obj_id, obj_pos, prop_node.data);
+        if let Some(ty) = self.read_named_access(obj_ty, prop_bytes, hash, change) {
+            if mode == AccessMode::Read && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
                     return Ok(self.flow_type(key, ty));
                 }
@@ -11385,7 +11395,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_property_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
-        self.check_property_access_mode(access_id, false, false, None)
+        self.check_property_access_mode(access_id, AccessMode::Read, None)
     }
 
     fn has_readonly_property(&self, ty: u32, name: &[u8], hash: u64) -> bool {
@@ -11453,7 +11463,7 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn read_index_access(&mut self, base: u32, kind: usize, write_pos: Option<u32>) -> Option<u32> {
+    fn read_index_access(&mut self, base: u32, kind: usize, change: Option<AccessChange>) -> Option<u32> {
         let (ty, readonly) = if let Some(result) = self.read_index_kind(base, kind) {
             result
         } else if kind == NUMBER_INDEX {
@@ -11461,8 +11471,9 @@ impl<'a> Checker<'a> {
         } else {
             return None;
         };
-        if let Some(pos) = write_pos {
-            if self.type_parameter_constraint(base) != TY_UNRESOLVED {
+        if let Some(change) = change {
+            let pos = change.base_position();
+            if matches!(change, AccessChange::Assign { .. }) && self.type_parameter_constraint(base) != TY_UNRESOLVED {
                 self.error_at(pos, DIAG_GENERIC_INDEX_WRITE);
                 return Some(TY_ERROR);
             }
@@ -11479,21 +11490,26 @@ impl<'a> Checker<'a> {
         base: u32,
         key: &[u8],
         hash: u64,
-        write_pos: Option<(u32, u32)>,
+        change: Option<AccessChange>,
     ) -> Option<u32> {
         if let Some(ty) = self.read_property(base, key, hash) {
-            if let Some((pos, _)) = write_pos {
-                if self.has_readonly_property(base, key, hash) {
-                    self.error_at(pos, DIAG_READONLY_PROPERTY);
+            match change {
+                Some(AccessChange::Assign { member, .. }) if self.has_readonly_property(base, key, hash) => {
+                    self.error_at(member, DIAG_READONLY_PROPERTY);
                     return Some(TY_ERROR);
                 }
+                Some(AccessChange::DeleteProperty(pos)) => {
+                    let readonly = self.has_readonly_property(base, key, hash);
+                    self.check_delete_property(ty, pos, readonly);
+                }
+                _ => {}
             }
             return Some(ty);
         }
         if self.readonly_sequence_access(base) && !self.has_tuple_arm(base) && is_numeric_property_name(key) {
             if let Some(element) = self.read_array_element(base) {
-                if let Some((_, pos)) = write_pos {
-                    self.error_at(pos, DIAG_READONLY_INDEX);
+                if let Some(change) = change {
+                    self.error_at(change.base_position(), DIAG_READONLY_INDEX);
                     return Some(TY_ERROR);
                 }
                 return Some(element);
@@ -11509,6 +11525,9 @@ impl<'a> Checker<'a> {
             });
             if any_named {
                 let scratch = self.union_scratch.len();
+                let mut readonly = false;
+                let named_delete = matches!(change, Some(AccessChange::DeleteProperty(_)));
+                let arm_change = if named_delete { None } else { change };
                 let mut i = start;
                 while i < end {
                     let arm = self.type_list[i];
@@ -11516,17 +11535,29 @@ impl<'a> Checker<'a> {
                     if arm == TY_NULL || arm == TY_UNDEFINED {
                         continue;
                     }
-                    if let Some(ty) = self.read_named_access(arm, key, hash, write_pos) {
+                    if named_delete && !readonly {
+                        if self.lookup_prop_on_type(arm, key, hash).is_some() {
+                            readonly = self.has_readonly_property(arm, key, hash);
+                        } else {
+                            let index = self.index_for_name(self.indexes(arm), key);
+                            readonly = index.node != NONE && self.is_readonly_index(index);
+                        }
+                    }
+                    if let Some(ty) = self.read_named_access(arm, key, hash, arm_change) {
                         self.push_union_arm(ty);
                     } else {
                         self.union_scratch.truncate(scratch);
                         return None;
                     }
                 }
-                return Some(self.finish_union(scratch));
+                let ty = self.finish_union(scratch);
+                if let Some(AccessChange::DeleteProperty(pos)) = change {
+                    self.check_delete_property(ty, pos, readonly);
+                }
+                return Some(ty);
             }
         }
-        self.read_index_access(base, kind, write_pos.map(|(_, base_pos)| base_pos))
+        self.read_index_access(base, kind, change)
     }
 
     fn read_property(&mut self, ty: u32, name: &[u8], hash: u64) -> Option<u32> {
@@ -11560,18 +11591,24 @@ impl<'a> Checker<'a> {
         Some(if self.has_receiver_methods { self.member_with_receiver(property, ty) } else { property })
     }
 
-    fn read_element_name(&mut self, base: u32, key: &[u8], write_pos: Option<(u32, u32)>) -> Option<u32> {
-        self.read_named_access(base, key, hash_bytes(key), write_pos)
+    fn read_element_name(&mut self, base: u32, key: &[u8], change: Option<AccessChange>) -> Option<u32> {
+        self.read_named_access(base, key, hash_bytes(key), change)
     }
 
     fn read_known_element(
-        &mut self, base: u32, index: u32, origin: u32, write_pos: Option<(u32, u32)>,
+        &mut self, base: u32, index: u32, origin: u32, change: Option<AccessChange>,
     ) -> Option<u32> {
+        if let Some(change @ (AccessChange::DeleteProperty(_) | AccessChange::DeleteIndex(_))) = change {
+            if self.deletes_string_index(base, index, origin) {
+                self.error_at(change.base_position(), DIAG_READONLY_INDEX);
+                return Some(TY_ERROR);
+            }
+        }
         if let Some((start, end)) = self.union_range(index) {
             let scratch = self.union_scratch.len();
             let mut i = start;
             while i < end {
-                if let Some(ty) = self.read_known_element(base, self.type_list[i], NONE, write_pos) {
+                if let Some(ty) = self.read_known_element(base, self.type_list[i], NONE, change.map(AccessChange::for_index)) {
                     self.push_union_arm(ty);
                 } else {
                     self.union_scratch.truncate(scratch);
@@ -11587,25 +11624,24 @@ impl<'a> Checker<'a> {
             if is_string_literal_expression(kind) {
                 let quoted = self.node_bytes(origin);
                 let key = &quoted[1..quoted.len() - 1];
-                return self.read_element_name(base, key, write_pos);
+                return self.read_element_name(base, key, change);
             }
             if kind == Kind::NumericLiteral as u16 || kind == NODE_PREFIX_UNARY_EXPRESSION {
                 if let Some(value) = self.try_enum_integer(origin) {
                     let mut storage = [0; 17];
                     let key = signed_property_name(value, &mut storage);
-                    return self.read_element_name(base, key, write_pos);
+                    return self.read_element_name(base, key, change);
                 }
             }
         }
-        let write_base = write_pos.map(|(_, pos)| pos);
         if index == TY_NUMBER || index == TY_NEVER {
-            return self.read_index_access(base, NUMBER_INDEX, write_base);
+            return self.read_index_access(base, NUMBER_INDEX, change);
         }
         if index == TY_STRING || index == TY_ANY {
-            return self.read_index_access(base, STRING_INDEX, write_base);
+            return self.read_index_access(base, STRING_INDEX, change);
         }
         if let Some(key) = self.string_literal_bytes(index) {
-            return self.read_element_name(base, key, write_pos);
+            return self.read_element_name(base, key, change);
         }
         if index < TY_STRUCT_BASE {
             return None;
@@ -11618,16 +11654,18 @@ impl<'a> Checker<'a> {
             if let Some(value) = self.enum_number(index) {
                 let mut storage = [0; 17];
                 let key = signed_property_name(value, &mut storage);
-                return self.read_element_name(base, key, write_pos);
+                return self.read_element_name(base, key, change);
             }
-            return self.read_index_access(base, NUMBER_INDEX, write_base);
+            return self.read_index_access(base, NUMBER_INDEX, change);
         }
         None
     }
 
     fn check_element_access_mode(
-        &mut self, access_id: u32, writing: bool, modifying: bool, mut receiver: Option<&mut u32>,
+        &mut self, access_id: u32, mode: AccessMode, mut receiver: Option<&mut u32>,
     ) -> Result<u32, CheckError> {
+        let writing = mode.is_assignment();
+        let modifying = mode == AccessMode::Update;
         let n = *self.ast.node(access_id);
         let base_id = n.first_child;
         let idx_id = self.ast.node(base_id).next_sibling;
@@ -11635,6 +11673,9 @@ impl<'a> Checker<'a> {
         let idx_pos = self.ast.first_token_start(idx_id);
         if self.bound.has_enums {
             if let Some(symbol) = self.enum_receiver(base_id) {
+                if mode == AccessMode::Delete {
+                    return Err(CheckError { pos: base_pos, reason: "delete of a enum member" });
+                }
                 let constant = self.bound.symbols[symbol as usize].flags & SYMBOL_CONST_ENUM != 0;
                 if constant && !is_string_literal_expression(self.ast.node(idx_id).kind) {
                     self.check_expr(idx_id)?;
@@ -11654,6 +11695,9 @@ impl<'a> Checker<'a> {
         }
         if self.bound.has_namespaces() {
             if let Some(namespace) = self.namespace_receiver(base_id, 0) {
+                if mode == AccessMode::Delete {
+                    return Err(CheckError { pos: base_pos, reason: "delete of a namespace member" });
+                }
                 if let Some(ty) = receiver.as_deref_mut() {
                     *ty = TY_UNRESOLVED;
                 }
@@ -11674,6 +11718,9 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos: base_pos, reason: "read-modify-write through a union receiver" });
         }
         if self.has_indexed_types && self.index_type_parts(self.effective_constraint(idx_ty), STRUCT_KEYOF).is_some() {
+            if mode == AccessMode::Delete {
+                return Err(CheckError { pos: idx_pos, reason: "delete through a generic indexed key" });
+            }
             if writing {
                 return Err(CheckError { pos: idx_pos, reason: "write through a generic indexed key" });
             }
@@ -11683,7 +11730,12 @@ impl<'a> Checker<'a> {
             return Ok(base_ty);
         }
         if base_ty == TY_UNKNOWN {
-            self.error_at(base_pos, DIAG_TYPE_UNKNOWN);
+            let code = if mode == AccessMode::Delete && !self.opts.strict_null_checks {
+                DIAG_ELEMENT_IMPLICITLY_ANY_INDEX
+            } else {
+                DIAG_TYPE_UNKNOWN
+            };
+            self.error_at(base_pos, code);
             return Ok(TY_ANY);
         }
         let inner_idx = self.literal_origin(idx_id);
@@ -11708,12 +11760,8 @@ impl<'a> Checker<'a> {
         if writing && self.union_range(idx_ty).is_some() {
             return Err(CheckError { pos: idx_pos, reason: "assignment through a union index" });
         }
-        let write_pos = if writing && !self.writes_own_constructor_receiver(base_id) {
-            Some((idx_pos, base_pos))
-        } else {
-            None
-        };
-        if let Some(ty) = self.read_known_element(base_ty, idx_ty, inner_idx, write_pos) {
+        let change = self.access_change(mode, base_id, base_pos, idx_pos);
+        if let Some(ty) = self.read_known_element(base_ty, idx_ty, inner_idx, change) {
             if !writing && !self.flow_heads.is_empty() {
                 if let Some(key) = self.flow_key(access_id) {
                     return Ok(self.flow_type(key, ty));
@@ -11727,7 +11775,7 @@ impl<'a> Checker<'a> {
             }
             let before = self.diagnostics.len();
             let element = self.check_tuple_index(base_ty, idx_ty, idx_id, base_pos);
-            if writing && before == self.diagnostics.len() && self.readonly_sequence_access(base_ty) {
+            if mode != AccessMode::Read && before == self.diagnostics.len() && self.readonly_sequence_access(base_ty) {
                 self.error_at(base_pos, DIAG_READONLY_INDEX);
                 return Ok(TY_ERROR);
             }
@@ -11737,7 +11785,7 @@ impl<'a> Checker<'a> {
             if matches!(idx_ty, TY_NUMBER | TY_ANY | TY_NEVER | TY_ERROR)
                 || (idx_ty == TY_STRING && string_key && is_numeric_string_literal(self.node_bytes(inner_idx)))
             {
-                if writing && self.readonly_sequence_access(base_ty) {
+                if mode != AccessMode::Read && self.readonly_sequence_access(base_ty) {
                     self.error_at(base_pos, DIAG_READONLY_INDEX);
                     return Ok(TY_ERROR);
                 }
@@ -11756,7 +11804,7 @@ impl<'a> Checker<'a> {
             if number_index || string_index {
                 let family = self.literal_base(idx_ty);
                 if family == TY_ANY && number_index {
-                    return Ok(self.read_index_access(base_ty, NUMBER_INDEX, if writing { Some(base_pos) } else { None })
+                    return Ok(self.read_index_access(base_ty, NUMBER_INDEX, change)
                         .unwrap_or(TY_ERROR));
                 }
                 if (family == TY_STRING || family == TY_SYMBOL) && number_index && !string_index {
@@ -11777,7 +11825,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_element_access(&mut self, access_id: u32) -> Result<u32, CheckError> {
-        self.check_element_access_mode(access_id, false, false, None)
+        self.check_element_access_mode(access_id, AccessMode::Read, None)
     }
 
     fn check_tuple_index(&mut self, base: u32, index_ty: u32, index_node: u32, base_pos: u32) -> u32 {
@@ -12011,11 +12059,11 @@ impl<'a> Checker<'a> {
                 self.resolve_identifier(name, node.data, false)?.0
             }
         } else if node.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
-            let ty = self.check_property_access_mode(lhs, true, modifying, None)?;
+            let ty = self.check_property_access_mode(lhs, AccessMode::assignment(modifying), None)?;
             flow = self.flow_key(lhs);
             ty
         } else if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
-            let ty = self.check_element_access_mode(lhs, true, modifying, None)?;
+            let ty = self.check_element_access_mode(lhs, AccessMode::assignment(modifying), None)?;
             flow = self.flow_key(lhs);
             ty
         } else {
@@ -12217,7 +12265,7 @@ impl<'a> Checker<'a> {
 
     fn discarded_comma_value(&self, id: u32) -> bool {
         let n = self.ast.node(unwrap_parens(self.ast, id));
-        if n.kind == NODE_CALL_EXPRESSION || n.kind == NODE_POSTFIX_UNARY_EXPRESSION
+        if matches!(n.kind, NODE_CALL_EXPRESSION | NODE_POSTFIX_UNARY_EXPRESSION | NODE_DELETE_EXPRESSION)
             || n.kind == NODE_PREFIX_UNARY_EXPRESSION
                 && (n.flags == Kind::PlusPlusToken as u16 || n.flags == Kind::MinusMinusToken as u16)
         {
@@ -12577,6 +12625,9 @@ impl<'a> Checker<'a> {
         }
         if k == NODE_CALL_EXPRESSION {
             return self.check_call(id, TY_UNRESOLVED);
+        }
+        if k == NODE_DELETE_EXPRESSION {
+            return self.check_delete_expression(n.first_child);
         }
         if k == NODE_TYPEOF_EXPRESSION {
             let operand = unwrap_parens(self.ast, n.first_child);

@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+use super::*;
+
+const DELETE_IDENTIFIER_IN_STRICT_MODE: u32 = 1102;
+const DELETE_NEEDS_PROPERTY: u32 = 2703;
+const DELETE_READONLY_PROPERTY: u32 = 2704;
+const DELETE_NEEDS_OPTIONAL_PROPERTY: u32 = 2790;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccessMode {
+    Read,
+    Write,
+    Update,
+    Delete,
+}
+
+impl AccessMode {
+    pub(super) fn assignment(modifying: bool) -> Self {
+        if modifying { Self::Update } else { Self::Write }
+    }
+
+    pub(super) fn is_assignment(self) -> bool {
+        matches!(self, Self::Write | Self::Update)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AccessChange {
+    Assign { member: u32, base: u32 },
+    DeleteProperty(u32),
+    DeleteIndex(u32),
+}
+
+impl AccessChange {
+    pub(super) fn base_position(self) -> u32 {
+        match self {
+            Self::Assign { base, .. } => base,
+            Self::DeleteProperty(pos) | Self::DeleteIndex(pos) => pos,
+        }
+    }
+
+    pub(super) fn for_index(self) -> Self {
+        match self {
+            Self::DeleteProperty(pos) => Self::DeleteIndex(pos),
+            change => change,
+        }
+    }
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn access_change(
+        &self, mode: AccessMode, base_id: u32, base: u32, member: u32,
+    ) -> Option<AccessChange> {
+        if mode == AccessMode::Delete {
+            return Some(AccessChange::DeleteProperty(base));
+        }
+        if mode.is_assignment() && !self.writes_own_constructor_receiver(base_id) {
+            return Some(AccessChange::Assign { member, base });
+        }
+        None
+    }
+
+    pub(super) fn check_delete_expression(&mut self, operand: u32) -> Result<u32, CheckError> {
+        let access = unwrap_parens(self.ast, operand);
+        let pos = self.ast.first_token_start(access);
+        match self.ast.node(access).kind {
+            NODE_PROPERTY_ACCESS_EXPRESSION => {
+                let ty = self.check_property_access_mode(access, AccessMode::Delete, None)?;
+                if operand == access && self.opts.strict_null_checks && self.includes_type(ty, TY_UNDEFINED) {
+                    if let Some(key) = self.flow_key(access) {
+                        self.check_loop_write(key, TY_UNDEFINED, pos)?;
+                        self.record_assignment_flow(key, TY_UNDEFINED);
+                    }
+                }
+            }
+            NODE_ELEMENT_ACCESS_EXPRESSION => {
+                self.check_element_access_mode(access, AccessMode::Delete, None)?;
+            }
+            _ => {
+                self.check_expr(operand)?;
+                // Both standalone modes and all supported projects use strict syntax.
+                if self.ast.node(operand).kind == Kind::Identifier as u16 {
+                    self.error_at(pos, DELETE_IDENTIFIER_IN_STRICT_MODE);
+                }
+                self.error_at(pos, DELETE_NEEDS_PROPERTY);
+            }
+        }
+        Ok(TY_BOOLEAN)
+    }
+
+    pub(super) fn deletes_string_index(&self, base: u32, index: u32, origin: u32) -> bool {
+        let base = self.effective_constraint(base);
+        let string = self.literal_base(base) == TY_STRING || self.boxed_family(base) == Some(BOX_STRING);
+        if !string {
+            return false;
+        }
+        if self.literal_base(index) == TY_NUMBER || matches!(index, TY_ANY | TY_NEVER) {
+            return true;
+        }
+        if origin != NONE && is_string_literal_expression(self.ast.node(origin).kind) {
+            return is_numeric_string_literal(self.node_bytes(origin));
+        }
+        self.string_literal_bytes(index).is_some_and(is_numeric_property_name)
+    }
+
+    pub(super) fn check_delete_property(&mut self, ty: u32, pos: u32, readonly: bool) {
+        if readonly {
+            self.error_at(pos, DELETE_READONLY_PROPERTY);
+            return;
+        }
+        let ty = self.effective_constraint(ty);
+        if self.opts.strict_null_checks
+            && !matches!(ty, TY_ANY | TY_UNKNOWN | TY_NEVER | TY_ERROR)
+            && !self.includes_type(ty, TY_UNDEFINED)
+        {
+            self.error_at(pos, DELETE_NEEDS_OPTIONAL_PROPERTY);
+        }
+    }
+}

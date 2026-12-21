@@ -3714,7 +3714,9 @@ impl<'a> Parser<'a> {
                 let kind = match op_kind {
                     x if x == Kind::TypeOfKeyword as u16 => NODE_TYPEOF_EXPRESSION,
                     x if x == Kind::DeleteKeyword as u16 => {
-                        self.require_type_semantics(op_start, "delete expression");
+                        if self.token == Kind::QuestionDotToken {
+                            return self.set_error(self.token_start(), "optional chaining in a delete target");
+                        }
                         NODE_DELETE_EXPRESSION
                     }
                     x if x == Kind::VoidKeyword as u16 => {
