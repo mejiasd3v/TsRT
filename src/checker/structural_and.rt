@@ -47,7 +47,7 @@ impl<'a> Checker<'a> {
         let left = match left_kind {
             k if k == Kind::TrueKeyword as u16 => TY_TRUE,
             k if k == Kind::FalseKeyword as u16 => TY_FALSE,
-            _ => left,
+            _ => self.resolved_member_union(left),
         };
         let mut object = false;
         let mut string = false;
@@ -66,7 +66,7 @@ impl<'a> Checker<'a> {
             {
                 object = true;
                 truthy = true;
-            } else if arm == TY_STRING && matches!(right, TY_BOOLEAN | TY_NUMBER) {
+            } else if arm == TY_STRING && (matches!(right, TY_BOOLEAN | TY_NUMBER) || self.is_logical_object(right)) {
                 string = true;
                 let origin = self.literal_origin(left_node);
                 if is_string_literal_expression(self.ast.node(origin).kind) {
@@ -117,29 +117,95 @@ impl<'a> Checker<'a> {
         {
             return Err(CheckError { pos: self.ast.first_token_start(right_id), reason: "logical operator literal widening" });
         }
+        let evaluation = if !truthy { Some(false) } else if falsy == 0 && !empty_string { Some(true) } else { None };
         let scratch = self.union_scratch.len();
+        // Loose mode takes the possible falsy values from the widened
+        // right side. If the right type is Match | 1, the result includes 0.
+        if truthy && !self.opts.strict_null_checks {
+            let base = self.compound_base_type(right);
+            if base == right {
+                return Ok(Some(StructuralAnd { ty: right, evaluation }));
+            }
+            let range = self.union_range(base);
+            let (start, end) = range.unwrap_or((0, 1));
+            for i in start..end {
+                let arm = if range.is_some() { self.type_list[i] } else { base };
+                let value = match arm {
+                    TY_BOOLEAN => TY_FALSE,
+                    TY_STRING => self.intern_string_range(pos, pos),
+                    TY_NUMBER => self.intern_number_literal(0.0),
+                    // Keep the enum's identity even for a zero or empty-string member.
+                    _ if self.enum_member_type(arm).is_some_and(|m| self.is_definitely_falsy(m.prop_start)) => arm,
+                    _ => continue,
+                };
+                self.push_union_arm(value);
+            }
+        } else {
+            for ty in [TY_FALSE, TY_UNDEFINED, TY_NULL, TY_WIDENING_UNDEFINED, TY_WIDENING_NULL] {
+                if falsy & (1 << ty) != 0 {
+                    self.push_union_arm(ty);
+                }
+            }
+            if empty_string {
+                let empty = self.intern_string_range(pos, pos);
+                self.push_union_arm(empty);
+            }
+        }
         if truthy {
             self.push_union_arm(right);
         }
-        for ty in [TY_FALSE, TY_UNDEFINED, TY_NULL, TY_WIDENING_UNDEFINED, TY_WIDENING_NULL] {
-            if falsy & (1 << ty) != 0 {
-                self.push_union_arm(ty);
-            }
-        }
-        if empty_string {
-            let empty = self.intern_string_range(pos, pos);
-            self.push_union_arm(empty);
-        }
         let ty = self.finish_union(scratch);
-        let evaluation = if !truthy { Some(false) } else if falsy == 0 && !empty_string { Some(true) } else { None };
         Ok(Some(StructuralAnd { ty, evaluation }))
     }
 
     fn is_logical_object(&self, ty: u32) -> bool {
-        ty >= TY_STRUCT_BASE && matches!(
-            self.struct_types[(ty - TY_STRUCT_BASE) as usize].kind,
-            STRUCT_OBJECT | STRUCT_ARRAY | STRUCT_TUPLE,
-        )
+        if ty < TY_STRUCT_BASE { return false; }
+        let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+        matches!(slot.kind, STRUCT_OBJECT | STRUCT_ARRAY | STRUCT_TUPLE)
+            || slot.kind == STRUCT_GENERIC_INTERFACE_REF
+                && self.bound.symbols[slot.type_sym_id as usize].flags & SYMBOL_INTERFACE != 0
+    }
+
+    pub(super) fn logical_fallback_type(
+        &mut self, left_id: u32, left: u32, right_id: u32, right: u32, contextual: Option<u32>,
+    ) -> Option<u32> {
+        if contextual.is_some() || self.callable_type(right).is_some() {
+            let primary = contextual.unwrap_or_else(|| self.single_callable_context(left, false));
+            if self.callable_type(primary).is_some() {
+                return Some(if self.opts.strict_null_checks && left == primary {
+                    primary
+                } else {
+                    self.join_inferred(primary, right)
+                });
+            }
+        }
+        if !matches!(right, TY_NUMBER | TY_BOOLEAN) {
+            return None;
+        }
+        if right == TY_BOOLEAN {
+            let kind = self.ast.node(unwrap_parens(self.ast, right_id)).kind;
+            if kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16 {
+                return None;
+            }
+            if self.is_struct_array(left) {
+                let token = unwrap_parens(self.ast, left_id);
+                if self.ast.node(token).kind == NODE_ARRAY_LITERAL_EXPRESSION {
+                    self.error_at(self.ast.first_token_start(token), DIAG_ALWAYS_TRUTHY);
+                }
+                return Some(if self.opts.strict_null_checks { left } else { self.union_of(left, right) });
+            }
+        }
+        let (start, end) = self.union_range(left)?;
+        let arms = &self.type_list[start..end];
+        if !arms.contains(&right) {
+            return None;
+        }
+        // In (name && lookup(name)) || defaultValue the empty string
+        // cannot reach the result. A truthy array in a chain survives.
+        if arms.iter().all(|&arm| arm == right || self.is_definitely_falsy(arm)) {
+            return Some(right);
+        }
+        (right == TY_BOOLEAN && arms.iter().all(|&arm| arm == right || self.is_struct_array(arm))).then_some(left)
     }
 
     pub(super) fn remember_structural_and_guard(

@@ -18,3 +18,11 @@ function invert(buffer: any, length: number) {
         buffer[i] = missing;
     }
 }
+
+function replace<T>(values: T[], i: number, entry: T) {
+    while (i > 0) {
+        values[i] = entry;
+        values[i] = "wrong";
+        i--;
+    }
+}

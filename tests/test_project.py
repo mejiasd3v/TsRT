@@ -412,6 +412,46 @@ const flag: number = host.ready && enabled();
         "source.ts(7,11): error TS2322", "source.ts(11,7): error TS2322",
     ]
 
+    put(source, """\
+declare function stamp(): number;
+declare function on(): boolean;
+declare const key: string;
+interface Match { index: number; }
+declare function match(key: string): Match;
+const size: number = key && stamp();
+const ready: boolean = key && on();
+const pattern: Match = key && match(key);
+const measure: number = key && stamp() || stamp();
+const wrong: string = key && stamp();
+declare const data: number[];
+const block: boolean = data || on() || on();
+const wrongArray: number[] = data || on();
+function compare<T>(cmp: (a: T, b: T) => number, eq?: (a: T, b: T) => boolean) {
+    const combined = eq || cmp;
+    const bad: (a: T, b: T) => number = combined;
+}
+declare const guard: string | boolean;
+const guarded: Match = guard && match(key);
+declare const entry: Match | 1;
+const missingZero: Match | 1 = on() && entry;
+const withZero: Match | 1 | 0 = on() && entry;
+enum Choice { None, Some }
+declare const choice: Match | Choice.Some;
+const missingNone: Match | Choice.Some = on() && choice;
+const withNone: Match | Choice = on() && choice;
+""")
+    assert DIAGNOSTIC.findall(check("base.json", 2)) == [
+        "source.ts(6,7): error TS2322", "source.ts(7,7): error TS2322", "source.ts(8,7): error TS2322",
+        "source.ts(10,7): error TS2322", "source.ts(12,7): error TS2322", "source.ts(16,11): error TS2322",
+        "source.ts(19,7): error TS2322", "source.ts(21,7): error TS2322", "source.ts(22,7): error TS2322",
+        "source.ts(25,7): error TS2322", "source.ts(26,7): error TS2322",
+    ]
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == [
+        "source.ts(10,7): error TS2322", "source.ts(12,7): error TS2322",
+        "source.ts(13,7): error TS2322", "source.ts(16,11): error TS2322",
+        "source.ts(21,7): error TS2322", "source.ts(25,7): error TS2322",
+    ]
+
 
 def check_unused_options(compiler, oracles, directory):
     put(directory / "base.json", '{"compilerOptions":{"noLib":true,"strict":true,'

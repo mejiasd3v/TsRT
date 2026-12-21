@@ -14616,10 +14616,10 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos, reason: "assignment target" });
         };
         if want != TY_ERROR && flow.is_none() && self.active_loop() {
-            // A computed write on an any receiver cannot invalidate a
-            // narrowing if neither the receiver nor its properties have one.
-            if element_receiver != TY_ANY || !self.flow_key(node.first_child)
-                .is_some_and(|key| key.property == NONE && !self.has_active_flow(key.symbol))
+            // An indexed write on an array or any receiver cannot invalidate
+            // a narrowing if neither the receiver nor its properties have one.
+            if (element_receiver != TY_ANY && !self.is_struct_array(element_receiver))
+                || !self.flow_key(node.first_child).is_some_and(|key| key.property == NONE && !self.has_active_flow(key.symbol))
             {
                 return Err(CheckError { pos, reason: "untracked assignment target in a loop" });
             }
@@ -15287,8 +15287,10 @@ impl<'a> Checker<'a> {
                 }
                 return Ok(TY_BOOLEAN);
             }
-            if let Some(primary) = fallback {
-                return Ok(if left == primary { primary } else { self.join_inferred(primary, right) });
+            if or {
+                if let Some(ty) = self.logical_fallback_type(left_id, left, right_id, right, fallback) {
+                    return Ok(ty);
+                }
             }
             if let Some(result) = structural_and {
                 return Ok(result.ty);
@@ -16853,7 +16855,9 @@ impl<'a> Checker<'a> {
             let entry = frame.entry;
             let entry_pos = frame.entry_pos;
             let before = self.guard_value_type_before(key, entry_pos, entry);
-            if before != Some(assigned) {
+            // The entry type has already expanded deferred member aliases.
+            // Compare the same representation on the back edge.
+            if before != Some(assigned) && before != Some(self.resolved_member_union(assigned)) {
                 return Err(CheckError { pos, reason: "loop assignment changes entry flow type" });
             }
             if key.property == NONE && self.has_property_flow {
