@@ -96,3 +96,46 @@ done
 ```
 
 Each report contains the per-file hashes, the eligibility report hash, the derived checksums, and each trial's order, wall time, CPU time and RSS. Compute the interquartile interval over measured rounds with inclusive quartiles. The observed head of the official project run after the subsequent signature release is the explicit receiver parameter at `lib.es5.d.ts:278:11`. That run is still ineligible for project timing.
+
+## Parser token advancement follow-up
+
+
+The one-line parser change on `842f4e212eed4c1b0e5dc0d62284301658a8efbc` outlines `Parser::next_token`, sharing the scanner and parser-state updates across production parser call sites. It keeps `Scanner::scan` inline. Both executables use Rattle Stage5 `3237c1496bb7566637d2bacf51c67d8c984d4e56`, with `--unproved -O3 --whole-program --no-fallback --notes`.
+
+The measured wall times include parse and complete AST traversal. The paired change compares the candidate with the unmodified Stage5 executable within each trial. The wall brackets show inclusive interquartile intervals. RSS is in KiB.
+
+| Input group | Parses per file | Baseline wall ms | Candidate wall ms | TSRS wall ms | Paired candidate change | Baseline / candidate peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler | 16 | 466.765 [466.211–467.535] | 430.120 [429.777–430.589] | 922.940 [917.865–924.757] | -7.9% | 5208 / 4984 |
+| Compiler-Unions | 16 | 425.831 [425.396–426.224] | 393.584 [392.106–394.181] | 838.066 [836.462–838.800] | -7.7% | 4984 / 4760 |
+| Libraries | 16 | 20.240 [20.162–20.310] | 19.221 [19.125–19.302] | 51.369 [51.346–51.473] | -5.1% | 1240 / 952 |
+| Compiler | 1 | 58.086 [57.736–58.546] | 54.980 [54.566–55.355] | 127.102 [126.173–127.498] | -5.5% | 5208 / 4984 |
+| Compiler-Unions | 1 | 52.481 [52.334–52.630] | 49.817 [49.611–49.975] | 113.795 [113.577–113.984] | -5.3% | 4984 / 4760 |
+| Libraries | 1 | 7.964 [7.900–8.022] | 7.762 [7.693–7.809] | 22.809 [22.621–22.979] | -2.5% | 1240 / 952 |
+
+
+On this base the standalone full library scanner paired wall ratio was 0.995. The current stock synthetic small file's one-scan ratio was 1.030 with an interquartile interval of 0.955–1.045. The observed one-scan difference falls inside trial variation. The repeated small, comment-heavy, and identifier-heavy controls had ratios of 0.992, 0.997, and 0.999. The full library, comment-heavy, and identifier-heavy scanner controls each used 32 KiB more median peak RSS. The original source groups and separate libraries each used less peak RSS in the parser comparison.
+
+The measured executables have SHA-256 `67b3a7cb45ed033fc2b4da7b63431cd2e533dd7c7d076d2087ab4cd436ce4a0b` (baseline), `30e7329874863ba12f5d5cd7a42d95ba88f340ebcdd1ac6cfe1692cd4dd951f0` (candidate), and `cf6117ba23709b4ba993c24ecff86d60e6297d796c2d84f5d3b01535b0fb01b5` (pinned TSRS parser adapter).
+
+The checked TSRS reference comes from `9551cbe0ec390411cd563b46068ea008ab336dfb`. This study reuses the 40 original Compiler sources, 35 original Compiler-Unions sources, and the 13 original ES2015 library inputs as a separate group. It verifies all source SHA-256 values, complete reported ASTs, and repeated node counts and traversal checksums against the pinned TSRS adapter. Each child measures file input, fresh parsing, complete AST traversal, and exit. It includes no checker timing.
+
+The paired test uses z440 CPU 11 on the same socket as the earlier study, with CPU 25 as the SMT sibling. The first proposed pair showed contention. Preflight observations selected CPU 11/25 before evaluating the candidate. Each group uses two accepted warmups and 12 accepted rotated trials. The raw timing run retains every attempt and excludes rounds that exceed two busy ticks on CPU 25 or three unaccounted busy ticks on CPU 11. It measures child wall, CPU time, and peak RSS with wait4. Wall is the sum of child times, and RSS is the largest child peak in each group.
+
+The first candidate outlined `Scanner::scan`. It reduced parse and traversal time but made standalone scanning 18.3% slower for the 13 libraries on `10f5e81`. The same pair slowed every run of the existing small, comment-heavy, and identifier-heavy synthetic controls. The parser-only candidate preserves the scanner's inline behavior. On `10f5e81` it reduced the two project source groups' parse and traversal times by 8.2% and 8.1% at 16 parses per file. The complete library scanner run differed by 0.1% in paired median wall time. Full compiler controls on two unchanged synthetic members workloads also retained exact diagnostics, type rows, and JavaScript.
+
+Direct TSRS scanner comparisons use exact token rows as an untimed control. The original source groups need parser-driven context rescans, while TSRS computes additional JSDoc flags on the libraries. The scanner performance checks compare the two TsRT builds on the complete unmodified library group and the established synthetic controls. The official project checks still reach the explicit `intrinsic type` limit in `lib.es5.d.ts:1657:36` on this base. The parser and scanner results are supplemental phase measurements.
+
+Use the original eligibility command above to save a report for the baseline archive. To reproduce the matched parser phase with the standard runner, build separate optimized Stage5 executables from the recorded revision with and without the parser-only annotation change. Use the same Rattle compiler and library sources for both archives. The runner's third executable slot is called `host`. In this comparison that slot points to the baseline Stage5 executable.
+
+```sh
+for count in 16 1; do
+    flock "$out/cpu11.lock" taskset -c 11 python3 bench/tsrs_public_parser.py \
+        --cpu 11 --eligibility "$out/eligibility/run.json" \
+        --rattle "$candidate/build/rts-o3" --host "$baseline/build/rts-o3" \
+        --tsrs "$repo/build/tsrs-parse" --warmups 2 --trials 12 \
+        --repeats "$count" --out "$out/parser-boundary-repeats-${count}.json"
+done
+```
+
+The report exposes complete input manifests, executable hashes, trial order, raw child wall times, CPU time, RSS, and sibling busy ticks. Check the idle pair before each batch and keep comparison results from different commits and CPU pairs in separate reports.
