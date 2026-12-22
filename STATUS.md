@@ -32,6 +32,10 @@ String guards can produce an object, boolean or number. With `strictNullChecks` 
 
 In `entries && entries.length && pos > 0`, a zero length short-circuits the comparison. With strict null checks, TsRT keeps `0` in the result alongside `boolean` and any missing receiver. With null checks off, the result for this example is `boolean`. This support covers comparisons after numeric member access or arithmetic, including bitmasks. Conditional assignments inside the comparison remain limited. Saving the result in a variable can lose narrowing of the receiver or the boolean result. Conditional expressions can widen literal branches. These gaps can cause extra TS18048 or TS2322 diagnostics.
 
+In `flags & mask || (node.kind === Kind.Name && node.active)`, a nonzero mask contributes `number` and a failed comparison contributes `false`. An enum tag can select the union arm before the checker reads `node.active`. With strict null checks, an optional boolean on that arm also contributes `undefined`. Some optional members still require a numeric literal or an enum member in the comparison.
+
+Tests that mix numbers and booleans or assign inside a comparison can produce extra diagnostics. A write can discard narrowing for sibling properties. In `"text" in source && pos === 1 && value`, a plain boolean variable `value` can stay `boolean` on the true branch and cause an extra TS2322.
+
 A boolean call can guard a numeric expression such as `isBits(input) && (input.mask & 8)`. The predicate narrows the right operand. With strict null checks the result can include `false`. Numeric literal widening and general mutable boolean guards remain limited. In `isBits((box as Box).value)` the type assertion prevents the predicate from narrowing `box.value`.
 
 A predicate can narrow a two-property path such as `node.parent.parent`. Dot access and constant string keys refer to the same property. Replacing the root or intermediate object clears the old narrowing. A `for…of` or `for…in` assignment to an existing target accounts for an empty input.

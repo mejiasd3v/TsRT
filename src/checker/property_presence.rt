@@ -173,19 +173,33 @@ impl<'a> Checker<'a> {
         )
     }
 
-    pub(super) fn preserve_in_condition_guard(
-        &mut self, id: u32, left: u32, right: u32, left_guard: Option<Guard>, and: bool, checkpoint: usize,
+    pub(super) fn preserve_logical_guard(
+        &mut self, id: u32, left: u32, right: u32, right_ty: u32, left_guard: Option<Guard>, and: bool, checkpoint: usize,
     ) -> Result<(), CheckError> {
-        if !self.is_in_condition(left) && !self.is_in_condition(right) {
+        let member = and && (right_ty == TY_BOOLEAN || self.optional_boolean(right_ty))
+            && self.member_guard_value(left, right).is_some();
+        if !member && !self.is_in_condition(left) && !self.is_in_condition(right)
+            && (and || !self.mask_with_boolean_fallback(left, right))
+        {
             return Ok(());
         }
-        let right_guard = self.condition_guard(right)?;
-        let assigned = |guard: Guard| {
-            self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment && fact.key.symbol == guard.key.symbol)
-        };
-        let left_guard = left_guard.filter(|&guard| !assigned(guard));
-        let right_guard = right_guard.filter(|&guard| !assigned(guard));
+        let right_pos = self.ast.first_token_start(right);
+        let right_guard = self.condition_guard(right)?.or_else(|| {
+            if right_ty != TY_BOOLEAN { return None; }
+            // Plain variables use their existing capture and assignment flow.
+            let key = self.flow_key(right).filter(|key| key.property != NONE)?;
+            // Without strict null checks a falsy boolean can also be nullish.
+            let no = if self.opts.strict_null_checks { TY_FALSE } else { TY_BOOLEAN };
+            Some(Guard::new(key, TY_TRUE, no, false))
+        });
+        // A write invalidates facts for its target, including the target's
+        // properties. Facts for other symbols still hold on this edge.
+        let assigned: Vec<u32> = self.flow_facts[checkpoint..].iter()
+            .filter(|fact| fact.assignment).map(|fact| fact.key.symbol).collect();
+        let left_guard = left_guard.filter(|guard| !assigned.contains(&guard.key.symbol));
+        let right_guard = right_guard.filter(|guard| !assigned.contains(&guard.key.symbol));
         let pos = self.ast.first_token_start(id);
+        let mut combined = None;
         if let (Some(left), Some(right)) = (left_guard, right_guard) {
             if self.same_flow_key(left.key, right.key) {
                 let (when_true, when_false) = if and {
@@ -193,14 +207,12 @@ impl<'a> Checker<'a> {
                 } else {
                     (self.union_of(left.when_true, right.when_true), right.when_false)
                 };
-                self.store_condition_guard(id, Ok(Guard { when_true, when_false, ..left }));
-                return Ok(());
+                combined = Some(Guard { when_true, when_false, ..left });
             }
         }
         let left_fact = left_guard.and_then(|guard| {
             self.guard_value_type_before(guard.key, pos, checkpoint).map(|incoming| (guard, incoming))
         });
-        let right_pos = self.ast.first_token_start(right);
         let right_fact = right_guard.and_then(|guard| {
             self.guard_value_type(guard.key, right_pos)
                 .filter(|&incoming| if and { guard.when_true != incoming } else { guard.when_false != incoming })?;
@@ -209,13 +221,25 @@ impl<'a> Checker<'a> {
         let left_fact = left_fact.filter(|&(guard, incoming)| {
             if and { guard.when_true != incoming } else { guard.when_false != incoming }
         });
-        if left_fact.is_some() && right_fact.is_some() {
-            return Err(CheckError { pos, reason: "property presence condition with different flow targets" });
-        }
-        if let Some((guard, incoming)) = left_fact.or(right_fact) {
+        let Some(mut guard) = combined.or_else(|| {
+            let (guard, incoming) = left_fact.or(right_fact)?;
             let (when_true, when_false) = if and { (guard.when_true, incoming) } else { (incoming, guard.when_false) };
-            self.store_condition_guard(id, Ok(Guard { when_true, when_false, ..guard }));
+            Some(Guard { when_true, when_false, ..guard })
+        }) else { return Ok(()); };
+        // Only a true && or a false || proves both operands. The left
+        // operand's facts are still live from checking the right operand.
+        guard.members = NONE;
+        guard.members_on_true = and;
+        let end = self.flow_facts.len();
+        self.apply_guard(right_guard, and);
+        for fact in &self.flow_facts[checkpoint..] {
+            if !self.same_flow_key(fact.key, guard.key) && !assigned.contains(&fact.key.symbol) {
+                self.guard_members.push(FlowFact { previous: guard.members, ..*fact });
+                guard.members = (self.guard_members.len() - 1) as u32;
+            }
         }
+        self.rewind_flow(end);
+        self.store_condition_guard(id, Ok(guard));
         Ok(())
     }
 }

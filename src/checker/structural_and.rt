@@ -39,13 +39,43 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn is_comparison(&self, id: u32) -> bool {
+    fn binary_operator(&self, id: u32) -> Option<&parser::Node> {
         let expr = self.ast.node(unwrap_parens(self.ast, id));
         if expr.kind != NODE_BINARY_EXPRESSION {
+            return None;
+        }
+        Some(self.ast.node(self.ast.node(expr.first_child).next_sibling))
+    }
+
+    fn is_comparison(&self, id: u32) -> bool {
+        self.binary_operator(id).is_some_and(|op| matches!(op_category(op.kind), 1 | 2))
+    }
+
+    pub(super) fn mask_with_boolean_fallback(&self, left: u32, right: u32) -> bool {
+        if !self.binary_operator(left).is_some_and(|op| op_category(op.kind) == 5) {
             return false;
         }
-        let op = self.ast.node(expr.first_child).next_sibling;
-        matches!(op_category(self.ast.node(op).kind), 1 | 2)
+        let Some(op) = self.binary_operator(right) else { return false; };
+        // Other boolean expressions can hide an untracked literal.
+        matches!(op_category(op.kind), 1 | 2) || op.kind == Kind::AmpersandAmpersandToken as u16
+            && self.member_guard_value(self.ast.node(unwrap_parens(self.ast, right)).first_child, op.next_sibling).is_some()
+    }
+
+    pub(super) fn optional_boolean(&self, ty: u32) -> bool {
+        self.union_range(ty).is_some_and(|(start, end)| {
+            end - start == 2 && self.type_list[start] == TY_BOOLEAN && self.type_list[start + 1] == TY_UNDEFINED
+        })
+    }
+
+    // For (test op value) && obj.member, expose the value used by the comparison.
+    pub(super) fn member_guard_value(&self, left: u32, right: u32) -> Option<u32> {
+        let op = self.binary_operator(left)?;
+        if !matches!(op_category(op.kind), 1 | 2) {
+            return None;
+        }
+        let access = self.ast.node(unwrap_parens(self.ast, right));
+        matches!(access.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
+            .then_some(op.next_sibling)
     }
 
     // Assignments and conditionals can widen a known literal to number.
@@ -76,6 +106,22 @@ impl<'a> Checker<'a> {
             k if k == Kind::FalseKeyword as u16 => TY_FALSE,
             _ => self.resolved_member_union(left),
         };
+        // A failed comparison yields false. A successful one yields
+        // the member, which can still be false or absent.
+        if left == TY_BOOLEAN && right != TY_BOOLEAN {
+            if let Some(value) = self.member_guard_value(left_node, right_id) {
+                if matches!(right, TY_TRUE | TY_FALSE) {
+                    return Ok(Some(StructuralAnd { ty: self.union_of(TY_FALSE, right), evaluation: None }));
+                }
+                // Equality to an arbitrary value can remove undefined.
+                let value = self.ast.node(unwrap_parens(self.ast, value));
+                if self.optional_boolean(right) && (value.kind == Kind::NumericLiteral as u16
+                    || value.kind == NODE_PROPERTY_ACCESS_EXPRESSION && self.enum_receiver(value.first_child).is_some())
+                {
+                    return Ok(Some(StructuralAnd { ty: right, evaluation: None }));
+                }
+            }
+        }
         let mut object = false;
         let mut string = false;
         let mut empty_string = false;
@@ -253,6 +299,10 @@ impl<'a> Checker<'a> {
                 });
             }
         }
+        if left == TY_NUMBER && (matches!(right, TY_BOOLEAN | TY_FALSE) || self.optional_boolean(right))
+            && self.mask_with_boolean_fallback(left_id, right_id) {
+            return Some(self.union_of(left, right));
+        }
         let primary = self.method_without_optional(left);
         let alternative = self.method_without_optional(right);
         if (self.is_logical_object(primary) || primary == TY_EMPTY_ARRAY)
@@ -379,6 +429,15 @@ impl<'a> Checker<'a> {
         let Some(incoming) = self.guard_value_type_before(selected.key, self.ast.first_token_start(id), checkpoint) else {
             return Ok(());
         };
+        if left.is_some() && matches!(selected.when_true, TY_TRUE | TY_FALSE)
+            && self.flow_key(right).is_some_and(|key| self.same_flow_key(key, selected.key))
+        {
+            // The member is tested again in the condition it just selected.
+            let yes = if selected.when_true == TY_FALSE { TY_NEVER } else { TY_TRUE };
+            let no = if self.opts.strict_null_checks && yes == TY_TRUE { selected.when_false } else { incoming };
+            self.store_condition_guard(id, Ok(Guard { when_true: yes, when_false: no, ..selected }));
+            return Ok(());
+        }
         let no = if evaluation == Some(true) && left.is_none() { selected.when_false } else { incoming };
         self.store_condition_guard(id, Ok(Guard { when_false: no, ..selected }));
         Ok(())

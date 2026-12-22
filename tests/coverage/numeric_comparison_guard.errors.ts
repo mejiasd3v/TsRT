@@ -9,3 +9,88 @@ if (entries && entries.length && entries[0].pos !== pos) {
     const first: number = entries[0].pos;
     const wrong: string = entries[0].pos;
 }
+
+declare enum Flags { None, Private, Public }
+declare enum Kind { Name, Value }
+interface NodeInfo { flags: Flags; kind: Kind; }
+interface Named extends NodeInfo { active?: boolean; }
+function effectiveFlags(node: NodeInfo, modifiers: Flags[]) {
+    let flags = Flags.None;
+    for (const modifier of modifiers) flags |= modifier;
+    const enabled = node.flags & Flags.Private || (node.kind === Kind.Name && (<Named>node).active);
+    const missingFallback: number = enabled;
+    const missingMask: boolean | undefined = enabled;
+    if (enabled) flags |= Flags.Public;
+    return flags;
+}
+declare const item: { active: boolean; flags: number };
+let stored: number | boolean;
+stored = item.flags & 8 || (item.active === false && item.active);
+const alsoFalse: number | false = stored;
+const incomplete: number = stored;
+if (item.flags ^ 2 || (item.active === true && item.active)) {
+    const maybe: true = item.active;
+} else {
+    const off: false = item.active;
+}
+
+declare const info: Named;
+if (info.flags & Flags.Public || (info.active === true && info.active)) {
+    const maybeActive: true = info.active;
+} else {
+    const inactive: false | undefined = info.active;
+    const definitelyFalse: false = info.active;
+}
+
+const compared = item.flags & 4 || (true != item.active && item.active);
+const alwaysMaskOrFalse: number | false = compared;
+const neverMaskOrTrue: number | true = compared;
+
+interface NameInfo { kind: Kind.Name; active: boolean; data: string; }
+interface ValueInfo { kind: Kind.Value; active?: boolean; data: number; }
+declare const entry: NameInfo | ValueInfo;
+const masked: number | boolean = item.flags & 1 || (entry.kind === Kind.Name && entry.active);
+if (entry["kind"] === Kind.Value && entry.active) {
+    const data: number = entry.data;
+    const wrong: string = entry.data;
+}
+declare function take(value: boolean): void;
+if (pos === 1 && info.active) {
+    take(info.active);
+    const selected: true = info.active;
+}
+if (item.flags & 1 || (info.active !== undefined && info.active)) {
+    const maybe: true = info.active;
+} else {
+    const absentOrOff: false | undefined = info.active;
+}
+function genericFlag<T extends boolean>(source: T | false) {
+    let result: boolean | undefined;
+    result = source;
+    const wrong: false = result;
+}
+
+if (pos === 1 && item.active && item.flags === 2) {
+    const first: 1 = pos;
+    const on: true = item.active;
+    const last: 2 = item.flags;
+    const wrong: false = item.active;
+}
+declare const source: { text: string } | { count: number };
+if ("text" in source && entry.kind === Kind.Value) {
+    const label: string = source.text;
+    const data: number = entry.data;
+    const wrong: string = entry.data;
+}
+let count = 0;
+if ("text" in source && pos === 1 && item.active && (count = 1) > 0) {
+    const first: 1 = pos;
+    const on: true = item.active;
+    const wrong: false = item.active;
+}
+declare function run(callback: () => void): void;
+function captureFlag(value: boolean) {
+    if ("text" in source && value) {
+        run(() => take(value));
+    }
+}

@@ -2553,24 +2553,30 @@ impl<'a> Checker<'a> {
         let value = unwrap_parens(self.ast, value);
         let kind = self.ast.node(value).kind;
         let typeof_test = left.kind == NODE_TYPEOF_EXPRESSION;
-        if self.bound.has_enums && !loose && left.kind == Kind::Identifier as u16 && kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+        let mut literal = literal;
+        if self.bound.has_enums && !typeof_test && kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             let receiver = self.ast.node(value).first_child;
             let symbol = self.enum_receiver(receiver)?;
             let key = self.flow_key(expr)?;
-            let declared = self.sym_types[key.symbol as usize];
-            // Refine an existing member or loop assignment. Starting new
-            // flow for unconstrained parameters changes closure and loop entry.
-            if self.flow_fact_index(key, 0) != NONE
-                && self.type_sym_types[symbol as usize] == declared && self.numeric_enum(declared)
-            {
-                let name = self.node_bytes(self.ast.node(receiver).next_sibling);
-                let member = self.bound.lookup_export(self.bytes, symbol, name)?;
-                let target = self.type_sym_types[member as usize];
-                self.enum_member_type(target)?;
+            let name = self.node_bytes(self.ast.node(receiver).next_sibling);
+            let member = self.bound.lookup_export(self.bytes, symbol, name)?;
+            let target = self.type_sym_types[member as usize];
+            self.enum_member_type(target)?;
+            if key.property == NONE {
+                // Refine an existing member or loop assignment. Starting new
+                // flow for unconstrained parameters changes closure and loop entry.
+                if loose || left.kind != Kind::Identifier as u16 || self.flow_fact_index(key, 0) == NONE {
+                    return None;
+                }
+                let declared = self.sym_types[key.symbol as usize];
+                if self.type_sym_types[symbol as usize] != declared || !self.numeric_enum(declared) {
+                    return None;
+                }
                 let ty = self.variable_flow_value(key.symbol, declared, left.data).ok()?;
                 let (yes, no) = self.partition_guard(ty, target, false, false);
                 return Some(Ok(Guard::new(key, yes, no, false)));
             }
+            literal = Some(target);
         }
         let target = if typeof_test && is_string_literal_expression(kind) {
             match self.literal_text(value).ok()?.as_ref() {
@@ -2594,14 +2600,24 @@ impl<'a> Checker<'a> {
             && self.flow_key(value).is_none()
         {
             TY_UNDEFINED
-        } else if !loose && !typeof_test &&
-            (literal.is_some() || is_string_literal_expression(kind) || kind == Kind::NumericLiteral as u16
-                || kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16)
+        } else if !typeof_test && (kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
+            || kind == Kind::NumericLiteral as u16 || literal.is_some() || !loose && is_string_literal_expression(kind))
         {
             let key = self.flow_key(expr)?;
+            // Only use enum tags and loose numeric tests to select union arms.
+            let tag_only = kind == NODE_PROPERTY_ACCESS_EXPRESSION || loose && kind == Kind::NumericLiteral as u16;
+            if tag_only && key.property == NONE {
+                return None;
+            }
             let pos = self.ast.first_token_start(expr);
             let ty = self.guard_value_type(key, pos)?;
             let value_ty = if let Some(ty) = literal { ty } else { self.intern_literal(value).ok()? };
+            // Do not assume == and != are strict when coercion is possible.
+            if loose && !(self.optional_boolean(ty) && self.literal_base(value_ty) == TY_BOOLEAN)
+                && self.operator_family(ty) != self.operator_family(value_ty)
+            {
+                return None;
+            }
             if key.property != NONE {
                 let access = self.ast.node(unwrap_non_null(self.ast, expr));
                 let receiver = self.ast.node(unwrap_parens(self.ast, access.first_child));
@@ -2609,14 +2625,14 @@ impl<'a> Checker<'a> {
                 let base = FlowKey::root(key.symbol);
                 let root_ty = self.guard_value_type(base, pos)?;
                 if let Some((start, end)) = self.union_range(root_ty) {
-                    let name = self.node_bytes(key.property);
-                    let hash = hash_bytes(name);
+                    let name = self.flow_property_name(key.property);
+                    let hash = hash_bytes(&name);
                     let scratch = self.union_scratch.len();
                     let mut i = start;
                     while i < end {
                         let arm = self.type_list[i];
                         if asserts_receiver && is_nullish(arm)
-                            || self.lookup_prop_on_type(arm, name, hash).is_some_and(|(prop, _)| {
+                            || self.lookup_prop_on_type(arm, &name, hash).is_some_and(|(prop, _)| {
                                 self.types_overlap(prop, value_ty)
                             })
                         {
@@ -2628,7 +2644,7 @@ impl<'a> Checker<'a> {
                     let mut i = start;
                     while i < end {
                         let arm = self.type_list[i];
-                        if self.lookup_prop_on_type(arm, name, hash).map(|p| p.0) != Some(value_ty) {
+                        if self.lookup_prop_on_type(arm, &name, hash).map(|p| p.0) != Some(value_ty) {
                             self.push_union_arm(arm);
                         }
                         i += 1;
@@ -2639,12 +2655,18 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            if tag_only {
+                return None;
+            }
             let (mut yes, mut no) = self.partition_guard(ty, value_ty, false, false);
             let base = self.literal_base(value_ty);
             if self.includes_type(ty, base) {
                 yes = value_ty;
                 no = if ty == TY_BOOLEAN {
                     if value_ty == TY_TRUE { TY_FALSE } else { TY_TRUE }
+                } else if self.optional_boolean(ty) {
+                    let other = if value_ty == TY_TRUE { TY_FALSE } else { TY_TRUE };
+                    self.union_of(other, TY_UNDEFINED)
                 } else {
                     ty
                 };
@@ -15716,7 +15738,7 @@ impl<'a> Checker<'a> {
                 }
             }
             if (and || or) && self.condition_guards.get(id as usize).is_none_or(|guard| guard.is_none()) {
-                self.preserve_in_condition_guard(id, left_id, right_id, left_guard, and, flow_checkpoint)?;
+                self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint)?;
             }
             let structural_and = if and {
                 self.check_structural_and(left_id, left, right_id, right, flow_checkpoint)?
@@ -16645,6 +16667,13 @@ impl<'a> Checker<'a> {
             let mut i = start;
             while i < end {
                 let arm = self.type_list[i];
+                // Union construction merges true | false into boolean. If only
+                // one literal remains in the source, retain it on assignment.
+                let arm = if arm == TY_BOOLEAN && self.union_range(got).is_some() {
+                    if self.includes_type(got, TY_FALSE) && !self.types_overlap(got, TY_TRUE) { TY_FALSE }
+                    else if self.includes_type(got, TY_TRUE) && !self.types_overlap(got, TY_FALSE) { TY_TRUE }
+                    else { arm }
+                } else { arm };
                 if self.types_overlap(arm, got) {
                     self.push_union_arm(arm);
                 }
