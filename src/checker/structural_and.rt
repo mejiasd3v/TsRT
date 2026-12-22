@@ -338,6 +338,28 @@ impl<'a> Checker<'a> {
             || self.count_missing_props(target, source, true) == 0
     }
 
+    // A comparison can supply the fallback for an object token. Exclude
+    // empty shapes and boxed booleans, which can overlap the fallback.
+    fn comparison_operand(&mut self, ty: u32) -> bool {
+        self.is_struct_object(ty) && !self.is_assignable(ty, TY_TRUE)
+            && !self.is_assignable_to_boxed(BOX_BOOLEAN, ty)
+    }
+
+    fn independent_comparison(&self, left: u32, right: u32) -> bool {
+        if !self.is_comparison(right) { return false; }
+        // Re-reading the object in a fallback needs its falsy flow type.
+        let mut head = unwrap_parens(self.ast, left);
+        while let Some(op) = self.binary_operator(head) {
+            if op.kind != Kind::BarBarToken as u16 || !self.is_comparison(op.next_sibling) {
+                return false;
+            }
+            head = unwrap_parens(self.ast, self.ast.node(head).first_child);
+        }
+        self.reference_key(head).is_some_and(|key| {
+            !self.references_symbol(right, self.current_scope, key.symbol, None)
+        })
+    }
+
     pub(super) fn logical_fallback_type(
         &mut self, left_id: u32, left: u32, right_id: u32, right: u32, contextual: Option<u32>, context: u32,
     ) -> Option<u32> {
@@ -443,6 +465,9 @@ impl<'a> Checker<'a> {
                 }
                 return Some(if self.opts.strict_null_checks { left } else { self.union_of(left, right) });
             }
+            if self.comparison_operand(primary) && self.independent_comparison(left_id, right_id) {
+                return Some(if self.opts.strict_null_checks && left == primary { primary } else { self.union_of(primary, right) });
+            }
         }
         let (start, end) = self.union_range(left)?;
         let arms = &self.type_list[start..end];
@@ -454,7 +479,18 @@ impl<'a> Checker<'a> {
         if arms.iter().all(|&arm| arm == right || self.is_definitely_falsy(arm)) {
             return Some(right);
         }
-        (right == TY_BOOLEAN && arms.iter().all(|&arm| arm == right || self.is_struct_array(arm))).then_some(left)
+        if right != TY_BOOLEAN { return None; }
+        if arms.iter().all(|&arm| arm == right || self.is_struct_array(arm)) {
+            return Some(left);
+        }
+        if !self.independent_comparison(left_id, right_id) { return None; }
+        for i in start..end {
+            let arm = self.type_list[i];
+            if arm != right && !self.comparison_operand(arm) {
+                return None;
+            }
+        }
+        Some(left)
     }
 
     pub(super) fn remember_structural_and_guard(

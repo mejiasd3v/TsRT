@@ -24,3 +24,10 @@ const ok: number = selected.pos;
 const badPos: string = selected.pos;
 const missing = selected.count;
 const alsoMissing = selected.docs;
+
+declare const star: Token<"star"> | undefined;
+const nextToken = star || entry.id === 0 || entry.id === 1;
+const tokenOrFlag: Token<"star"> | boolean = nextToken;
+const tokenOnly: Token<"star"> = nextToken;
+const flagOnly: boolean = nextToken;
+const definite: Entry = entry || selected.pos === 1;
