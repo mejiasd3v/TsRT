@@ -36,3 +36,22 @@ function choose(x: number | boolean | string, flag: boolean) {
     const ok: number | string = x;
     const bad: string = x;
 }
+
+type PathPart = PathLeaf | PathBranch;
+interface PathLeaf { kind: "leaf"; text: string; }
+interface PathBranch { kind: "branch"; left: PathPart; right: PathLeaf; }
+declare function isLeaf(node: PathPart): node is PathLeaf;
+function comparePaths(a: PathPart, b: PathPart): boolean {
+    while (!isLeaf(a) || !isLeaf(b)) {
+        if (!isLeaf(a) && !isLeaf(b) && a.right.text === b.right.text) {
+            const wrong: PathLeaf = b;
+            a = a.left;
+            b = b.left;
+        }
+        else {
+            return false;
+        }
+    }
+    const late: PathBranch = a;
+    return a.text === b.text;
+}

@@ -2950,12 +2950,29 @@ impl<'a> Checker<'a> {
         &mut self, id: u32, left: Option<Guard>, right: Option<Guard>, and: bool, checkpoint: usize,
     ) -> Result<Guard, CheckError> {
         let pos = self.ast.first_token_start(id);
-        let member = right.filter(|g| left.is_some_and(|l| l.key.property == NONE && self.is_flow_prefix(l.key, g.key)));
-        let guard = left.filter(|g| g.predicate || member.is_some()).or(right).unwrap();
-        if member.is_none() && right.is_some_and(|g| g.predicate && !self.same_flow_key(g.key, guard.key)) {
+        // Keep the second fact on the edge that requires both operands.
+        // It can narrow a member of the first argument or another variable.
+        let secondary = match (left, right) {
+            (Some(l), Some(r)) if l.key.property == NONE && self.is_flow_prefix(l.key, r.key) => Some(r),
+            (Some(l), Some(r)) if l.predicate && r.predicate && l.key.property == NONE && r.key.property == NONE
+                && l.key.symbol != r.key.symbol && l.members == NONE && r.members == NONE => Some(r),
+            _ => None,
+        };
+        let guard = left.filter(|g| g.predicate || secondary.is_some()).or(right).unwrap();
+        if secondary.is_none() && right.is_some_and(|g| g.predicate && !self.same_flow_key(g.key, guard.key)) {
             return Err(CheckError { pos, reason: "compound condition has predicates for different arguments" });
         }
-        if self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment && fact.key.symbol == guard.key.symbol) {
+        // A later operand can also write the second argument of an earlier pair.
+        let assigned = |key: FlowKey| self.flow_facts[checkpoint..].iter()
+            .any(|fact| fact.assignment && fact.key.symbol == key.symbol);
+        let mut changed = assigned(guard.key) || secondary.is_some_and(|g| assigned(g.key));
+        let mut extra = guard.members_for(and);
+        while !changed && extra != NONE {
+            let fact = self.guard_members[extra as usize];
+            changed = fact.key.symbol != guard.key.symbol && assigned(fact.key);
+            extra = fact.previous;
+        }
+        if changed {
             return Err(CheckError { pos, reason: "assignment to predicate argument in compound condition" });
         }
         // Only a guard on the root can carry extra property facts.
@@ -2988,11 +3005,11 @@ impl<'a> Checker<'a> {
             None => (incoming, left.when_false),
         };
         // Only a true && or a false || guarantees that both operands were
-        // evaluated. Retain the checked property type on that edge.
+        // evaluated. Retain the second refinement on that edge.
         let mut members = left.members_for(and);
-        if let Some(property) = member {
-            let ty = if and { property.when_true } else { property.when_false };
-            self.guard_members.push(FlowFact { key: property.key, ty, previous: members, assignment: false, loop_exit: false });
+        if let Some(other) = secondary {
+            let ty = if and { other.when_true } else { other.when_false };
+            self.guard_members.push(FlowFact { key: other.key, ty, previous: members, assignment: false, loop_exit: false });
             members = (self.guard_members.len() - 1) as u32;
         } else if let Some(other) = right.filter(|g| g.members_for(and) != NONE) {
             if members != NONE {

@@ -16,3 +16,7 @@ function publicPatterns(x: any, node: Picked | number): void {
     let three: string[] = values.filter<string>(declaredString);
     if (isPicked(node)) { let name: string = node.name; } else { let z: number = node; }
 }
+
+declare function text(x: unknown): x is string;
+declare const x: unknown, y: unknown;
+if (text(x) && text(y)) { const s: string = y; }

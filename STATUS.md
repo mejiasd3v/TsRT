@@ -48,7 +48,9 @@ A boolean call can guard a numeric expression such as `isBits(input) && (input.m
 
 A predicate can narrow a two-property path such as `node.parent.parent`. Dot access and constant string keys refer to the same property. Replacing the root or intermediate object clears the old narrowing. A `for…of` or `for…in` assignment to an existing target accounts for an empty input.
 
-In `isNamed(node) && isIdentifier(node.name)`, both checks hold on the true branch. TsRT also keeps both facts after an early return on `!isNamed(node) || !isIdentifier(node.name)`. After a `for` or `while` loop, it combines the facts from reachable breaks and the condition exit. Comparing the whole logical expression to `true` or appending `&& false` does not narrow the object. Predicates on unrelated arguments, simultaneous narrowing of an intermediate property and its child, and non-null assertions on nested predicate receivers remain unsupported.
+In `isNamed(node) && isIdentifier(node.name)`, both checks hold on the true branch. TsRT also keeps both facts after an early return on `!isNamed(node) || !isIdentifier(node.name)`. After a `for` or `while` loop, it combines the facts from reachable breaks and the condition exit. Comparing the whole logical expression to `true` or appending `&& false` does not narrow the object.
+
+Two predicates on separate variables can narrow both values on the true branch of `&&` or the false branch of `||`. For example, after `while (!isLeaf(a) || !isLeaf(b))` finishes by testing the condition, both values are leaves. Writes to a tested variable in the condition, larger groups of predicates, simultaneous narrowing of an intermediate property and its child, and non-null assertions on nested predicate receivers can still be unsupported.
 
 A loop body can replace an object when the narrowing starts inside the loop. For a `while` body consisting of a single assignment such as `node = node.parent`, the checker also drops earlier property narrowings before testing the condition. This requires the variable to retain its declared object type. More complex loops can still stop when a write changes the type at loop entry.
 

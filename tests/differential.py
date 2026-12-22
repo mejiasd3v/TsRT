@@ -129,8 +129,8 @@ def main():
                 "if (b.a && text(b.a.x)) { const s: string = b.a.x; }",
                 "declare function text(x: unknown): x is string; "
                 "function read(this: { a: { x: string | number } }) { try { if (text(this.a.x)) {} } finally {} }",
-                "declare function text(x: unknown): x is string; declare const x: unknown, y: unknown; "
-                "if (text(x) && text(y)) { const s: string = y; }",
+                "declare function text(x: unknown): x is string; declare const x: unknown; let y: unknown; "
+                "if (text(x) && text(y) && (y = 1) === 1) { const s: string = y; }",
                 "interface Base { sub: { x: number; note?: string }; } declare const a: Base | undefined; "
                 "declare const b: { sub: { x: number } } | { sub: { x: number; n: number } }; "
                 "const note = (a || b).sub.note;",
