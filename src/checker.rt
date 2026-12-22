@@ -1574,6 +1574,8 @@ struct LoopFrame {
     exits: Vec<FlowFact>,
     continues: Reach,
     write_only_enums: Vec<u32>,
+    // Enum symbol and members observed on entry or a live switch exit.
+    enum_entry: Option<(u32, u32)>,
     widened_object: u32,
 }
 
@@ -17379,6 +17381,20 @@ impl<'a> Checker<'a> {
     fn save_switch_exit(&mut self, pos: u32) {
         let frame_index = self.switch_frames.len() - 1;
         let frame = self.switch_frames[frame_index];
+        // A loop break never reaches this switch exit. A path without
+        // a write cannot justify a member from the widened header.
+        if let Some((symbol, before)) = self.loop_frames.last().filter(|target| {
+            target.fn_id == self.current_fn_id && target.switch_depth == frame_index && self.reachable == Reach::Live
+        }).and_then(|target| target.enum_entry) {
+            let found = self.flow_fact_index(FlowKey::root(symbol), frame.flow_start);
+            if found != NONE {
+                let fact = self.flow_facts[found as usize];
+                if fact.assignment && self.enum_member_type(fact.ty).is_some() {
+                    let after = self.union_of(before, fact.ty);
+                    self.loop_frames.last_mut().unwrap().enum_entry = Some((symbol, after));
+                }
+            }
+        }
         let mut exits = core::mem::take(&mut self.switch_exits);
         let exit = self.merge_control_exit(&mut exits, frame.exit_start, frame.flow_start, frame.exit, pos);
         self.switch_exits = exits;
@@ -17573,9 +17589,9 @@ impl<'a> Checker<'a> {
     // A numeric enum used only as an assignment target cannot expose a
     // stale member type on the next iteration. Bitwise updates read only
     // the numeric operand type. Reject other reads, including in closures.
-    fn write_only_loop_enum(&self, frame: &LoopFrame, symbol: u32) -> bool {
-        let loop_node = self.ast.node(frame.id);
-        let Some((list, body)) = loop_parts(self.ast, frame.id) else { return false; };
+    fn write_only_loop_enum(&self, id: u32, symbol: u32) -> bool {
+        let loop_node = self.ast.node(id);
+        let Some((list, body)) = loop_parts(self.ast, id) else { return false; };
         let for_of = loop_node.kind == NODE_FOR_OF_STATEMENT;
         // A for-of can exit after any iteration. Only accept a direct
         // bitwise update, without conditional writes or early exits.
@@ -17632,6 +17648,11 @@ impl<'a> Checker<'a> {
             // cannot widen the while header. A narrowed entry needs a fixed point.
             let entry = frame.entry;
             let entry_pos = frame.entry_pos;
+            if frame.enum_entry.is_some_and(|(symbol, _)| symbol == key.symbol)
+                && self.switch_frames.len() == frame.switch_depth
+            {
+                return Err(CheckError { pos, reason: "loop state changes after switch" });
+            }
             let is_while = self.ast.node(frame.id).kind == NODE_WHILE_STATEMENT;
             let before = self.guard_value_type_before(key, entry_pos, entry);
             // The entry type has already expanded deferred member aliases.
@@ -17644,7 +17665,7 @@ impl<'a> Checker<'a> {
                 let frame = &self.loop_frames[i];
                 let known = frame.write_only_enums.contains(&key.symbol);
                 if key.property != NONE || !before.is_some_and(|ty| self.operator_family(ty) == TY_NUMBER)
-                    || !known && !self.write_only_loop_enum(frame, key.symbol)
+                    || !known && !self.write_only_loop_enum(frame.id, key.symbol)
                 {
                     return Err(CheckError { pos, reason: "loop assignment changes entry flow type" });
                 }
@@ -17974,6 +17995,61 @@ impl<'a> Checker<'a> {
         Some(symbol)
     }
 
+    // Try the full enum at a while (true) header. Accept that hypothesis
+    // only if checked switch exits supply all members missing on entry.
+    fn widen_switch_enum(&mut self, loop_id: u32, body: u32) -> Option<(u32, u32)> {
+        let block = *self.ast.node(body);
+        if block.kind != NODE_BLOCK || block.first_child == NONE { return None; }
+        let switch = self.ast.node(block.first_child);
+        if switch.kind != NODE_SWITCH_STATEMENT || self.ast.node(switch.first_child).kind != Kind::Identifier as u16 {
+            return None;
+        }
+        // After the switch, require a straight path back to the header.
+        // check_loop_write rejects any change to the chosen state on it.
+        let mut tail = switch.next_sibling;
+        while tail != NONE {
+            let stmt = self.ast.node(tail);
+            if stmt.kind != NODE_EXPRESSION_STATEMENT { return None; }
+            tail = stmt.next_sibling;
+        }
+        let cases = self.ast.node(switch.first_child).next_sibling;
+        let scope = self.node_scope[cases as usize];
+        let mut clause = self.ast.node(cases).first_child;
+        while clause != NONE {
+            let mut statement = self.switch_clause_statements(clause);
+            clause = self.ast.node(clause).next_sibling;
+            while statement != NONE {
+                let id = statement;
+                statement = self.ast.node(id).next_sibling;
+                if self.ast.node(id).kind != NODE_EXPRESSION_STATEMENT { continue; }
+                let Some(expr) = self.loop_tail_binary(id, true) else { continue; };
+                let lhs = self.ast.node(expr).first_child;
+                let op = *self.ast.node(self.ast.node(lhs).next_sibling);
+                if op.kind != Kind::EqualsToken as u16 || self.ast.node(lhs).kind != Kind::Identifier as u16 { continue; }
+                let rhs = self.ast.node(op.next_sibling);
+                if rhs.kind != NODE_PROPERTY_ACCESS_EXPRESSION || self.ast.node(rhs.first_child).kind != Kind::Identifier as u16 { continue; }
+                let Some(symbol) = self.bound.resolve(self.bytes, scope, self.node_bytes(lhs)) else { continue; };
+                let declared = self.sym_types[symbol as usize];
+                if !self.numeric_enum(declared) || !self.has_active_flow(symbol)
+                    || self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0
+                    || !self.is_same_function_scope(self.current_scope, self.bound.symbols[symbol as usize].scope_id)
+                { continue; }
+                let Some(owner) = self.bound.resolve(self.bytes, scope, self.node_bytes(rhs.first_child)) else { continue; };
+                if self.type_sym_types[owner as usize] != declared { continue; }
+                let name = self.ast.node(rhs.first_child).next_sibling;
+                let Some(member) = self.bound.lookup_export(self.bytes, owner, self.node_bytes(name)) else { continue; };
+                let key = FlowKey::root(symbol);
+                let current = self.flow_type(key, declared);
+                if current != declared && self.has_enum_member(current) && !self.includes_type(current, self.type_sym_types[member as usize]) {
+                    if self.write_only_loop_enum(loop_id, symbol) { return None; }
+                    self.record_assignment_flow(key, declared);
+                    return Some((symbol, current));
+                }
+            }
+        }
+        None
+    }
+
     fn check_loop_statement(&mut self, id: u32, list: u32, body: u32) -> Result<(), CheckError> {
         let node = *self.ast.node(id);
         let save_scope = self.current_scope;
@@ -17999,11 +18075,17 @@ impl<'a> Checker<'a> {
         };
         let iteration = node.kind == NODE_FOR_IN_STATEMENT || node.kind == NODE_FOR_OF_STATEMENT;
         let mut widened_object = NONE;
+        let mut enum_entry = None;
         let mut widened_union = false;
         if node.kind == NODE_WHILE_STATEMENT
             && self.ast.node(unwrap_parens(self.ast, condition)).kind != Kind::FalseKeyword as u16
         {
-            if let Some(symbol) = self.widen_loop_union(body) {
+            if self.ast.node(condition).kind == Kind::TrueKeyword as u16 && self.bound.has_enums {
+                enum_entry = self.widen_switch_enum(id, body);
+            }
+            if enum_entry.is_some() {
+                widened_union = true;
+            } else if let Some(symbol) = self.widen_loop_union(body) {
                 widened_object = symbol;
                 widened_union = true;
             } else if self.has_property_flow {
@@ -18030,6 +18112,7 @@ impl<'a> Checker<'a> {
             exits: Vec::new(),
             continues: Reach::Dead,
             write_only_enums: Vec::new(),
+            enum_entry,
             widened_object,
         });
         let mut condition_kind = Kind::TrueKeyword as u16;
@@ -18047,10 +18130,13 @@ impl<'a> Checker<'a> {
         }
         self.check_statement(body)?;
         let frame = self.loop_frames.last().unwrap();
-        // Widening accounts for a single back edge, through the tail call.
+        // Widening accounts for a single back edge through the loop tail.
         // A continue can bypass it even after an inner loop discards its facts.
         if widened_union && (self.reachable != Reach::Live || frame.continues != Reach::Dead) {
             return Err(CheckError { pos: frame.entry_pos, reason: "widened loop requires a single reachable back edge" });
+        }
+        if frame.enum_entry.is_some_and(|(symbol, ty)| self.sym_types[symbol as usize] != ty) {
+            return Err(CheckError { pos: frame.entry_pos, reason: "switch does not reach every loop state" });
         }
         if frame.breaks != Reach::Dead && !frame.write_only_enums.is_empty() {
             return Err(CheckError { pos: frame.entry_pos, reason: "loop break after changing entry flow" });

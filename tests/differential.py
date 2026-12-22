@@ -107,6 +107,8 @@ def main():
                 "let b: boolean = false; try { b = true; } finally {} const v: true = b;",
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { const a: E.A = e; e |= E.B; }",
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { e |= E.B; break; }",
+                "declare enum E { A = 0, B = 1, C = 2 } function f(t: number) { let e = E.A; "
+                "loop: while (true) { switch (t) { case 0: e = E.C; break loop; default: e = E.B; break; } } return e; }",
                 "declare enum E { A, B } declare const xs: E[]; let e = E.A; for (const x of xs) e |= e + x;",
                 "declare enum E { A, B } declare const xs: E[]; function f(k: E) { let e = E.A; "
                 "switch (k) { case E.A: return; case E.B: return; } for (const x of xs) e |= x; const a: E.A = e; }",

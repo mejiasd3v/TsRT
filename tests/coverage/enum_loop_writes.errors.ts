@@ -263,3 +263,25 @@ function updateAmbient(part: { kind: "a"; flags: Ambient } | { kind: "b"; flags:
         const remaining: Ambient.Three = part.flags;
     }
 }
+
+function scanFlags(token: number, next: () => number) {
+    let state = Bits.Reset;
+    loop: while (true) {
+        switch (token) {
+            case 0:
+                const early: Bits.Reset = state;
+                break loop;
+            case 1:
+                if (state === Bits.Reset) {
+                    state = Bits.Text;
+                    break;
+                }
+            default:
+                state = Bits.Number;
+                break;
+        }
+        token = next();
+    }
+    const late: Bits.Reset = state;
+    return state;
+}
