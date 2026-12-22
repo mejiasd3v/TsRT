@@ -95,6 +95,8 @@ def main():
                 'function parse(first: Id) { let name: Name = first; '
             )
             unsupported = (
+                'declare const part: { kind: "a"; flags: number } | { kind: "b"; readonly flags: number }; '
+                'part.flags |= 1;',
                 loop + 'if (!name.note) return; while (next()) { name = qualify(name); } '
                 'if (name.tag === "id") name.note.nope; }',
                 loop + 'while (next()) { if (name.tag === "qualified") { const left = name.left; name = left; continue; } '

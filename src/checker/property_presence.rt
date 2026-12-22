@@ -173,18 +173,35 @@ impl<'a> Checker<'a> {
         )
     }
 
+    fn is_property_equality(&self, expression: u32) -> bool {
+        let node = self.ast.node(unwrap_non_null(self.ast, expression));
+        if node.kind == NODE_PREFIX_UNARY_EXPRESSION && node.flags == Kind::ExclamationToken as u16 {
+            return self.is_property_equality(node.first_child);
+        }
+        if node.kind != NODE_BINARY_EXPRESSION { return false; }
+        let op = self.ast.node(self.ast.node(node.first_child).next_sibling);
+        op_category(op.kind) == 1 && [node.first_child, op.next_sibling].iter().any(|&id| {
+            matches!(self.ast.node(unwrap_non_null(self.ast, id)).kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
+        })
+    }
+
     pub(super) fn preserve_logical_guard(
         &mut self, id: u32, left: u32, right: u32, right_ty: u32, left_guard: Option<Guard>, and: bool, checkpoint: usize,
     ) -> Result<(), CheckError> {
         let member = and && (right_ty == TY_BOOLEAN || self.optional_boolean(right_ty))
             && self.member_guard_value(left, right).is_some();
-        if !member && !self.is_in_condition(left) && !self.is_in_condition(right)
-            && (and || !self.mask_with_boolean_fallback(left, right))
-        {
+        let preserve = member || self.is_in_condition(left) || self.is_in_condition(right)
+            || !and && self.mask_with_boolean_fallback(left, right)
+            || left_guard.is_some_and(|guard| guard.numeric_property);
+        if !preserve && (right_ty != TY_BOOLEAN || !self.is_property_equality(right)) {
+            return Ok(());
+        }
+        let right_guard = self.condition_guard(right)?;
+        if !preserve && !right_guard.is_some_and(|guard| guard.numeric_property) {
             return Ok(());
         }
         let right_pos = self.ast.first_token_start(right);
-        let right_guard = self.condition_guard(right)?.or_else(|| {
+        let right_guard = right_guard.or_else(|| {
             if right_ty != TY_BOOLEAN { return None; }
             // Plain variables use their existing capture and assignment flow.
             let key = self.flow_key(right).filter(|key| key.property != NONE)?;

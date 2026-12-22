@@ -217,3 +217,49 @@ function afterBreaks(kind: Other) {
     const outside: Bits.Reset = mode;
     return outside;
 }
+
+interface Part<T> { kind: T; flags: Bits; }
+type PartUnion = Part<"a"> | Part<"b">;
+function setFlags(parts: PartUnion[]) {
+    for (const part of parts) {
+        part.flags |= Bits.Text;
+        const flags: Bits = part.flags;
+        const invalid: string = flags;
+        part.flags |= "bad";
+    }
+}
+
+function updateSelected(part: PartUnion) {
+    if (part.flags === 1) {
+        const first: Bits.Text = part.flags;
+        part.flags |= Bits.Number;
+        const stale: Bits.Text = part.flags;
+    }
+}
+
+function updateGuarded(part: PartUnion, single: Part<"a">, enabled: boolean) {
+    if (single.flags === 0 && enabled) single.flags |= Bits.Text;
+    if (part.kind === "a" && part.flags === Bits.Text && part.flags === Bits.Number) {
+        part.flags |= 1;
+    }
+    if (enabled && part.flags === Bits.Text && (part.flags === Bits.Number || part.flags === Bits.Reset)) {
+        part.flags |= 1;
+    }
+}
+
+function updateCount(part: { kind: "a"; count: number } | { kind: "b"; count: number }) {
+    const one = 1;
+    if (part.count === one && part.count !== 1) part.count += 2;
+    if (part.count === Other.First) {
+        part.count++;
+        const numeric: Other.Zero = part.count;
+    }
+}
+
+declare enum Ambient { Computed, One = 1, Three = 3 }
+function updateAmbient(part: { kind: "a"; flags: Ambient } | { kind: "b"; flags: Ambient }) {
+    if (part.flags === 1 && part.flags !== 1) part.flags |= 1;
+    if (part.flags !== 1) {
+        const remaining: Ambient.Three = part.flags;
+    }
+}

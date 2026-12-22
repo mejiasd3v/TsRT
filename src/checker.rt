@@ -1583,13 +1583,14 @@ struct Guard {
     when_true: u32,
     when_false: u32,
     predicate: bool,
+    numeric_property: bool,
     members_on_true: bool,
     members: u32,
 }
 
 impl Guard {
     fn new(key: FlowKey, when_true: u32, when_false: u32, predicate: bool) -> Self {
-        Self { key, when_true, when_false, predicate, members_on_true: true, members: NONE }
+        Self { key, when_true, when_false, predicate, numeric_property: false, members_on_true: true, members: NONE }
     }
 
     fn negated(self) -> Self {
@@ -2550,16 +2551,47 @@ impl<'a> Checker<'a> {
         Ok(self.partition_guard(ty, target, false, true))
     }
 
+    fn partition_numeric_enum(&mut self, ty: u32, literal: u32) -> Option<(u32, u32)> {
+        let range = self.union_range(ty);
+        let (start, end) = range.unwrap_or((0, 1));
+        let scratch = self.union_scratch.len();
+        let mut branches = [TY_NEVER; 2];
+        for (index, branch) in branches.iter_mut().enumerate() {
+            for i in start..end {
+                let arm = if range.is_some() { self.type_list[i] } else { ty };
+                let Some(member) = self.enum_member_type(arm) else {
+                    self.union_scratch.truncate(scratch);
+                    return None;
+                };
+                // Equality keeps every comparable member, including a
+                // computed ambient member. Inequality removes those members.
+                let number = member.prop_start;
+                if (number == TY_NUMBER || number == literal) == (index == 0) {
+                    self.push_union_arm(arm);
+                }
+            }
+            *branch = self.finish_union(scratch);
+        }
+        Some((branches[0], branches[1]))
+    }
+
     fn comparison_guard(&mut self, expr: u32, value: u32, loose: bool, literal: Option<u32>) -> Option<Result<Guard, CheckError>> {
         let left = self.ast.node(unwrap_parens(self.ast, expr));
         let value = unwrap_parens(self.ast, value);
+        let numeric_const = if self.ast.node(value).kind == Kind::Identifier as u16
+            && matches!(left.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
+        {
+            let origin = self.literal_origin(value);
+            (self.ast.node(origin).kind == Kind::NumericLiteral as u16).then_some(origin)
+        } else { None };
+        let value = numeric_const.unwrap_or(value);
         let kind = self.ast.node(value).kind;
         let typeof_test = left.kind == NODE_TYPEOF_EXPRESSION;
         let mut literal = literal;
         if self.bound.has_enums && !typeof_test && kind == NODE_PROPERTY_ACCESS_EXPRESSION {
             let receiver = self.ast.node(value).first_child;
             let symbol = self.enum_receiver(receiver)?;
-            let key = self.flow_key(expr)?;
+            let key = self.reference_key(expr)?;
             let name = self.node_bytes(self.ast.node(receiver).next_sibling);
             let member = self.bound.lookup_export(self.bytes, symbol, name)?;
             let target = self.type_sym_types[member as usize];
@@ -2605,8 +2637,8 @@ impl<'a> Checker<'a> {
         } else if !typeof_test && (kind == Kind::TrueKeyword as u16 || kind == Kind::FalseKeyword as u16
             || kind == Kind::NumericLiteral as u16 || literal.is_some() || !loose && is_string_literal_expression(kind))
         {
-            let key = self.flow_key(expr)?;
-            // Only use enum tags and loose numeric tests to select union arms.
+            let key = self.reference_key(expr)?;
+            // Enum tags and loose numeric tests require a property.
             let tag_only = kind == NODE_PROPERTY_ACCESS_EXPRESSION || loose && kind == Kind::NumericLiteral as u16;
             if tag_only && key.property == NONE {
                 return None;
@@ -2624,11 +2656,26 @@ impl<'a> Checker<'a> {
                 let access = self.ast.node(unwrap_non_null(self.ast, expr));
                 let receiver = self.ast.node(unwrap_parens(self.ast, access.first_child));
                 let asserts_receiver = receiver.kind == NODE_NON_NULL_EXPRESSION;
-                let base = FlowKey::root(key.symbol);
+                let base = FlowKey { property: key.receiver, receiver: NONE, ..key };
                 let root_ty = self.guard_value_type(base, pos)?;
+                let name = self.flow_property_name(key.property);
+                let hash = hash_bytes(&name);
+                // Every arm has the same numeric property. Even an impossible
+                // comparison leaves the receiver intact.
+                if self.shared_numeric_property(root_ty, &name, hash) {
+                    let (yes, no) = if kind == Kind::NumericLiteral as u16 && self.has_enum_member(ty) {
+                        self.partition_numeric_enum(ty, value_ty)?
+                    } else if ty == TY_NUMBER && self.operator_family(value_ty) == TY_NUMBER {
+                        // Only a known constant can narrow a plain number.
+                        let unknown = self.enum_member_type(value_ty).is_some_and(|m| m.prop_start == TY_NUMBER);
+                        (if unknown { ty } else { value_ty }, ty)
+                    } else {
+                        self.partition_guard(ty, value_ty, false, false)
+                    };
+                    return Some(Ok(Guard { numeric_property: true, ..Guard::new(key, yes, no, false) }));
+                }
+                if key.receiver != NONE || numeric_const.is_some() { return None; }
                 if let Some((start, end)) = self.union_range(root_ty) {
-                    let name = self.flow_property_name(key.property);
-                    let hash = hash_bytes(&name);
                     let scratch = self.union_scratch.len();
                     let mut i = start;
                     while i < end {
@@ -2896,7 +2943,7 @@ impl<'a> Checker<'a> {
             }
             members = other.members_for(and);
         }
-        Ok(Guard { key: guard.key, when_true: yes, when_false: no, predicate: true, members_on_true: and, members })
+        Ok(Guard { members_on_true: and, members, ..Guard::new(guard.key, yes, no, true) })
     }
 
     fn predicate_condition_guard(&mut self, argument: PredicateArgument) -> Result<Option<Guard>, CheckError> {
@@ -14253,6 +14300,25 @@ impl<'a> Checker<'a> {
         Ok(TY_ERROR)
     }
 
+    // A union read combines the member types, but a write must fit every
+    // arm. Only update a required writable property of one numeric type.
+    fn shared_numeric_property(&self, receiver: u32, name: &[u8], hash: u64) -> bool {
+        let arms = match self.union_range(receiver) {
+            Some((start, end)) => &self.type_list[start..end],
+            None => std::slice::from_ref(&receiver),
+        };
+        let mut common = None;
+        for &arm in arms {
+            if !self.is_struct_object(arm) { return false; }
+            let Some((_, prop)) = self.lookup_object_prop_with_hash(arm, name, hash) else { return false; };
+            if prop.is_optional() || prop.is_readonly() || prop.is_private() || common.is_some_and(|ty| ty != prop.ty) {
+                return false;
+            }
+            common = Some(prop.ty);
+        }
+        common.is_some_and(|ty| ty == TY_NUMBER || self.numeric_enum(ty))
+    }
+
     fn check_property_access_mode(
         &mut self, access_id: u32, mode: AccessMode, mut receiver: Option<&mut u32>,
     ) -> Result<u32, CheckError> {
@@ -14311,7 +14377,8 @@ impl<'a> Checker<'a> {
         if self.has_classes && self.class_constructor(obj_ty).is_some() {
             return Err(CheckError { pos: obj_pos, reason: "property access on a class constructor" });
         }
-        if modifying && self.union_range(obj_ty).is_some() {
+        let hash = hash_bytes(prop_bytes);
+        if modifying && self.union_range(obj_ty).is_some() && !self.shared_numeric_property(obj_ty, prop_bytes, hash) {
             return Err(CheckError { pos: obj_pos, reason: "read-modify-write through a union receiver" });
         }
         if obj_ty == TY_ANY || obj_ty == TY_ERROR {
@@ -14326,7 +14393,6 @@ impl<'a> Checker<'a> {
             return Ok(TY_ANY);
         }
         let nullish = self.report_nullish_operand(obj_id, obj_ty);
-        let hash = hash_bytes(prop_bytes);
         if self.has_classes && !self.check_private_property_access(obj_ty, prop_bytes, hash, prop_node.data) {
             return Ok(TY_ERROR);
         }
@@ -15479,7 +15545,7 @@ impl<'a> Checker<'a> {
         let right_pos = self.ast.first_token_start(right_id);
         if cat == 3 {
             // `+`: fast path for the common numeric / string cases.
-            if left == TY_NUMBER && right == TY_NUMBER {
+            if matches!(left, TY_NUMBER | TY_NEVER) && matches!(right, TY_NUMBER | TY_NEVER) {
                 return TY_NUMBER;
             }
             if (is_nullish(left) || is_nullish(right)) && !self.opts.strict_null_checks {
