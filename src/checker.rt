@@ -6049,6 +6049,17 @@ impl<'a> Checker<'a> {
                 }
                 match self.lookup_property_key(source, name, tp.hash) {
                     Some((sp_ty, sp_optional)) => {
+                        // Assignment permits readonly sources. Removing one
+                        // from a union must not make its property writable.
+                        if self.relation == TypeRelation::StoredSubtype && !tp.is_readonly() {
+                            let view = self.object_view(source);
+                            if view >= TY_STRUCT_BASE && self.lookup_key_in_object(view, name, tp.hash)
+                                .is_some_and(|(_, prop)| prop.is_readonly())
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
                         has_match = true;
                         let (want, got) = if self.has_receiver_methods {
                             (self.member_with_receiver(tp.ty, target), self.member_with_receiver(sp_ty, source))

@@ -38,3 +38,35 @@ const named = row || stored;
 const absentLabel = named.label;
 const extra = row || { id: 1, active: true };
 const missingLabel = extra.label;
+
+interface Declaration { kind: number; parent?: Declaration; }
+interface Identifier extends Declaration { text: string; }
+interface Pattern extends Declaration { count: number; }
+interface Label { text: string; }
+declare function getName(): Identifier | Pattern | undefined;
+declare const declaration: Declaration;
+declare const alternate: Label;
+const declOrName = getName() || declaration;
+const base: Declaration = declOrName;
+const parentOfName: Declaration | undefined = declOrName.parent;
+const needText: Identifier = declOrName;
+const combined = getName() || alternate;
+const missingKind: Declaration = combined;
+const needsBoth: Identifier | Pattern = combined;
+const acceptsEither: Label | Pattern = combined;
+declare const both: Identifier | Pattern;
+const keep: Identifier | Pattern = both || declaration;
+
+interface MutableDeclaration { kind: number; }
+interface ReadonlyName { readonly kind: number; id: string; }
+interface ReadonlyDeclaration { readonly kind: number; }
+declare const mutableDeclaration: MutableDeclaration;
+declare const nameOrLabel: ReadonlyName | Label | undefined;
+declare const declarationOrLabel: MutableDeclaration | Label | undefined;
+declare const frozen: ReadonlyDeclaration;
+const namedResult = nameOrLabel || mutableDeclaration;
+const frozenResult = declarationOrLabel || frozen;
+if ("kind" in namedResult) namedResult.kind = 1;
+if ("kind" in frozenResult) frozenResult.kind = 2;
+const writable: MutableDeclaration = frozen;
+writable.kind = 3;

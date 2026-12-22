@@ -406,6 +406,38 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn stored_interface(&self, ty: u32) -> bool {
+        self.is_struct_object(ty) && self.bound.symbols
+            .get(self.struct_types[(ty - TY_STRUCT_BASE) as usize].type_sym_id as usize)
+            .is_some_and(|symbol| symbol.flags & SYMBOL_INTERFACE != 0 && symbol.flags & SYMBOL_CLASS == 0)
+    }
+
+    fn interface_union_fallback(&mut self, left: u32, right: u32) -> Option<u32> {
+        let defined = self.without_nullish(left);
+        let (start, end) = self.union_range(defined)?;
+        if !self.type_list[start..end].iter().all(|&arm| self.stored_interface(arm)) {
+            return None;
+        }
+        if self.opts.strict_null_checks && defined == left {
+            return Some(defined);
+        }
+        // A stored subtype can be dropped only when the wider arm also
+        // accounts for optional properties and declared index signatures.
+        let mut parts = self.type_list[start..end].to_vec();
+        parts.push(right);
+        let previous = self.relation;
+        self.relation = TypeRelation::StoredSubtype;
+        for i in (0..parts.len()).rev() {
+            if parts.iter().enumerate().any(|(j, &other)| i != j && self.is_assignable(other, parts[i])) {
+                parts.remove(i);
+            }
+        }
+        self.relation = previous;
+        let scratch = self.union_scratch.len();
+        for arm in parts { self.push_union_arm(arm); }
+        Some(self.finish_union(scratch))
+    }
+
     pub(super) fn logical_fallback_type(
         &mut self, left_id: u32, left: u32, right_id: u32, right: u32, contextual: Option<u32>, context: u32,
     ) -> Option<u32> {
@@ -479,6 +511,9 @@ impl<'a> Checker<'a> {
                 && !self.is_assignable(right, TY_TRUE) && !self.is_assignable_to_boxed(BOX_BOOLEAN, right)
             {
                 return Some(self.union_of(TY_TRUE, right));
+            }
+            if self.union_range(left).is_some() && self.stored_interface(right) {
+                return self.interface_union_fallback(left, right);
             }
             // The relation checks each arm and resolves deferred intersections.
             // Class pairs also require a derivation check before reduction.
