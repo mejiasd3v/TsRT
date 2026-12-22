@@ -96,6 +96,39 @@ impl<'a> Checker<'a> {
         matches!(expr.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
     }
 
+    // Computed values carry no flow key. A constant array index needs
+    // one so the result can narrow the element in the true branch.
+    fn computed_comparison(&self, id: u32) -> bool {
+        if !self.is_comparison(id) { return false; }
+        let left = self.ast.node(unwrap_parens(self.ast, id)).first_child;
+        let right = self.ast.node(self.ast.node(left).next_sibling).next_sibling;
+        [left, right].iter().all(|&operand| {
+            let node = self.ast.node(unwrap_parens(self.ast, operand));
+            if is_string_literal_expression(node.kind) || node.kind == Kind::NumericLiteral as u16 { return true; }
+            let value = if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
+                let index = self.ast.node(node.first_child).next_sibling;
+                if self.ast.node(unwrap_parens(self.ast, index)).kind == Kind::NumericLiteral as u16 {
+                    return self.flow_key(operand).is_some();
+                }
+                index
+            } else {
+                operand
+            };
+            self.binary_operator(value).is_some_and(|op| matches!(op_category(op.kind), 3..=5))
+        })
+    }
+
+    fn numeric_comparison(&self, right: u32) -> bool {
+        if self.is_comparison(right) { return true; }
+        let mut id = unwrap_parens(self.ast, right);
+        while let Some(op) = self.binary_operator(id) {
+            if op.kind != Kind::BarBarToken as u16 { return self.computed_comparison(id); }
+            if !self.computed_comparison(op.next_sibling) { return false; }
+            id = unwrap_parens(self.ast, self.ast.node(id).first_child);
+        }
+        false
+    }
+
     pub(super) fn check_structural_and(
         &mut self, id: u32, left_id: u32, left: u32, right_id: u32, right: u32, checkpoint: usize,
     ) -> Result<Option<StructuralAnd>, CheckError> {
@@ -159,7 +192,8 @@ impl<'a> Checker<'a> {
                     truthy = true;
                 }
             } else if (arm == TY_NUMBER || self.number_literal_value(arm) == Some(0.0))
-                && right == TY_BOOLEAN && self.is_comparison(right_id) && self.numeric_guard(left_node)
+                && right == TY_BOOLEAN && self.numeric_guard(left_node)
+                && self.numeric_comparison(right_id)
             {
                 zero = true;
                 truthy |= arm == TY_NUMBER;

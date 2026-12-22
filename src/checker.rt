@@ -2295,6 +2295,47 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // Element writes through a constant index invalidate the same fact as
+    // a direct write. Follow preceding const declarations in their own scopes.
+    fn array_index_key(&self, index: u32) -> Option<u32> {
+        let mut scope = self.current_scope;
+        let mut id = index;
+        while self.ast.node(id).kind == Kind::Identifier as u16 {
+            let sym = self.bound.resolve(self.bytes, scope, self.node_bytes(id))?;
+            let symbol = &self.bound.symbols[sym as usize];
+            let decl = symbol.value_decl;
+            if self.sym_flags_ext[sym as usize] & EXT_IS_CONST == 0 || decl == NONE
+                || self.ast.node(decl).kind != NODE_VARIABLE_DECLARATION
+                || self.ast.node(decl).end > self.ast.node(id).pos
+            {
+                return None;
+            }
+            let (_, annotation, init) = split_var_decl(self.ast, decl);
+            // A direct const uses its initializer. Through an alias a
+            // widened annotation no longer identifies a single key.
+            if id != index && annotation != NONE {
+                let ty = self.flow_type(FlowKey::root(sym), self.sym_types[sym as usize]);
+                if self.number_literal_value(ty).is_none() && self.string_literal_bytes(ty).is_none() {
+                    return None;
+                }
+            }
+            if init == NONE { return None; }
+            scope = symbol.scope_id;
+            id = unwrap_non_null(self.ast, init);
+        }
+        let node = self.ast.node(id);
+        if is_string_literal_expression(node.kind) {
+            numeric_property_position(&self.literal_text(id).ok()?)?;
+            return Some(id);
+        }
+        if id != index && node.kind == NODE_PREFIX_UNARY_EXPRESSION {
+            if self.numeric_literal_number(id)? < 0.0 { return None; }
+            id = node.first_child;
+        }
+        (self.ast.node(id).kind == Kind::NumericLiteral as u16
+            && numeric_property_value(self.node_bytes(id))? < u32::MAX as u64).then_some(id)
+    }
+
     fn flow_key(&self, expr: u32) -> Option<FlowKey> {
         let id = unwrap_non_null(self.ast, expr);
         let n = self.ast.node(id);
@@ -2314,6 +2355,16 @@ impl<'a> Checker<'a> {
             }
         }
         let (base, property) = self.flow_access(id).unwrap_or((id, NONE));
+        if n.kind == NODE_ELEMENT_ACCESS_EXPRESSION && property == NONE
+            && self.ast.node(unwrap_non_null(self.ast, n.first_child)).kind == Kind::Identifier as u16
+        {
+            let key = self.flow_key(n.first_child)?;
+            if key.property == NONE && self.is_struct_array(*self.sym_types.get(key.symbol as usize)?) {
+                let property = self.array_index_key(self.ast.node(n.first_child).next_sibling)?;
+                return Some(FlowKey { property, ..key });
+            }
+            return None;
+        }
         if self.ast.node(base).kind == Kind::ThisKeyword as u16 && self.current_function_receiver().is_some() {
             return Some(FlowKey { property, ..self.receiver_flow_key() });
         }
@@ -2371,6 +2422,10 @@ impl<'a> Checker<'a> {
         if is_string_literal_expression(self.ast.node(id).kind) {
             // flow_key only records string keys with supported escapes.
             self.literal_text(id).ok().expect("validated flow property")
+        } else if self.ast.node(id).kind == Kind::NumericLiteral as u16 && numeric_property_position(self.node_bytes(id)).is_none() {
+            // Numeric indices such as 0.0 and 0x0 alias the string key "0".
+            let n = numeric_property_value(self.node_bytes(id)).expect("validated array index");
+            Cow::Owned(decimal_property_name(n, &mut [0; 20]).to_vec())
         } else {
             Cow::Borrowed(self.node_bytes(id))
         }
@@ -15177,6 +15232,19 @@ impl<'a> Checker<'a> {
         } else if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
             let ty = self.check_element_access_mode(lhs, AccessMode::assignment(modifying), Some(&mut element_receiver))?;
             flow = self.reference_key(lhs);
+            // A rejected write clears the narrowing, but the recovery type
+            // does not become the new type of the array element.
+            if matches!(ty, TY_ERROR | TY_ANY) && self.is_struct_array(element_receiver)
+                && (ty == TY_ERROR || self.array_elem_type(element_receiver) != TY_ANY)
+            {
+                if let Some(key) = flow.filter(|key| key.property != NONE
+                    && numeric_property_position(&self.flow_property_name(key.property)).is_some()) {
+                    if self.has_active_flow(key.symbol) {
+                        self.record_assignment_flow(key, self.array_elem_type(element_receiver));
+                    }
+                    flow = None;
+                }
+            }
             ty
         } else {
             return Err(CheckError { pos, reason: "assignment target" });
@@ -16813,7 +16881,7 @@ impl<'a> Checker<'a> {
                         self.read_property(ty, &name, hash_bytes(&name)).unwrap_or(TY_ERROR)
                     } else { ty };
                     let name = self.flow_property_name(fact.key.property);
-                    let declared = self.read_property(base, &name, hash_bytes(&name)).unwrap_or(TY_ERROR);
+                    let declared = self.read_named_access(base, &name, hash_bytes(&name), None).unwrap_or(TY_ERROR);
                     self.record_flow_fact(fact.key, declared, true);
                 }
                 i = fact.previous;

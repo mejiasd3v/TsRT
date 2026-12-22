@@ -94,3 +94,38 @@ function captureFlag(value: boolean) {
         run(() => take(value));
     }
 }
+
+function trimLines(lines: string[], next: string[]) {
+    const end = lines.length && (lines[lines.length - 1] === "\n" || lines[lines.length - 1] === "\r");
+    const result: 0 | boolean = end;
+    const alwaysBoolean: boolean = end;
+    while (lines.length && (lines[0] === "\n" || lines[0] === "\r")) {
+        const first: "\n" | "\r" = lines[0];
+        const other: "\n" | "\r" = lines[1];
+        lines.shift();
+    }
+    if (lines.length && (lines[0] === "\n" || lines[0] === "\r")) {
+        lines = next;
+        const stale: "\n" | "\r" = lines[0];
+    }
+    if (lines.length && (lines[0] === "\n" || lines[0] === "\r")) {
+        const index = 0;
+        const alias = index;
+        lines[alias] = "changed";
+        const stale: "\n" | "\r" = lines[0];
+    }
+}
+
+function checkIndexIdentity(lines: string[]) {
+    if (lines[-0] === "a") { const direct: "a" = lines[0]; }
+    const zero = -0;
+    if (lines[zero] === "a") { const cached: "a" = lines[0]; }
+    const index: any = 0;
+    const alias = index;
+    if (lines[alias] === "a") { const indirect: "a" = lines[0]; }
+    const key: string = "0";
+    if (lines[0] === "a") {
+        const result: string = lines[key]++;
+        const stale: "a" = lines[0];
+    }
+}

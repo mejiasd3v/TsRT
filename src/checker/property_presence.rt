@@ -192,7 +192,8 @@ impl<'a> Checker<'a> {
             && self.member_guard_value(left, right).is_some();
         let preserve = member || self.is_in_condition(left) || self.is_in_condition(right)
             || !and && self.mask_with_boolean_fallback(left, right)
-            || left_guard.is_some_and(|guard| guard.numeric_property);
+            || left_guard.is_some_and(|guard| guard.numeric_property || !and && guard.key.property != NONE
+                && self.ast.node(guard.key.property).kind == Kind::NumericLiteral as u16);
         if !preserve && (right_ty != TY_BOOLEAN || !self.is_property_equality(right)) {
             return Ok(());
         }
