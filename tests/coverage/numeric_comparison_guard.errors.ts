@@ -317,3 +317,30 @@ function requireCurrent(entry?: Entry) {
     const pos: number = entry.pos;
     const invalid: undefined = entry;
 }
+
+function formatText(limit: number | undefined, text: string) {
+    if (limit && text && text.length >= limit) {
+        const size: number = limit;
+        const wrong: undefined = limit;
+    } else {
+        const skipped: number = limit;
+    }
+}
+
+interface FormatInfo { enabled?: boolean; }
+function formatNode(flags: number, info: FormatInfo) {
+    if (flags & 1 && !(flags & 2)) {
+        const wrong: boolean = flags;
+    }
+    if (flags & 1 && info.enabled) {
+        const on: true = info.enabled;
+    } else {
+        const off: false | undefined = info.enabled;
+    }
+}
+
+function readFlag(flags: number, info: {}) {
+    if (flags & 1 && (info as FormatInfo).enabled) {
+        const stillOptional: true = (info as FormatInfo).enabled;
+    }
+}

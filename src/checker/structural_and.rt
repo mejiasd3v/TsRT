@@ -562,6 +562,42 @@ impl<'a> Checker<'a> {
         if !or && self.is_logical_or(left_id) && left == TY_NUMBER && self.is_comparison(right_id) {
             return true;
         }
+        if !or {
+            // A mask may guard an optional property or a negated mask.
+            let bitwise = |id| self.binary_operator(id).is_some_and(|op| op_category(op.kind) == 5);
+            let value = self.ast.node(unwrap_parens(self.ast, right_id));
+            if left == TY_NUMBER && bitwise(left_id)
+                && (value.kind == NODE_PROPERTY_ACCESS_EXPRESSION
+                        && (right == TY_BOOLEAN || self.optional_boolean(right))
+                        && (self.flow_key(right_id).is_some()
+                            || matches!(self.ast.node(unwrap_parens(self.ast, value.first_child)).kind,
+                                NODE_AS_EXPRESSION | NODE_TYPE_ASSERTION_EXPRESSION))
+                    || value.kind == NODE_PREFIX_UNARY_EXPRESSION && value.flags == Kind::ExclamationToken as u16
+                        && bitwise(value.first_child))
+            {
+                return true;
+            }
+            // In limit && text && text.length >= limit, the comparison
+            // sees both references narrowed. Neither guard is a stored value.
+            if self.literal_base(right) == TY_STRING && self.flow_key(right_id).is_some() && self.flow_key(left_id).is_some()
+                && (self.literal_base(self.method_without_optional(left)) == TY_NUMBER
+                    || self.union_range(left).is_some_and(|(start, end)| self.type_list[start..end] == [TY_NUMBER, TY_UNDEFINED]))
+            {
+                return true;
+            }
+            if self.is_comparison(right_id)
+                && self.binary_operator(left_id).is_some_and(|op| op.kind == Kind::AmpersandAmpersandToken as u16
+                    && self.flow_key(op.next_sibling).is_some())
+                && self.union_range(left).is_some_and(|(start, end)| {
+                    let arms = &self.type_list[start..end];
+                    arms.iter().any(|&ty| self.literal_base(ty) == TY_NUMBER)
+                        && arms.iter().any(|&ty| self.literal_base(ty) == TY_STRING)
+                        && arms.iter().all(|&ty| matches!(self.literal_base(ty), TY_NUMBER | TY_STRING | TY_UNDEFINED))
+                })
+            {
+                return true;
+            }
+        }
         let fallback = (left == TY_BOOLEAN || self.numeric_enum(left) || self.is_logical_or(left_id)
             || self.flow_key(left_id).is_some() && self.truthy_object(self.method_without_optional(left)))
             && self.is_logical_or(right_id);

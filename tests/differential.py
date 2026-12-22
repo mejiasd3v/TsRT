@@ -144,6 +144,11 @@ def main():
                 "interface V { valueOf(): boolean; } declare const n: number, v: V; "
                 "const r = n > 0 || v; if (r === true) { const t: true = r; }",
                 "declare const a: number[]; let x: number; if (a.length && (x = 1) === a[0]) { const n: number = x; }",
+                "function f(limit: number | undefined, n: number | undefined) { if (limit && n && n >= limit) {} }",
+                "function f(flags: number, info: { inner: { enabled: boolean } }) { "
+                "if (flags & 1 && info.inner.enabled) { const t: true = info.inner.enabled; } }",
+                "function f(flags: number, arr: { enabled: boolean }[]) { "
+                "if (flags & 1 && arr[0].enabled) { const t: true = arr[0].enabled; } }",
                 "interface P { [k: string]: number; a: number; } declare const p: P | undefined; "
                 "declare const u: { a: number; b: number } | { a: number; c: number }; const s: string = (p || u).b;",
                 "interface Box<T> { value: T; } declare const g: new <K, A extends any[]>(x: K, ...r: A) => Box<A>; "
