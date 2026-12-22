@@ -285,3 +285,17 @@ function scanFlags(token: number, next: () => number) {
     const late: Bits.Reset = state;
     return state;
 }
+
+interface PartInfo { flags: Bits; }
+declare function visitPart(part: PartInfo): void;
+function collectParts(parts: PartInfo[]) {
+    let flags = Bits.Reset;
+    for (const part of parts) {
+        visitPart(part);
+        flags |= part.flags & ~Bits.Number;
+    }
+    const stale: Bits.Reset = flags;
+    const updated: typeof flags = Bits.Text;
+    return flags;
+}
+const oldMask: Bits.Reset = collectParts([]);

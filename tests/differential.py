@@ -110,6 +110,10 @@ def main():
                 "declare enum E { A = 0, B = 1, C = 2 } function f(t: number) { let e = E.A; "
                 "loop: while (true) { switch (t) { case 0: e = E.C; break loop; default: e = E.B; break; } } return e; }",
                 "declare enum E { A, B } declare const xs: E[]; let e = E.A; for (const x of xs) e |= e + x;",
+                "declare enum E { A, B } declare function stopNow(): never; declare const xs: E[]; "
+                "let e = E.A; for (const x of xs) { stopNow(); e |= x; } const initial: E.A = e;",
+                "declare enum E { A, B } declare function use(item: E): void; declare const xs: E[]; "
+                "let e = E.A; for (const x of xs) { use(e); e |= x; }",
                 "declare enum E { A, B } declare const xs: E[]; function f(k: E) { let e = E.A; "
                 "switch (k) { case E.A: return; case E.B: return; } for (const x of xs) e |= x; const a: E.A = e; }",
                 "declare enum E { A, B } function f() { let e = E.A; (() => { e |= E.B; return e; })(); return e === E.B; }",

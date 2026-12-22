@@ -17775,7 +17775,7 @@ impl<'a> Checker<'a> {
         // A for-of can exit after any iteration. Only accept a direct
         // bitwise update, without conditional writes or early exits.
         let update = if for_of && list != NONE {
-            let Some(expr) = self.loop_tail_binary(body, true) else { return false; };
+            let Some(expr) = self.loop_tail_binary(body, false) else { return false; };
             expr
         } else if loop_node.kind == NODE_WHILE_STATEMENT && self.ast.node(loop_node.first_child).kind == Kind::TrueKeyword as u16 {
             NONE
@@ -17793,6 +17793,12 @@ impl<'a> Checker<'a> {
             if n.kind == Kind::Identifier as u16 && self.node_bytes(node) == name {
                 return false;
             }
+            // In flags |= part.flags only the receiver is a value read.
+            // Element access still needs its index checked.
+            if for_of && n.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+                pending.push(n.first_child);
+                continue;
+            }
             let mut child = n.first_child;
             if (!for_of || node == update) && n.kind == NODE_BINARY_EXPRESSION && self.ast.node(child).kind == Kind::Identifier as u16 {
                 let op = self.ast.node(self.ast.node(child).next_sibling);
@@ -17803,8 +17809,25 @@ impl<'a> Checker<'a> {
                 }
             }
             while child != NONE {
+                let stmt = self.ast.node(child);
+                // A never-returning call can make the update unreachable.
+                // Keep scanning arguments for reads or writes of the enum.
+                if for_of && node == body && n.kind == NODE_BLOCK && stmt.next_sibling != NONE {
+                    if stmt.kind != NODE_EXPRESSION_STATEMENT { return false; }
+                    let call = self.ast.node(unwrap_parens(self.ast, stmt.first_child));
+                    if call.kind != NODE_CALL_EXPRESSION || self.ast.node(call.first_child).kind != Kind::Identifier as u16 {
+                        return false;
+                    }
+                    let name = self.node_bytes(call.first_child);
+                    let Some(callee) = self.bound.resolve(self.bytes, self.current_scope, name) else { return false; };
+                    if self.function_overload_group(callee).is_some()
+                        || !self.functions.get(self.sym_fn_id[callee as usize] as usize).is_some_and(|f| f.ret_ty == TY_VOID)
+                    {
+                        return false;
+                    }
+                }
                 pending.push(child);
-                child = self.ast.node(child).next_sibling;
+                child = stmt.next_sibling;
             }
         }
         true
