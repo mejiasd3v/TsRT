@@ -50,6 +50,8 @@ In `flags & mask || (node.kind === Kind.Name && node.active)`, a nonzero mask co
 
 Tests that mix numbers and booleans or assign inside a comparison can produce extra diagnostics. A write can discard narrowing for sibling properties. In `"text" in source && pos === 1 && value`, a plain boolean variable `value` can stay `boolean` on the true branch and cause an extra TS2322.
 
+A nested function declaration can test a captured mutable boolean in a condition such as `strict && flags & 8`. The right operand and the true branch see `strict` as true. The false branch still allows either value because the mask can be zero. Captures without a known write, arrow functions and assignments inside the mask can still cause an explicit refusal.
+
 A boolean call can guard a numeric expression such as `isBits(input) && (input.mask & 8)`. The predicate narrows the right operand. A negated call can also guard a bitmask, as in `!ready() && (flags & 4)`. With strict null checks, this result includes `false` when `ready` returns `boolean`. When the call always returns `undefined`, the result is just `number`. Numeric literal widening and general mutable boolean guards remain limited. In `isBits((box as Box).value)` the type assertion prevents the predicate from narrowing `box.value`.
 
 A predicate can narrow a two-property path such as `node.parent.parent`. Dot access and constant string keys refer to the same property. Replacing the root or intermediate object clears the old narrowing. A `for…of` or `for…in` assignment to an existing target accounts for an empty input.
@@ -104,7 +106,7 @@ An intersection can retain an overloaded member when both sides have structurall
 
 When inference needs a constraint as a fallback, the checker now visits each type in the traversal once, even in recursive graphs with more than 512 types. It refuses unresolved arguments it encounters. It can miss one used only in a nested generic method's constraint and report an extra TS2345 at the call.
 
-Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A captured boolean guarding a bitmask stops Compiler at `binder.ts:1857:30`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A comparison followed by a bitmask in a chain of `||` expressions stops Compiler at `binder.ts:2617:72`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

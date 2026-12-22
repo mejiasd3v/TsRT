@@ -217,3 +217,20 @@ function guard(flags: number, tag: number, value: Value | undefined, opt?: boole
     let mutable = skipped;
     mutable = true;
 }
+
+function modeChecker() {
+    let strict: boolean;
+    function setMode(value: boolean) {
+        strict = value;
+    }
+    function check(flags: number) {
+        if (strict && flags & 8) {
+            const on: true = strict;
+            const wrong: false = strict;
+            return;
+        }
+        const off: false = strict;
+        const alsoWrong: true = strict;
+    }
+    return check;
+}

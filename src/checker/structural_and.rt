@@ -156,8 +156,35 @@ impl<'a> Checker<'a> {
         false
     }
 
+    // A captured mutable flag can guard a bitmask. Only the true branch
+    // proves that the flag is true: the mask can also be zero.
+    pub(super) fn captured_mask_guard(&self, left: u32, right: u32) -> Option<Guard> {
+        if self.ast.node(unwrap_parens(self.ast, left)).kind != Kind::Identifier as u16
+            || op_category(self.binary_operator(right)?.kind) != 5
+        {
+            return None;
+        }
+        let key = self.flow_key(left)?;
+        let symbol = &self.bound.symbols[key.symbol as usize];
+        let flags = self.sym_flags_ext[key.symbol as usize];
+        if symbol.flags & SYMBOL_BLOCK_SCOPED_VARIABLE == 0
+            || flags & (EXT_IS_CONST | EXT_FIRST_DECL_CHECKED) != EXT_FIRST_DECL_CHECKED
+            || !self.captured_by_hoisted_function(symbol.scope_id)
+            || self.flow_fact_index(key, self.flow_floor) != NONE
+        {
+            return None;
+        }
+        let owner = self.bound.scopes[symbol.scope_id as usize].node_id;
+        // Unwritten captures can still need TS2454, unlike a flag set by a sibling function.
+        if flags & EXT_UNINIT != 0 && !self.references_symbol(owner, symbol.scope_id, key.symbol, Some(0)) {
+            return None;
+        }
+        Some(Guard::new(key, TY_TRUE, TY_FALSE, false))
+    }
+
     pub(super) fn check_structural_and(
-        &mut self, id: u32, left_id: u32, left: u32, right_id: u32, right: u32, checkpoint: usize,
+        &mut self, id: u32, left_id: u32, left: u32, right_id: u32, right: u32,
+        checkpoint: usize, captured_mask: bool,
     ) -> Result<Option<StructuralAnd>, CheckError> {
         let left_node = unwrap_parens(self.ast, left_id);
         let lhs = self.ast.node(left_node);
@@ -238,7 +265,7 @@ impl<'a> Checker<'a> {
             }
         }
         // A conditional write needs separate assignment facts for each branch.
-        if zero && self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment) {
+        if (zero || captured_mask) && self.flow_facts[checkpoint..].iter().any(|fact| fact.assignment) {
             return Ok(None);
         }
         let object_or_callback = |ty| self.is_logical_object(ty) || self.callable_type(ty).is_some();
@@ -252,7 +279,7 @@ impl<'a> Checker<'a> {
         let negated_mask = left_kind == NODE_PREFIX_UNARY_EXPRESSION && lhs.flags == Kind::ExclamationToken as u16
             && self.binary_operator(lhs.first_child).is_some_and(|op| op_category(op.kind) == 5);
         let guarded_number = right == TY_NUMBER
-            && (left_kind == NODE_CALL_EXPRESSION || negated_call || self.is_comparison(left_node) || negated_mask)
+            && (left_kind == NODE_CALL_EXPRESSION || negated_call || self.is_comparison(left_node) || negated_mask || captured_mask)
             && matches!(left, TY_BOOLEAN | TY_TRUE | TY_FALSE);
         if !object && !right_object && !string && !zero && !self.is_type_parameter(right) && !guarded_number {
             return Ok(None);

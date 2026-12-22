@@ -16020,7 +16020,11 @@ impl<'a> Checker<'a> {
             let right_pos = self.ast.first_token_start(right_id);
             let flow_checkpoint = self.flow_facts.len();
             let and = op_kind == Kind::AmpersandAmpersandToken as u16;
-            let left_guard = if and || or { self.condition_guard(left_id)? } else { None };
+            let captured_mask = if and && id == self.condition_root && left == TY_BOOLEAN {
+                self.captured_mask_guard(left_id, right_id)
+            } else { None };
+            let left_guard = if captured_mask.is_some() { captured_mask }
+                else if and || or { self.condition_guard(left_id)? } else { None };
             self.apply_condition_guard(left_id, left_guard, and);
             let fallback = if or && is_callable_expression(self.ast.node(unwrap_parens(self.ast, right_id)).kind) {
                 let primary = self.single_callable_context(left, false);
@@ -16067,7 +16071,7 @@ impl<'a> Checker<'a> {
                 self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint, preserve_fallback)?;
             }
             let structural_and = if and {
-                self.check_structural_and(id, left_id, left, right_id, right, flow_checkpoint)?
+                self.check_structural_and(id, left_id, left, right_id, right, flow_checkpoint, captured_mask.is_some())?
             } else {
                 None
             };
@@ -18568,9 +18572,8 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn enum_capture_widens(&self, symbol: u32, pos: u32) -> bool {
-        let owner = self.bound.symbols[symbol as usize].scope_id;
-        // A hoisted declaration can be called before the last assignment.
+    // A hoisted declaration can be called before the last assignment.
+    fn captured_by_hoisted_function(&self, owner: u32) -> bool {
         let mut current = self.current_scope;
         while current != NONE && current != owner {
             let scope = &self.bound.scopes[current as usize];
@@ -18579,8 +18582,14 @@ impl<'a> Checker<'a> {
             }
             current = scope.parent;
         }
+        false
+    }
+
+    fn enum_capture_widens(&self, symbol: u32, pos: u32) -> bool {
+        let owner = self.bound.symbols[symbol as usize].scope_id;
         let scope = &self.bound.scopes[owner as usize];
-        scope.kind == parser::NODE_SOURCE_FILE || self.references_symbol(scope.node_id, owner, symbol, Some(pos))
+        self.captured_by_hoisted_function(owner) || scope.kind == parser::NODE_SOURCE_FILE
+            || self.references_symbol(scope.node_id, owner, symbol, Some(pos))
     }
 
     // Resolve nested names in their own scopes. A cutoff restricts the
