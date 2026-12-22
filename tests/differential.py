@@ -127,6 +127,8 @@ def main():
                 "declare const a: number[]; let x: number; if (a.length && (x = 1) === a[0]) { const n: number = x; }",
                 "interface P { [k: string]: number; a: number; } declare const p: P | undefined; "
                 "declare const u: { a: number; b: number } | { a: number; c: number }; const s: string = (p || u).b;",
+                "interface Box<T> { value: T; } declare const g: new <K, A extends any[]>(x: K, ...r: A) => Box<A>; "
+                "const t: new (x: number) => Box<[string]> = g;",
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)

@@ -2010,6 +2010,7 @@ struct Checker<'a> {
     alias_chain_guard: Vec<u32>,
     coinductive_pairs: Vec<(u32, u32)>,
     inference_pairs: Vec<(u32, u32, bool)>,
+    constructor_inference: Option<(usize, Vec<bool>)>,
     struct_depth: u32,
     functions: Vec<FnInfo>,
     has_classes: bool,
@@ -2171,6 +2172,7 @@ impl<'a> Checker<'a> {
             alias_chain_guard: Vec::new(),
             coinductive_pairs: Vec::new(),
             inference_pairs: Vec::new(),
+            constructor_inference: None,
             struct_depth: 0,
             functions: Vec::with_capacity(fn_cap),
             has_classes,
@@ -6080,13 +6082,13 @@ impl<'a> Checker<'a> {
             && got.table_mask & CALLABLE_TYPE_COUNT_MASK != 0
             && self.signature_receiver(got) != TY_UNRESOLVED
         {
-            return self.compare_generic_receiver_function(target, source, want, got);
+            return self.compare_generic_assignment(target, source, want, got, false);
         }
         self.compare_callable_shapes(target, source, want, got, equal, false, false)
     }
 
-    fn compare_generic_receiver_function(
-        &mut self, target: u32, source: u32, wanted: StructType, offered: StructType,
+    fn compare_generic_assignment(
+        &mut self, target: u32, source: u32, wanted: StructType, offered: StructType, constructor: bool,
     ) -> bool {
         let count = (offered.table_mask & CALLABLE_TYPE_COUNT_MASK) as usize;
         let want_arity = CallArity::from_signature(wanted);
@@ -6108,15 +6110,33 @@ impl<'a> Checker<'a> {
         if receiver != TY_UNRESOLVED {
             self.infer_type_argument(self.signature_receiver(offered), receiver, start, 0, false);
         }
+        // A conflict within either inference pass clears the marker.
+        let outer = self.constructor_inference.take();
+        if constructor {
+            self.constructor_inference = Some((start, Vec::new()));
+        }
         for i in 0..want_arity.shared_parameters(got_arity) {
             let from = self.type_list[first + count + got_arity.parameter_index(i)];
             let to = self.type_list[wanted.prop_start as usize + want_arity.parameter_index(i)];
             self.infer_type_argument(from, to, start, 0, true);
         }
-        if wanted.type_sym_id != TY_VOID {
+        // The result may supply missing arguments, but it must not compete
+        // with candidates already inferred from the constructor parameters.
+        if wanted.type_sym_id != TY_VOID && (!constructor || self.constructor_inference.is_some()
+            && self.bindings[start..].iter().any(|b| b.argument == TY_UNRESOLVED))
+        {
+            if let Some((_, fixed)) = &mut self.constructor_inference {
+                fixed.extend(self.bindings[start..].iter().map(|b| b.argument != TY_UNRESOLVED));
+            }
             self.infer_type_argument(offered.type_sym_id, wanted.type_sym_id, start, 0, false);
         }
-        let specialized = self.specialize_receiver_assignment(offered, start);
+        let conflict = constructor && self.constructor_inference.is_none();
+        self.constructor_inference = outer;
+        let specialized = if conflict {
+            Ok(None)
+        } else {
+            self.specialize_signature_assignment(offered, start)
+        };
         self.bindings.truncate(start);
         self.struct_depth -= 1;
         let assignable = match specialized {
@@ -6131,7 +6151,7 @@ impl<'a> Checker<'a> {
         assignable
     }
 
-    fn specialize_receiver_assignment(&mut self, signature: StructType, start: usize) -> Result<Option<u32>, CheckError> {
+    fn specialize_signature_assignment(&mut self, signature: StructType, start: usize) -> Result<Option<u32>, CheckError> {
         let pos = self.ast.first_token_start(self.struct_types[(self.bindings[start].parameter - TY_STRUCT_BASE) as usize].table_offset);
         for i in start..self.bindings.len() {
             let binding = self.bindings[i];
@@ -6142,7 +6162,9 @@ impl<'a> Checker<'a> {
             if constraint != TY_UNRESOLVED {
                 let constraint = self.substitute_type(constraint, start, pos, 0)?;
                 if !self.is_assignable(constraint, binding.argument) {
-                    return Ok(None);
+                    // Compare the specialized signature even when inference
+                    // produced a candidate wider than the constraint.
+                    self.bindings[i].argument = constraint;
                 }
             }
         }
@@ -11791,6 +11813,12 @@ impl<'a> Checker<'a> {
                     self.conditionals.inference_error = self.conditionals.matching.map(|pos| {
                         CheckError { pos, reason: "multiple candidates for a conditional inference parameter" }
                     });
+                } else if old != actual && self.constructor_inference.as_ref().is_some_and(|(first, fixed)| {
+                    start == *first && !fixed.get(i - start).copied().unwrap_or(false)
+                }) {
+                    // A callback input can contribute a contravariant candidate.
+                    // Even merging two numeric literals can hide a result mismatch.
+                    self.constructor_inference = None;
                 } else if merge && old != actual && self.operator_family(old) == self.literal_base(actual) {
                     self.bindings[i].argument = self.union_of(old, actual);
                 }

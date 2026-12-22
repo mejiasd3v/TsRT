@@ -120,8 +120,19 @@ impl<'a> Checker<'a> {
             return true;
         }
         let got = self.construct_target(source);
-        got != NONE && (want.abstract_construct || !self.is_abstract_construct_target(source))
-            && self.is_assignable(want.construct, got)
+        if got == NONE || !want.abstract_construct && self.is_abstract_construct_target(source) {
+            return false;
+        }
+        // A non-generic constructor can supply the context for a generic one.
+        if let (Some(wanted), Some(offered)) = (self.callable_type(want.construct), self.callable_type(got)) {
+            if wanted.table_mask & CALLABLE_TYPE_COUNT_MASK == 0 && offered.table_mask & CALLABLE_TYPE_COUNT_MASK != 0 {
+                if self.check_conditional_relation(want.construct, got) {
+                    return false;
+                }
+                return self.compare_generic_assignment(want.construct, got, wanted, offered, true);
+            }
+        }
+        self.is_assignable(want.construct, got)
     }
 
     pub(super) fn object_signatures_comparable(
