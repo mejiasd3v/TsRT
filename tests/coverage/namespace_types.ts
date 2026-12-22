@@ -34,3 +34,6 @@ const namespaceResult: NamespaceLibrary.Item<number> = {
 };
 const namespaceVersion: number = NamespaceLibrary.version;
 const namespaceSummary: NamespaceChild = { label: "items", count: 1, enabled: true };
+
+const looseVersion: string = (<any>NamespaceLibrary).version;
+const untyped: number = (NamespaceLibrary as any).unknown;

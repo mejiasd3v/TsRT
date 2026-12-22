@@ -12,6 +12,8 @@ Recursive generic specialization remains limited. Within an object arm of a recu
 
 An `as` or angle-bracket assertion can report a false TS2352 when a nested object literal matches a member of the target union.
 
+An identifier that names a value namespace can be asserted as `any` with `<any>Library` or `Library as any`. This affects only the asserted expression. Later direct member reads still use the declared types. Type-only namespaces still produce TS2708 in value position. Bare namespace values and merged declarations have limited support.
+
 An intersection can refine an object or array with one fixed tuple. Explicit positions and `length` retain their declared types. Other numeric reads use the combined index signatures. Distinct tuples of equal length and multiple array constituents remain unsupported. The checker also handles equivalent inherited callbacks and forward function references in selected `typeof` annotations.
 
 A union in an interface member can refer to a later interface that specializes a generic base while the checker is still resolving that base's constraint. The checker defers the derived symbol and checks its actual inherited members and type arguments when the declarations are available. This covers a bare, non-generic derived interface with a direct generic base.

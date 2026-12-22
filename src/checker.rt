@@ -15357,6 +15357,15 @@ impl<'a> Checker<'a> {
         }
         let target = self.resolve_type_node(type_node)?;
         let inner = unwrap_parens(self.ast, operand);
+        // A bare namespace needs a value binding but no structural type
+        // when the assertion discards its type. Keep merged values on the normal path.
+        if target == TY_ANY && self.ast.node(inner).kind == Kind::Identifier as u16
+            && self.namespace_receiver(inner, 0).is_some_and(|symbol| {
+                self.bound.symbols[symbol as usize].flags & SYMBOL_VALUE == SYMBOL_VALUE_MODULE
+            })
+        {
+            return Ok(target);
+        }
         let actual = match self.ast.node(inner).kind {
             NODE_OBJECT_LITERAL_EXPRESSION => self.check_object_literal(inner, target)?,
             NODE_ARRAY_LITERAL_EXPRESSION if self.has_tuple_arm(target) => {

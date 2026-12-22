@@ -26,3 +26,11 @@ declare namespace NamespaceCalls {
 
 const wrongNamespaceParameter = NamespaceCalls.result("bad");
 const wrongNamespaceReturn: number = NamespaceCalls.result(1);
+
+const erasedNamespace = (<any>NamespaceHidden).missing;
+const looseCall: boolean = (NamespaceCalls as any).result(1);
+const typedAgain: number = NamespaceCalls.result(1);
+function shadowNamespace(NamespaceCalls: string) {
+    const loose = (<any>NamespaceCalls).result(1);
+    return NamespaceCalls.result(1);
+}
