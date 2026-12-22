@@ -182,6 +182,14 @@ impl<'a> Checker<'a> {
         Some(Guard::new(key, TY_TRUE, TY_FALSE, false))
     }
 
+    // The guard is used by the call itself. A different target may
+    // require TS2774 when the tested method cannot be missing.
+    fn guarded_method_call(&self, left: u32, right: u32) -> bool {
+        let call = self.ast.node(unwrap_parens(self.ast, right));
+        call.kind == NODE_CALL_EXPRESSION && self.flow_key(left).zip(self.flow_key(call.first_child))
+            .is_some_and(|(a, b)| self.same_flow_key(a, b))
+    }
+
     pub(super) fn check_structural_and(
         &mut self, id: u32, left_id: u32, left: u32, right_id: u32, right: u32,
         checkpoint: usize, captured_mask: bool,
@@ -227,9 +235,10 @@ impl<'a> Checker<'a> {
             let arm = if range.is_some() { self.type_list[index] } else { left };
             // Strict mode also checks whether the right side uses the
             // guarded function before deciding whether to report TS2774.
-            if self.is_logical_object(arm) || !self.opts.strict_null_checks
-                && left_kind == NODE_PROPERTY_ACCESS_EXPRESSION
-                && self.callable_type(arm).is_some() && (self.callable_type(right).is_some() || right == TY_BOOLEAN)
+            if self.is_logical_object(arm) || left_kind == NODE_PROPERTY_ACCESS_EXPRESSION
+                && self.callable_type(arm).is_some()
+                && (!self.opts.strict_null_checks && (self.callable_type(right).is_some() || right == TY_BOOLEAN)
+                    || matches!(right, TY_VOID | TY_BOOLEAN) && self.guarded_method_call(left_node, right_id))
             {
                 object = true;
                 truthy = true;

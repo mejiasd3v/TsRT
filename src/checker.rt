@@ -13190,10 +13190,12 @@ impl<'a> Checker<'a> {
             });
             if sig.kind == STRUCT_TUPLE_UNION_CALLABLE {
                 self.check_tuple_union_excess_arguments(nodes, supplied, parameters)?;
-                return Ok(if type_count == 0 { sig.type_sym_id } else { TY_ERROR });
+            } else {
+                self.check_call_arity_error(nodes, supplied, arity.required, arity.limit(), pos, parameters)?;
             }
-            self.check_call_arity_error(nodes, supplied, arity.required, arity.limit(), pos, parameters)?;
-            return Ok(TY_ERROR);
+            // A non-generic signature still supplies its declared return
+            // type when the caller provides the wrong number of arguments.
+            return Ok(if type_count == 0 { sig.type_sym_id } else { TY_ERROR });
         }
         let required = self.signature_receiver(sig);
         let params = CallParams {

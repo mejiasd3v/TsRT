@@ -41,3 +41,20 @@ function unsafeCall(svc: { read(input: string): number } | { read(input: number)
 
 interface RepeatedMethodTypeParameter { run<T, T>(arg: T): T }
 interface RepeatedMethodParameter { run(arg: number, arg: number): number }
+
+interface Reporter {
+    record?(item: string): void;
+    accepts?(item: string): boolean;
+}
+function notify(target: Reporter, value: string) {
+    return target.record && target.record(value);
+}
+function reportValue(target: Reporter) {
+    const ok: void = notify(target, "one");
+    const bad: boolean = notify(target, "two");
+    const maybe: boolean | undefined = target.accepts && target.accepts("one");
+    const wrong: boolean = target.accepts && target.accepts("two");
+    const missing: number = target.record && target.record();
+    target.record && target.record(2);
+    target.record("last");
+}
