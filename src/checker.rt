@@ -11026,7 +11026,11 @@ impl<'a> Checker<'a> {
             if fact != NONE && !self.includes_type(self.flow_facts[fact as usize].ty, TY_UNDEFINED) {
                 return false;
             }
-            self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
+            // A dead path cannot read the variable before initialization.
+            // Still use the declared type instead of a skipped write's undefined.
+            if self.reachable != Reach::Dead {
+                self.error_at(pos, DIAG_USED_BEFORE_ASSIGNED);
+            }
             return true;
         }
         false
@@ -16231,6 +16235,13 @@ impl<'a> Checker<'a> {
                 let primary = self.method_without_optional(left);
                 self.comparison_operand(primary).then_some(primary)
             } else { None };
+            if condition && and {
+                if let Some(guard) = self.guarded_object_assignment(left_id, left, right_id, right, flow_checkpoint) {
+                    self.store_condition_guard(id, Ok(guard));
+                    self.join_short_circuit_writes(left_id, op_kind, flow_checkpoint, left_guard);
+                    return Ok(self.union_of(left, right));
+                }
+            }
             let chained_test = condition && self.chained_condition(or, left_id, left, right_id, right)
                 && !self.flow_facts[before_left..].iter().any(|fact| fact.assignment);
             if (and || or) && !chained_test && object_fallback.is_none() && !self.predicate_arguments.is_empty() {

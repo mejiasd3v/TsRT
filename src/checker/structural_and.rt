@@ -532,6 +532,29 @@ impl<'a> Checker<'a> {
         self.flow_key(id).is_some() && self.truthy_object(self.method_without_optional(ty))
     }
 
+    // In obj && obj.id && (x = table[obj.id]), only the true branch
+    // proves that x was assigned. The false branch can skip the write.
+    pub(super) fn guarded_object_assignment(
+        &mut self, left_id: u32, left: u32, right_id: u32, right: u32, checkpoint: usize,
+    ) -> Option<Guard> {
+        if self.binary_operator(right_id)?.kind != Kind::EqualsToken as u16 || !self.truthy_object(right) {
+            return None;
+        }
+        let number = self.without_nullish(left);
+        if !self.guarded_number(left_id, number) { return None; }
+        let lhs = self.ast.node(unwrap_parens(self.ast, right_id)).first_child;
+        let key = self.flow_key(lhs)?;
+        if key.property != NONE || self.sym_types.get(key.symbol as usize).copied()? != right { return None; }
+        let (write, prior) = self.flow_facts[checkpoint..].split_last()?;
+        if !write.assignment || !self.same_flow_key(write.key, key) || prior.iter().any(|fact| fact.assignment) {
+            return None;
+        }
+        let incoming = self.guard_value_type_before(key, self.ast.first_token_start(lhs), checkpoint)?;
+        let mut guard = Guard::new(key, right, incoming, false);
+        self.save_guard_members(&mut guard, checkpoint, &[key.symbol]);
+        Some(guard)
+    }
+
     pub(super) fn chained_condition(&self, or: bool, left_id: u32, left: u32, right_id: u32, right: u32) -> bool {
         // Keep plain boolean predicates on their existing path. A group
         // of masks can guard a comparison, as in (n & 1 || n & 2) && n > 0.

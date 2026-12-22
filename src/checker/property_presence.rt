@@ -191,7 +191,13 @@ impl<'a> Checker<'a> {
     ) -> Result<(), CheckError> {
         let member = and && (right_ty == TY_BOOLEAN || self.optional_boolean(right_ty))
             && self.member_guard_value(left, right).is_some();
-        let preserve = preserve_fallback || member || (and && self.negated_member(right))
+        // In obj && obj.id && table[obj.id], keep both the receiver and
+        // its optional numeric property narrowed for the lookup.
+        let numeric_member = and && id == self.condition_root
+            && self.union_range(right_ty).is_some_and(|(start, end)| self.type_list[start..end] == [TY_NUMBER, TY_UNDEFINED])
+            && left_guard.is_some_and(|guard| guard.key.property == NONE
+                && self.flow_key(right).is_some_and(|key| key.symbol == guard.key.symbol && key.property != NONE));
+        let preserve = preserve_fallback || member || numeric_member || (and && self.negated_member(right))
             || left_guard.is_some_and(|guard| self.is_local_parameter(guard.key)
                 && matches!(guard.when_true, TY_TRUE | TY_FALSE | TY_NEVER)
                 && self.sym_types[guard.key.symbol as usize] == TY_BOOLEAN)
@@ -255,14 +261,18 @@ impl<'a> Checker<'a> {
         guard.members_on_true = and;
         let end = self.flow_facts.len();
         self.apply_guard(right_guard, and);
+        self.save_guard_members(&mut guard, checkpoint, &assigned);
+        self.rewind_flow(end);
+        self.store_condition_guard(id, Ok(guard));
+        Ok(())
+    }
+
+    pub(super) fn save_guard_members(&mut self, guard: &mut Guard, checkpoint: usize, assigned: &[u32]) {
         for fact in &self.flow_facts[checkpoint..] {
             if !self.same_flow_key(fact.key, guard.key) && !assigned.contains(&fact.key.symbol) {
                 self.guard_members.push(FlowFact { previous: guard.members, ..*fact });
                 guard.members = (self.guard_members.len() - 1) as u32;
             }
         }
-        self.rewind_flow(end);
-        self.store_condition_guard(id, Ok(guard));
-        Ok(())
     }
 }

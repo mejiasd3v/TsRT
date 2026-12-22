@@ -32,3 +32,21 @@ function guardedAssignment(): number {
     }
     return declaredLater;
 }
+
+interface Link { id?: number; }
+function lookup(link: Link, table: Link[]) {
+    let found: Link;
+    return link && link.id && (found = table[link.id]) ? found : link;
+}
+function maybeLookup(link: Link | undefined, table: Link[]) {
+    let found: Link;
+    if (link && link.id && (found = table[link.id])) {
+        const index: number = link.id;
+        const wrong: number = found;
+        return found;
+    } else {
+        return found;
+    }
+    const assigned: Link = found;
+    const wrong: number = found;
+}
