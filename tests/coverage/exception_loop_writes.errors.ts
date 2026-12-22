@@ -26,3 +26,17 @@ function replace<T>(values: T[], i: number, entry: T) {
         i--;
     }
 }
+
+declare function loadText(): string;
+function parseText() {
+    let source = "";
+    try {
+        source = loadText();
+    } catch {
+        const bad: number = source;
+        return "";
+    }
+    const ok: string = source;
+    const invalid: number = source;
+    return source;
+}

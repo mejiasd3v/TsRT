@@ -104,10 +104,10 @@ impl<'a> Checker<'a> {
     fn local_to_exception_region(&self, symbol: u32, region: u32) -> bool {
         // A function receiver can have a flow fact but no local declaration.
         let Some(binding) = self.bound.symbols.get(symbol as usize) else { return false; };
-        let scope = binding.scope_id;
-        let owner = self.ast.node(self.bound.scopes[scope as usize].node_id);
+        // A shared namespace export table does not belong to a local block.
+        let owner = &self.bound.scopes[binding.scope_id as usize];
         let boundary = self.ast.node(region);
-        owner.pos >= boundary.pos && owner.end <= boundary.end
+        owner.node_id != NONE && owner.pos >= boundary.pos && owner.end <= boundary.end
     }
 
     fn guard_exception_region(&self, region: u32, writes: bool, jumps: bool) -> Result<(), CheckError> {
@@ -142,13 +142,32 @@ impl<'a> Checker<'a> {
 
     // Both the normal and exceptional edges must see the declared type.
     // A strict uninitialized local also needs definite assignment information.
-    fn stable_exception_target(&self, symbol: u32) -> bool {
+    fn stable_exception_target(&self, base: u32, target: u32, mut symbol: u32) -> bool {
+        if base != target {
+            let access = self.ast.node(target);
+            if self.opts.strict_null_checks || access.kind != NODE_PROPERTY_ACCESS_EXPRESSION
+                || access.first_child != base || self.bound.symbols[symbol as usize].flags & SYMBOL_VALUE != SYMBOL_VALUE_MODULE
+            {
+                return false;
+            }
+            let name = self.ast.node(base).next_sibling;
+            let Some(export) = self.bound.lookup_export(self.bytes, symbol, self.node_bytes(name)) else { return false; };
+            symbol = export;
+        }
         let decl = self.bound.symbols[symbol as usize].value_decl;
         if decl == NONE || self.ast.node(decl).kind != NODE_VARIABLE_DECLARATION || self.has_active_flow(symbol) {
             return false;
         }
         let (_, annotation, init) = split_var_decl(self.ast, decl);
-        annotation != NONE && match self.sym_types[symbol as usize] {
+        let ty = self.sym_types[symbol as usize];
+        if base != target {
+            return annotation != NONE && self.is_struct_object(ty);
+        }
+        if annotation == NONE {
+            return init != NONE && ty == TY_STRING && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST == 0
+                && is_string_literal_expression(self.ast.node(unwrap_parens(self.ast, init)).kind);
+        }
+        match ty {
             TY_ANY => true,
             TY_NUMBER | TY_STRING => !self.opts.strict_null_checks || init != NONE,
             _ => false,
@@ -210,9 +229,9 @@ impl<'a> Checker<'a> {
             let allowed = self.ast.node(base).kind == Kind::Identifier as u16 && self.bound.resolve(
                 self.bytes, scope, self.node_bytes(base),
             ).is_some_and(|symbol| self.local_to_exception_region(symbol, region)
-                || target == base && node.kind == NODE_BINARY_EXPRESSION
+                || node.kind == NODE_BINARY_EXPRESSION
                     && self.ast.node(self.ast.node(target).next_sibling).kind == Kind::EqualsToken as u16
-                    && self.stable_exception_target(symbol));
+                    && self.stable_exception_target(base, target, symbol));
             if !allowed {
                 return Err(CheckError { pos: self.ast.first_token_start(target), reason: "outer assignment across an exception boundary" });
             }

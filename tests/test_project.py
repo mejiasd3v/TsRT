@@ -430,6 +430,22 @@ const flag: number = host.ready && enabled();
     ]
 
     put(source, """\
+interface Settings { id: number }
+declare function load(): Settings;
+namespace App { export let settings: Settings; }
+function restore() {
+    try { App.settings = load(); }
+    catch { App.settings = "bad"; }
+    finally { const bad: string = App.settings.id; }
+}
+""")
+    assert DIAGNOSTIC.findall(check("loose.json", 2)) == [
+        "source.ts(6,13): error TS2322", "source.ts(7,21): error TS2322",
+    ]
+    strict = run(compiler, directory, "-p", "base.json", *FLAGS, libs=libraries)
+    assert strict.returncode == 1 and "outer assignment across an exception boundary" in strict.stderr, strict
+
+    put(source, """\
 declare function stamp(): number;
 declare function on(): boolean;
 declare const key: string;

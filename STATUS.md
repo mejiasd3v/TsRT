@@ -20,7 +20,9 @@ A union in an interface member can refer to a later interface that specializes a
 
 The checker also supports selected optional callback guards and defaults, string guards with boolean or numeric results, and string-only constant template substitutions up to 1 MiB. A project can spread the default library's unaugmented `Array<T>` and `ReadonlyArray<T>` values. User-defined iterators and general template literal types remain unsupported. Diagnostics after reassigning a narrowed callback can differ from TypeScript. Comparing a constant string or template with a different literal can miss TS2367.
 
-The checker allows selected direct assignments to explicit `number`, `string` and `any` variables across exception boundaries, and computed loop writes on `any` receivers with no active flow facts. Boolean writes that can narrow to `true` or `false` across a try block remain unsupported. With `strictNullChecks` off, a method can guard a callback using `&&`.
+The checker allows selected direct assignments across exception boundaries to explicit `number`, `string` and `any` variables and to mutable strings inferred from string literals. With `strictNullChecks` off, a direct assignment like `App.settings = load()` can also update a namespace export with an explicit object type. The target must have no active flow facts. Even an earlier assignment that leaves its type unchanged can prevent another write. Boolean writes that can narrow to `true` or `false` across a try block remain unsupported.
+
+The checker allows computed loop writes on `any` receivers with no active flow facts. With `strictNullChecks` off, a method can guard a callback using `&&`.
 
 The checker decodes common escapes, two-digit hex and four-digit Unicode scalar escapes in literal values and template fragments. It normalizes raw template line breaks to LF while preserving the original spelling in JavaScript. Quoted property declarations support a single escape as the whole name. Mixed escaped names, surrogate escapes and escaped binding names remain unsupported. Mapped keys and `in` guards need a plain source spelling for generated strings longer than 16 UTF-8 bytes.
 
