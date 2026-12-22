@@ -83,3 +83,28 @@ function checkEntry(entry: Entry) {
     const absent: undefined = entry.parent;
     const wrong: Identifier = entry.parent;
 }
+
+function checkMasks(entry: Entry, flags: number, name?: Identifier) {
+    if (entry.initializer || name || flags & 8 || isName(entry.parent)) return;
+    const init: undefined = entry.initializer;
+    const missing: undefined = entry.parent;
+    const wrong: Identifier = name;
+}
+function nestedMask(entry: Entry, flags: number) {
+    if (!flags && (entry.initializer || flags & 2)) {
+        const possible: Identifier = entry.initializer;
+    }
+    if (!entry.parent || flags & 8) return;
+    const name: Identifier = entry.parent;
+}
+interface ModuleFlags { flags: number; enabled?: boolean; }
+function checkModules(a: ModuleFlags, b: ModuleFlags) {
+    if (a.flags & 8 && b.flags & 8 && a.enabled && !b.enabled) {
+        const yes: true = a.enabled;
+        const no: false = b.enabled;
+    }
+}
+function repeatedMask(flags: number, name?: Identifier) {
+    if (name || !name || flags & 8) return;
+    const absent: never = name;
+}

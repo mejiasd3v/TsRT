@@ -30,7 +30,7 @@ impl<'a> Checker<'a> {
         if !matches!(access.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION) {
             return;
         }
-        if let Some(Ok(method)) = self.value_condition_guard(right, access) {
+        if let Some(Ok(method)) = self.value_condition_guard(right, access, false) {
             if method.key.symbol == root.key.symbol && method.key.property != NONE
                 && self.callable_type(method.when_true).is_some()
             {
@@ -289,10 +289,7 @@ impl<'a> Checker<'a> {
         let pos = self.ast.first_token_start(left_node);
         if matches!(left_kind, NODE_OBJECT_LITERAL_EXPRESSION | NODE_ARRAY_LITERAL_EXPRESSION) {
             self.error_at(pos, DIAG_ALWAYS_TRUTHY);
-        } else if left_kind == Kind::NullKeyword as u16 || left_kind == Kind::Identifier as u16
-            && self.node_bytes(left_node) == UNDEFINED_VALUE_NAME
-            && self.bound.resolve(self.bytes, self.current_scope, UNDEFINED_VALUE_NAME).is_none()
-        {
+        } else if self.is_nullish_literal(left_node) {
             self.error_at(pos, DIAG_ALWAYS_FALSY);
         }
         let literal = if guarded_number { self.literal_origin(right_id) } else { unwrap_parens(self.ast, right_id) };
@@ -489,6 +486,48 @@ impl<'a> Checker<'a> {
         let scratch = self.union_scratch.len();
         for arm in parts { self.push_union_arm(arm); }
         Some(self.finish_union(scratch))
+    }
+
+    #[inline]
+    pub(super) fn check_binary_operand(
+        &mut self, id: u32, or: bool, condition: bool, context: u32, left: u32,
+    ) -> Result<u32, CheckError> {
+        let saved = self.condition_root;
+        if condition { self.condition_root = unwrap_parens(self.ast, id); }
+        let result = if or { self.check_fallback_operand(id, context, left) } else { self.check_expr(id) };
+        if condition { self.condition_root = saved; }
+        result
+    }
+
+    fn is_logical_or(&self, id: u32) -> bool {
+        self.binary_operator(id).is_some_and(|op| op.kind == Kind::BarBarToken as u16)
+    }
+
+    fn logical_test_operand(&self, id: u32, ty: u32) -> bool {
+        if self.is_logical_or(id) {
+            return self.union_range(ty).is_some_and(|(start, end)| self.type_list[start..end].iter()
+                .all(|&arm| matches!(arm, TY_UNDEFINED | TY_TRUE | TY_FALSE | TY_BOOLEAN | TY_NUMBER)
+                    || self.truthy_object(arm)));
+        }
+        if ty == TY_NUMBER {
+            return self.guarded_number(id, ty) || self.binary_operator(id).is_some_and(|op| op_category(op.kind) == 5);
+        }
+        if matches!(ty, TY_BOOLEAN | TY_TRUE | TY_FALSE) || self.optional_boolean(ty) {
+            let n = self.ast.node(unwrap_parens(self.ast, id));
+            return self.flow_key(id).is_some() || n.kind == NODE_CALL_EXPRESSION
+                || n.kind == NODE_PREFIX_UNARY_EXPRESSION && n.flags == Kind::ExclamationToken as u16
+                || self.binary_operator(id).is_some_and(|op| op.kind == Kind::AmpersandAmpersandToken as u16);
+        }
+        self.flow_key(id).is_some() && self.truthy_object(self.method_without_optional(ty))
+    }
+
+    pub(super) fn chained_condition(&self, or: bool, left_id: u32, left: u32, right_id: u32, right: u32) -> bool {
+        // Keep plain boolean predicates on their existing path. For &&
+        // handle a guarded fallback or a masked flag testing a member.
+        if left == TY_BOOLEAN && right == TY_BOOLEAN { return false; }
+        let fallback = (left == TY_BOOLEAN || self.is_logical_or(left_id)) && self.is_logical_or(right_id);
+        let flag = self.guarded_number(left_id, left) && self.flow_key(right_id).is_some();
+        (or || fallback || flag) && self.logical_test_operand(left_id, left) && self.logical_test_operand(right_id, right)
     }
 
     pub(super) fn comparison_mask_fallback(&mut self, left_id: u32, left: u32, right_id: u32, right: u32) -> Option<u32> {

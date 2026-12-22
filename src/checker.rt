@@ -2843,10 +2843,14 @@ impl<'a> Checker<'a> {
     }
 
     fn condition_guard(&mut self, id: u32) -> Result<Option<Guard>, CheckError> {
+        self.operand_guard(id, false)
+    }
+
+    fn operand_guard(&mut self, id: u32, logical_test: bool) -> Result<Option<Guard>, CheckError> {
         let node = unwrap_non_null(self.ast, id);
         let n = *self.ast.node(node);
         if n.kind == NODE_PREFIX_UNARY_EXPRESSION && n.flags == Kind::ExclamationToken as u16 {
-            return Ok(self.condition_guard(n.first_child)?.map(Guard::negated));
+            return Ok(self.operand_guard(n.first_child, logical_test)?.map(Guard::negated));
         }
         if n.kind == NODE_CALL_EXPRESSION {
             if let Some(argument) = self.predicate_arguments.get(node as usize).copied().flatten() {
@@ -2873,7 +2877,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        match self.value_condition_guard(id, n) {
+        match self.value_condition_guard(id, n, logical_test) {
             Some(guard) => guard.map(Some),
             None => Ok(None),
         }
@@ -2915,7 +2919,7 @@ impl<'a> Checker<'a> {
             && self.is_same_function_scope(self.current_scope, sym.scope_id)
     }
 
-    fn value_condition_guard(&mut self, id: u32, n: parser::Node) -> Option<Result<Guard, CheckError>> {
+    fn value_condition_guard(&mut self, id: u32, n: parser::Node, logical_test: bool) -> Option<Result<Guard, CheckError>> {
         if n.kind != NODE_BINARY_EXPRESSION {
             if !matches!(n.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
                 && n.kind != Kind::Identifier as u16
@@ -2935,6 +2939,13 @@ impl<'a> Checker<'a> {
                     return Some(Ok(guard));
                 }
             }
+            if logical_test && ty == TY_BOOLEAN && key.property != NONE {
+                let no = if self.opts.strict_null_checks { TY_FALSE } else { TY_BOOLEAN };
+                return Some(Ok(Guard::new(key, TY_TRUE, no, false)));
+            }
+            if logical_test && matches!(ty, TY_NULL | TY_UNDEFINED | TY_FALSE) {
+                return Some(Ok(Guard::new(key, TY_NEVER, ty, false)));
+            }
             let (start, end) = match self.union_range(ty) {
                 Some(range) => range,
                 None if key.property != NONE && self.negate_value(ty) == TY_FALSE => {
@@ -2950,10 +2961,11 @@ impl<'a> Checker<'a> {
                 }
             }
             let when_true = self.finish_union(scratch);
+            let object_test = key.property != NONE || logical_test;
             for i in start..end {
                 let arm = self.type_list[i];
                 if !matches!(arm, TY_TRUE | TY_SYMBOL)
-                    && (key.property == NONE || self.negate_value(arm) != TY_FALSE)
+                    && (!object_test || self.negate_value(arm) != TY_FALSE)
                 {
                     self.push_union_arm(if arm == TY_BOOLEAN { TY_FALSE } else { arm });
                 }
@@ -15956,13 +15968,18 @@ impl<'a> Checker<'a> {
             || self.string_literal_bytes(ty).is_some_and(|text| text.is_empty())
     }
 
+    fn is_nullish_literal(&self, token: u32) -> bool {
+        let kind = self.ast.node(token).kind;
+        kind == Kind::NullKeyword as u16
+            || (kind == Kind::Identifier as u16 && self.node_bytes(token) == UNDEFINED_VALUE_NAME
+                && self.bound.resolve(self.bytes, self.current_scope, UNDEFINED_VALUE_NAME).is_none())
+    }
+
     fn check_loose_nullish_logic(&mut self, left_id: u32, left: u32, right: u32, op: u16) -> u32 {
         let token = unwrap_parens(self.ast, left_id);
         let kind = self.ast.node(token).kind;
         let pos = self.ast.first_token_start(token);
-        let static_nullish = kind == Kind::NullKeyword as u16
-            || (kind == Kind::Identifier as u16 && self.node_bytes(token) == UNDEFINED_VALUE_NAME
-                && self.bound.resolve(self.bytes, self.current_scope, UNDEFINED_VALUE_NAME).is_none());
+        let static_nullish = self.is_nullish_literal(token);
         if op == Kind::QuestionQuestionToken as u16 {
             if static_nullish {
                 self.error_at(pos, DIAG_ALWAYS_NULLISH);
@@ -16091,19 +16108,17 @@ impl<'a> Checker<'a> {
             }
             let left_pos = self.ast.first_token_start(left_id);
             let or = op_kind == Kind::BarBarToken as u16;
-            let left = if or {
-                self.check_fallback_operand(left_id, context, TY_UNRESOLVED)?
-            } else {
-                self.check_expr(left_id)?
-            };
+            let and = op_kind == Kind::AmpersandAmpersandToken as u16;
+            let condition = id == self.condition_root && (or || and);
+            let before_left = self.flow_facts.len();
+            let left = self.check_binary_operand(left_id, or, condition, context, TY_UNRESOLVED)?;
             let right_pos = self.ast.first_token_start(right_id);
             let flow_checkpoint = self.flow_facts.len();
-            let and = op_kind == Kind::AmpersandAmpersandToken as u16;
             let captured_mask = if and && id == self.condition_root && left == TY_BOOLEAN {
                 self.captured_mask_guard(left_id, right_id)
             } else { None };
             let left_guard = if captured_mask.is_some() { captured_mask }
-                else if and || or { self.condition_guard(left_id)? } else { None };
+                else if and || or { self.operand_guard(left_id, condition)? } else { None };
             self.apply_condition_guard(left_id, left_guard, and);
             let fallback = if or && is_callable_expression(self.ast.node(unwrap_parens(self.ast, right_id)).kind) {
                 let primary = self.single_callable_context(left, false);
@@ -16114,10 +16129,8 @@ impl<'a> Checker<'a> {
             let right = if let Some(primary) = fallback {
                 let expected = if context == TY_UNRESOLVED { primary } else { context };
                 self.check_callable_expression(unwrap_parens(self.ast, right_id), expected)?
-            } else if or {
-                self.check_fallback_operand(right_id, context, left)?
             } else {
-                self.check_expr(right_id)?
+                self.check_binary_operand(right_id, or, condition, context, left)?
             };
             // In a false branch of obj.field || test(), both the member
             // and the call are falsy. Preserve their facts independently.
@@ -16129,8 +16142,10 @@ impl<'a> Checker<'a> {
                 let primary = self.method_without_optional(left);
                 self.comparison_operand(primary).then_some(primary)
             } else { None };
-            if (and || or) && object_fallback.is_none() && !self.predicate_arguments.is_empty() {
-                let compound = match self.condition_guard(right_id) {
+            let chained_test = condition && self.chained_condition(or, left_id, left, right_id, right)
+                && !self.flow_facts[before_left..].iter().any(|fact| fact.assignment);
+            if (and || or) && !chained_test && object_fallback.is_none() && !self.predicate_arguments.is_empty() {
+                let compound = match self.operand_guard(right_id, condition) {
                     Ok(right_guard) if left_guard.is_some_and(|g| g.predicate) || right_guard.is_some_and(|g| g.predicate) => {
                         Some(self.combine_predicate_conditions(id, left_guard, right_guard, and, flow_checkpoint))
                     }
@@ -16149,7 +16164,7 @@ impl<'a> Checker<'a> {
                 && self.ast.node(unwrap_parens(self.ast, right_id)).kind == Kind::Identifier as u16
                 && !left_guard.is_some_and(|guard| guard.predicate);
             if (and || or) && self.condition_guards.get(id as usize).is_none_or(|guard| guard.is_none()) {
-                let preserve_fallback = mask_fallback || object_fallback.is_some() || comparison_mask.is_some();
+                let preserve_fallback = mask_fallback || object_fallback.is_some() || comparison_mask.is_some() || chained_test;
                 self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint, preserve_fallback)?;
             }
             let structural_and = if and {
@@ -16179,6 +16194,9 @@ impl<'a> Checker<'a> {
                 }
                 return Ok(TY_BOOLEAN);
             }
+            // A surrounding condition observes only truthiness. The guard above
+            // records which operands are narrowed on each branch.
+            if chained_test { return Ok(self.union_of(left, right)); }
             if or {
                 if let Some(ty) = comparison_mask { return Ok(ty); }
                 if let Some(primary) = object_fallback {
@@ -16361,8 +16379,7 @@ impl<'a> Checker<'a> {
                 if operand_ty == TY_VOID {
                     self.error_at(op_pos, DIAG_VOID_TRUTHINESS);
                 } else if !self.opts.reject_extended_syntax
-                    && (operand_ty == TY_NULL || operand_ty == TY_UNDEFINED)
-                    && !computed
+                    && self.is_nullish_literal(unwrap_parens(self.ast, operand))
                 {
                     self.error_at(op_pos, DIAG_ALWAYS_FALSY);
                 }
@@ -17299,8 +17316,8 @@ impl<'a> Checker<'a> {
     }
 
     fn check_condition(&mut self, cond: u32) -> Result<u16, CheckError> {
-        // Only this outer expression has its result consumed solely for
-        // truthiness. A nested expression may also supply a value.
+        // Only truthiness is observed here and in the operands of
+        // short-circuit conditions. Other nested expressions supply values.
         let saved = self.condition_root;
         self.condition_root = unwrap_parens(self.ast, cond);
         let checked = self.check_expr(cond);
