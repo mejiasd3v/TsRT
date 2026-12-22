@@ -17434,7 +17434,7 @@ impl<'a> Checker<'a> {
         // A for-of can exit after any iteration. Only accept a direct
         // bitwise update, without conditional writes or early exits.
         let update = if for_of && list != NONE {
-            let Some(expr) = self.single_loop_binary(body) else { return false; };
+            let Some(expr) = self.loop_tail_binary(body, true) else { return false; };
             expr
         } else if loop_node.kind == NODE_WHILE_STATEMENT && self.ast.node(loop_node.first_child).kind == Kind::TrueKeyword as u16 {
             NONE
@@ -17711,12 +17711,15 @@ impl<'a> Checker<'a> {
         Ok(rhs_flow)
     }
 
-    fn single_loop_binary(&self, body: u32) -> Option<u32> {
+    fn loop_tail_binary(&self, body: u32, single: bool) -> Option<u32> {
         let mut stmt = self.ast.node(body);
         if stmt.kind == NODE_BLOCK {
             if stmt.first_child == NONE { return None; }
             stmt = self.ast.node(stmt.first_child);
-            if stmt.next_sibling != NONE { return None; }
+            while stmt.next_sibling != NONE {
+                if single { return None; }
+                stmt = self.ast.node(stmt.next_sibling);
+            }
         }
         if stmt.kind != NODE_EXPRESSION_STATEMENT { return None; }
         let id = unwrap_parens(self.ast, stmt.first_child);
@@ -17727,7 +17730,7 @@ impl<'a> Checker<'a> {
     // different object at the next condition test, even when the object
     // type stays the same. Drop the old instance's property narrowings.
     fn widen_loop_object(&mut self, body: u32) -> Option<u32> {
-        let assignment = self.ast.node(self.single_loop_binary(body)?);
+        let assignment = self.ast.node(self.loop_tail_binary(body, true)?);
         let lhs = self.ast.node(assignment.first_child);
         if lhs.kind != Kind::Identifier as u16 || self.ast.node(lhs.next_sibling).kind != Kind::EqualsToken as u16 {
             return None;
@@ -17741,6 +17744,53 @@ impl<'a> Checker<'a> {
         }
         self.record_assignment_flow(key, ty);
         Some(key.symbol)
+    }
+
+    // At the first test the variable holds its initial object. On the
+    // back edge the final call supplies the other member of the union.
+    fn widen_loop_union(&mut self, body: u32) -> Option<u32> {
+        let assign = self.ast.node(self.loop_tail_binary(body, false)?);
+        let lhs = self.ast.node(assign.first_child);
+        let op = self.ast.node(lhs.next_sibling);
+        if op.kind != Kind::EqualsToken as u16 || lhs.kind != Kind::Identifier as u16 {
+            return None;
+        }
+        let call = self.ast.node(unwrap_parens(self.ast, op.next_sibling));
+        if call.kind != NODE_CALL_EXPRESSION || self.ast.node(call.first_child).kind != Kind::Identifier as u16 {
+            return None;
+        }
+        let scope = self.node_scope[body as usize];
+        let scope = if scope == NONE { self.current_scope } else { scope };
+        let symbol = self.bound.resolve(self.bytes, scope, self.node_bytes(assign.first_child))?;
+        let key = FlowKey::root(symbol);
+        let ty = self.sym_types[symbol as usize];
+        let (start, end) = self.union_range(ty)?;
+        if end - start != 2 || !self.is_struct_object(self.type_list[start]) || !self.is_struct_object(self.type_list[start + 1])
+            || !self.has_active_flow(symbol) || self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0
+            || !self.is_same_function_scope(self.current_scope, self.bound.symbols[symbol as usize].scope_id)
+        {
+            return None;
+        }
+        let current = self.guard_value_type(key, self.ast.first_token_start(assign.first_child))?;
+        let callee = self.bound.resolve(self.bytes, scope, self.node_bytes(call.first_child))?;
+        if self.bound.symbols[callee as usize].flags & SYMBOL_FUNCTION == 0 || self.function_overload_group(callee).is_some() {
+            return None;
+        }
+        let function = self.functions.get(self.sym_fn_id[callee as usize] as usize)?;
+        if function.ret_type_node == NONE || function.signature_flags & CALLABLE_TYPE_COUNT_MASK != 0 || function.ret_ty == current
+            || !self.type_list[start..end].contains(&current) || !self.type_list[start..end].contains(&function.ret_ty)
+        {
+            return None;
+        }
+        let checkpoint = self.flow_facts.len();
+        self.record_assignment_flow(key, ty);
+        // A property present on only one arm cannot be reset on the union.
+        // Keeping its error type would suppress later diagnostics.
+        if self.flow_facts[checkpoint..].iter().any(|fact| fact.ty == TY_ERROR) {
+            self.rewind_flow(checkpoint);
+            return None;
+        }
+        Some(symbol)
     }
 
     fn check_loop_statement(&mut self, id: u32, list: u32, body: u32) -> Result<(), CheckError> {
@@ -17767,11 +17817,18 @@ impl<'a> Checker<'a> {
             _ => (NONE, NONE),
         };
         let iteration = node.kind == NODE_FOR_IN_STATEMENT || node.kind == NODE_FOR_OF_STATEMENT;
-        let widened_object = if self.has_property_flow && node.kind == NODE_WHILE_STATEMENT
+        let mut widened_object = NONE;
+        let mut widened_union = false;
+        if node.kind == NODE_WHILE_STATEMENT
             && self.ast.node(unwrap_parens(self.ast, condition)).kind != Kind::FalseKeyword as u16
         {
-            self.widen_loop_object(body).unwrap_or(NONE)
-        } else { NONE };
+            if let Some(symbol) = self.widen_loop_union(body) {
+                widened_object = symbol;
+                widened_union = true;
+            } else if self.has_property_flow {
+                widened_object = self.widen_loop_object(body).unwrap_or(NONE);
+            }
+        }
         let after_initializer = if iteration {
             self.check_iteration_header(id, list)?
         } else {
@@ -17798,12 +17855,22 @@ impl<'a> Checker<'a> {
         let mut guard = None;
         if condition != NONE && !is_do {
             condition_kind = self.check_condition(condition)?;
+            if widened_union && self.reachable != Reach::Dead && self.flow_facts[start..].iter().any(|fact| {
+                fact.assignment && fact.key.symbol == widened_object && fact.key.property == NONE
+            }) {
+                return Err(CheckError { pos: self.ast.first_token_start(condition), reason: "assignment in widened loop condition" });
+            }
             guard = self.condition_guard(condition)?;
             self.apply_condition_guard(condition, guard, true);
             self.reachable = was_reachable.when(condition_kind != Kind::FalseKeyword as u16);
         }
         self.check_statement(body)?;
         let frame = self.loop_frames.last().unwrap();
+        // Widening accounts for a single back edge, through the tail call.
+        // A continue can bypass it even after an inner loop discards its facts.
+        if widened_union && (self.reachable != Reach::Live || frame.continues != Reach::Dead) {
+            return Err(CheckError { pos: frame.entry_pos, reason: "widened loop requires a single reachable back edge" });
+        }
         if frame.breaks != Reach::Dead && !frame.write_only_enums.is_empty() {
             return Err(CheckError { pos: frame.entry_pos, reason: "loop break after changing entry flow" });
         }

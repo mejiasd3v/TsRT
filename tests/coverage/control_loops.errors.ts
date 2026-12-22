@@ -27,3 +27,19 @@ function iterationErrors(items: number[], flag: boolean, record: {p: number}): v
     for (let local = 1; flag; ++local) {}
     const missing = local;
 }
+
+interface SimpleName { tag: "simple"; text: string; }
+interface QualifiedName { tag: "qualified"; left: ParsedName; }
+type ParsedName = SimpleName | QualifiedName;
+declare function qualify(name: ParsedName): QualifiedName;
+declare function more(): boolean;
+function readName(first: SimpleName): ParsedName {
+    let name: ParsedName = first;
+    while (more()) {
+        const atEntry: SimpleName = name;
+        if (more()) break;
+        name = qualify(name);
+    }
+    const after: SimpleName = name;
+    return name;
+}

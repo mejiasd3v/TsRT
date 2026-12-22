@@ -89,7 +89,18 @@ def main():
                 print("Checked 1 supported array input")
             # Unsupported inputs must fail explicitly with no partial JS.
             source = Path(output) / "unsupported.ts"
+            loop = (
+                'interface Id { tag: "id"; note?: string; } interface Qualified { tag: "qualified"; left: Name; } '
+                'type Name = Id | Qualified; declare function next(): boolean; declare function qualify(n: Name): Qualified; '
+                'function parse(first: Id) { let name: Name = first; '
+            )
             unsupported = (
+                loop + 'if (!name.note) return; while (next()) { name = qualify(name); } '
+                'if (name.tag === "id") name.note.nope; }',
+                loop + 'while (next()) { if (name.tag === "qualified") { const left = name.left; name = left; continue; } '
+                'name = qualify(name); } }',
+                loop + 'outer: while (next()) { while (name.tag === "qualified") { if (next()) continue outer; '
+                'const left = name.left; name = left; } name = qualify(name); } }',
                 "const xs = new C(...a);", "function f() { return 1;", "let n: Date = 2;",
                 "let b: boolean = false; try { b = true; } finally {} const v: true = b;",
                 "declare enum E { A = 0, B = 1 } let e: E; e = E.A; while (true) { const a: E.A = e; e |= E.B; }",
