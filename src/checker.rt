@@ -5853,6 +5853,19 @@ impl<'a> Checker<'a> {
         eq
     }
 
+    fn is_empty_type_literal(&self, ty: u32) -> bool {
+        let empty = |part| {
+            if !self.is_empty_object_shape(part) { return false; }
+            let sym = self.struct_types[(part - TY_STRUCT_BASE) as usize].type_sym_id;
+            sym == NONE || self.bound.symbols[sym as usize].flags & SYMBOL_TYPE_ALIAS != 0
+        };
+        if let Some(slot) = self.intersection(ty) {
+            let start = slot.prop_start as usize;
+            return self.type_list[start..start + slot.prop_count as usize].iter().all(|&part| empty(part));
+        }
+        empty(ty)
+    }
+
     fn is_assignable(&mut self, target: u32, source: u32) -> bool {
         let target = self.unwrap_no_infer(target);
         let source = self.unwrap_no_infer(source);
@@ -5911,6 +5924,16 @@ impl<'a> Checker<'a> {
             return true;
         }
         if let Some((start, end)) = self.union_range(target) {
+            // Under strict null checks, {} | null | undefined covers
+            // unknown as a whole even though no individual arm does.
+            if source == TY_UNKNOWN && self.opts.strict_null_checks {
+                let arms = &self.type_list[start..end];
+                if arms.contains(&TY_NULL) && arms.contains(&TY_UNDEFINED)
+                    && arms.iter().any(|&ty| self.is_empty_type_literal(ty))
+                {
+                    return true;
+                }
+            }
             let mut i = start;
             while i < end {
                 let arm = self.type_list[i];
@@ -5999,6 +6022,9 @@ impl<'a> Checker<'a> {
             if let Some(result) = self.string_mapping_relation(target, source) {
                 return result;
             }
+        }
+        if source == TY_UNKNOWN && self.opts.strict_null_checks && self.is_empty_object_shape(target) {
+            return false;
         }
         if target == self.non_primitive && target != TY_UNRESOLVED {
             return self.is_for_in_object(source);
@@ -12023,7 +12049,7 @@ impl<'a> Checker<'a> {
                     }
                     let inner_arg = unwrap_parens(self.ast, arg_id);
                     let ik = self.ast.node(inner_arg).kind;
-                    if want >= TY_STRUCT_BASE
+                    if ik == NODE_CALL_EXPRESSION || want >= TY_STRUCT_BASE
                         && (matches!(ik, NODE_OBJECT_LITERAL_EXPRESSION | NODE_ARRAY_LITERAL_EXPRESSION)
                             || is_callable_expression(ik))
                     {
@@ -13019,6 +13045,8 @@ impl<'a> Checker<'a> {
         let before = self.diagnostics.len();
         let mut inputs = Vec::new();
         let mut inferred_callback = false;
+        let mut recovery = TY_ERROR;
+        let mut failed_inference = false;
         let mut i = 0usize;
         while i < supplied {
             let argument = self.arg_nodes_buf[nodes + i];
@@ -13032,9 +13060,19 @@ impl<'a> Checker<'a> {
             let arg = argument.node;
             let inner = unwrap_parens(self.ast, arg);
             if is_callable_expression(self.ast.node(inner).kind) {
-                let context = self.overload_callback_context(overload, supplied, type_arg_count, i, inner, &inputs)?;
-                inferred_callback |= !inputs.is_empty() && context != TY_UNRESOLVED;
-                let checked = self.check_callable_expression(inner, context)?;
+                let (expected, merged) = self.overload_callback_context(
+                    overload, supplied, type_arg_count, i, inner, &inputs, context,
+                )?;
+                let checked = self.check_callable_expression(inner, expected)?;
+                inferred_callback |= !inputs.is_empty() && expected != TY_UNRESOLVED;
+                if let Some(contextual) = merged {
+                    // When every candidate fails, a context-sensitive callback
+                    // cannot supply U. Use the call's context or unknown.
+                    if contextual {
+                        recovery = if context == TY_UNRESOLVED { TY_UNKNOWN } else { context };
+                    }
+                    failed_inference = self.callable_type(checked).is_some_and(|sig| sig.type_sym_id == TY_ERROR);
+                }
                 self.arg_nodes_buf[nodes + i].ty = checked;
             } else {
                 let actual = self.check_expr(arg)?;
@@ -13057,7 +13095,6 @@ impl<'a> Checker<'a> {
         // Keep errors in the callback body. A usable return type can still
         // diagnose an incompatible assignment at the call site.
         let before = self.diagnostics.len();
-        let mut recovery = TY_ERROR;
         let mut failure_pos = pos;
         for relation in [TypeRelation::OverloadSubtype, TypeRelation::Assignment] {
             for prioritize_literals in [true, false] {
@@ -13078,7 +13115,7 @@ impl<'a> Checker<'a> {
                     self.relation = previous;
                     let ret = result?;
                     if self.diagnostics.len() == before {
-                        return Ok(ret);
+                        return Ok(if failed_inference { TY_ERROR } else { ret });
                     }
                     // With equal arity the first generic candidate supplies
                     // the recovery type, the last supplies the diagnostic.
@@ -13101,13 +13138,43 @@ impl<'a> Checker<'a> {
         self.type_list[start..end].iter().any(|&ty| self.literal_base(ty) != ty)
     }
 
+    fn callback_parameters(&self, expression: u32) -> (usize, bool) {
+        // Only declared parameters consume context. A rest parameter
+        // observes the entire suffix, and an explicit this consumes no slot.
+        let (_, first_node) = callable_expression_head(self.ast, expression);
+        let (mut child, _) = self.skip_type_parameters(first_node);
+        if self.explicit_receiver_parameter(child) {
+            child = self.ast.node(child).next_sibling;
+        }
+        let mut used = 0usize;
+        let mut contextual = false;
+        while child != NONE && self.ast.node(child).kind == NODE_PARAMETER {
+            let parameter = self.ast.parameter_parts(child);
+            contextual |= parameter.type_node == NONE;
+            if parameter.rest != NONE { return (usize::MAX, contextual); }
+            used += 1;
+            child = self.ast.node(child).next_sibling;
+        }
+        // A returned arrow can depend on context even if the outer
+        // callback has no parameters of its own.
+        if !contextual && child != NONE && self.ast.node(child).kind == Kind::EqualsGreaterThanToken as u16 {
+            let body = unwrap_parens(self.ast, self.ast.node(child).next_sibling);
+            if is_callable_expression(self.ast.node(body).kind) {
+                contextual = self.callback_parameters(body).1;
+            }
+        }
+        (used, contextual)
+    }
+
     fn overload_callback_context(
         &mut self, overload: StructType, supplied: usize, type_args: u32, index: usize, expression: u32,
-        inputs: &[(usize, u32)],
-    ) -> Result<u32, CheckError> {
+        inputs: &[(usize, u32)], target: u32,
+    ) -> Result<(u32, Option<bool>), CheckError> {
         let start = overload.prop_start as usize;
         let pos = self.ast.first_token_start(expression);
+        let (used, contextual) = self.callback_parameters(expression);
         let mut common: Option<StructType> = None;
+        let mut result_parameter = None;
         let mut result = TY_UNRESOLVED;
         for i in start..start + overload.prop_count as usize {
             let Some(candidate) = self.callable_type(self.type_list[i]) else { continue; };
@@ -13148,32 +13215,56 @@ impl<'a> Checker<'a> {
             {
                 return Err(CheckError { pos, reason: "generic, rest or receiver callback in overload resolution" });
             }
+            // For a final callback returning the overload's own U, distinct
+            // unbound declarations of U can share a context with no result
+            // constraint. The checked body will infer U for each candidate.
+            let ret = callback.type_sym_id;
+            let variable = if ret == candidate.type_sym_id && self.is_type_parameter(ret)
+                && type_args == 0 && index + 1 == supplied && !inputs.is_empty()
+            {
+                let info = self.struct_types[(ret - TY_STRUCT_BASE) as usize];
+                if info.prop_start == TY_UNRESOLVED && info.prop_count == TY_UNRESOLVED {
+                    (0..count).find(|j| self.type_list[(candidate.prop_start + j) as usize] == ret)
+                } else { None }
+            } else { None };
             if let Some(first) = common {
                 let a = first.prop_start as usize;
                 let b = callback.prop_start as usize;
-                let count = first.prop_count as usize;
+                let count = used.min(first.prop_count as usize);
                 if first.prop_count != callback.prop_count
                     || (first.table_mask ^ callback.table_mask) & (OPTIONAL_PARAMETER_MASK | REST_PARAMETER) != 0
                     || self.type_list[a..a + count] != self.type_list[b..b + count]
                 {
                     return Err(CheckError { pos, reason: "different contextual callback parameters in overload resolution" });
                 }
-                if result != callback.type_sym_id {
-                    if !self.simple_overload_callback_result(result) || !self.simple_overload_callback_result(callback.type_sym_id) {
+                if result != ret {
+                    if result_parameter.is_some() && result_parameter == variable {
+                        result = TY_UNRESOLVED;
+                        continue;
+                    }
+                    if result == TY_UNRESOLVED || !self.simple_overload_callback_result(result) || !self.simple_overload_callback_result(ret) {
                         return Err(CheckError { pos, reason: "different contextual callback results in overload resolution" });
                     }
-                    result = self.union_of(result, callback.type_sym_id);
+                    result = self.union_of(result, ret);
                 }
             } else {
-                result = callback.type_sym_id;
+                result = ret;
+                result_parameter = variable;
                 common = Some(callback);
             }
         }
-        let Some(signature) = common else { return Ok(TY_UNRESOLVED); };
+        let Some(signature) = common else { return Ok((TY_UNRESOLVED, None)); };
+        // Use the call's target to preserve literals and type nested functions.
+        // This is a contextual signature only. Each overload still infers U
+        // from the checked body and tests its own arguments.
+        let merged = (result == TY_UNRESOLVED).then_some(contextual);
+        if merged.is_some() && (target >= TY_STRUCT_BASE || matches!(target, TY_TRUE | TY_FALSE)) {
+            result = target;
+        }
         let scratch = self.callable_scratch.len();
         let start = signature.prop_start as usize;
         self.callable_scratch.extend_from_slice(&self.type_list[start..start + signature.prop_count as usize]);
-        Ok(self.finish_callable(scratch, signature.table_mask, result))
+        Ok((self.finish_callable(scratch, signature.table_mask, result), merged))
     }
 
     fn simple_overload_callback_result(&self, ty: u32) -> bool {

@@ -150,6 +150,9 @@ def main():
                 "const t: new (x: number) => Box<[string]> = g;",
                 'function write(obj: { a?: string; b?: string } | number, key: "a" | "b") { '
                 'if (typeof obj !== "number") { obj[key] = "ok"; const s: string = obj[key]; } }',
+                "declare function visit<T, U>(value: T, f: (x: T, key: string) => U): U; "
+                "declare function visit<T, U>(value: T, f: (x: T, key: number) => U): U; "
+                "const result = visit(1, (x, key) => key);",
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)
