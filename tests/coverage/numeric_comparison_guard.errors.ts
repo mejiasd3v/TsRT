@@ -183,3 +183,37 @@ function setDefault(row: SymbolRecord, flags: Flags, value = flags & Flags.Publi
     value = true;
 }
 setDefault({ members: { size: 1 } }, Flags.Private, true);
+
+interface Value { size: number; }
+declare function enabled(): boolean;
+declare function find(): Value | undefined;
+declare function getValue(): Value;
+declare function isPresent(value: Value | undefined): value is Value;
+declare function deny(): true;
+function guard(flags: number, tag: number, value: Value | undefined, opt?: boolean) {
+    const mask = flags & 2;
+    if (tag === 1 || (tag === 2 && mask)) {
+        const unexpected: Value = value;
+    }
+    if ((!enabled() && (mask || flags & 4)) || opt) {
+        const stillOptional: true = opt;
+    } else {
+        const off: false | undefined = opt;
+        const wrong: true = opt;
+    }
+    if (!(flags & 1) && tag & 8 && isPresent(value)) {
+        const found: Value = value;
+        const invalid: string = value.size;
+    }
+    const result = flags & 2 && !enabled() && !!find();
+    const wrong: boolean = result;
+    const valid: 0 | boolean = result;
+    const known = flags & 2 && !!getValue();
+    const present: 0 | true = known;
+    const notPresent: 0 | false = known;
+    const skipped = flags & 2 && !deny() && !!getValue();
+    const absent: 0 | false = skipped;
+    const invalid: 0 | true = skipped;
+    let mutable = skipped;
+    mutable = true;
+}

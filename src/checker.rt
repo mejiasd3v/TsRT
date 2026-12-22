@@ -16048,8 +16048,12 @@ impl<'a> Checker<'a> {
                     self.store_condition_guard(id, compound);
                 }
             }
+            let mask_fallback = or && id == self.condition_root && self.guarded_number(left_id, left)
+                && (right == TY_BOOLEAN || self.optional_boolean(right))
+                && self.ast.node(unwrap_parens(self.ast, right_id)).kind == Kind::Identifier as u16
+                && !left_guard.is_some_and(|guard| guard.predicate);
             if (and || or) && self.condition_guards.get(id as usize).is_none_or(|guard| guard.is_none()) {
-                self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint)?;
+                self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint, mask_fallback)?;
             }
             let structural_and = if and {
                 self.check_structural_and(id, left_id, left, right_id, right, flow_checkpoint)?
@@ -16079,6 +16083,15 @@ impl<'a> Checker<'a> {
                 return Ok(TY_BOOLEAN);
             }
             if or {
+                if mask_fallback {
+                    return Ok(self.union_of(TY_NUMBER, right));
+                }
+                if id == self.condition_root && left == TY_BOOLEAN && self.is_comparison(left_id)
+                    && self.guarded_number(right_id, right)
+                    && self.is_comparison(self.ast.node(unwrap_parens(self.ast, right_id)).first_child)
+                {
+                    return Ok(self.union_of(TY_TRUE, right));
+                }
                 if let Some(ty) = self.logical_fallback_type(left_id, left, right_id, right, fallback, context) {
                     return Ok(ty);
                 }
@@ -16252,10 +16265,13 @@ impl<'a> Checker<'a> {
                 {
                     self.error_at(op_pos, DIAG_ALWAYS_FALSY);
                 }
-                if computed {
+                let nested = if operand_kind == NODE_PREFIX_UNARY_EXPRESSION {
+                    self.computed_literal(unwrap_parens(self.ast, operand))
+                } else { None };
+                if computed || nested.is_some() {
                     // Inference widens a fresh boolean literal. Keep its exact
                     // value for literal contexts and short-circuit results.
-                    let literal = self.negate_value(operand_ty);
+                    let literal = self.negate_value(nested.unwrap_or(operand_ty));
                     if literal != TY_BOOLEAN {
                         self.computed_literals.push((id, literal));
                     }

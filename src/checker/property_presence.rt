@@ -186,11 +186,12 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn preserve_logical_guard(
-        &mut self, id: u32, left: u32, right: u32, right_ty: u32, left_guard: Option<Guard>, and: bool, checkpoint: usize,
+        &mut self, id: u32, left: u32, right: u32, right_ty: u32, left_guard: Option<Guard>,
+        and: bool, checkpoint: usize, mask_fallback: bool,
     ) -> Result<(), CheckError> {
         let member = and && (right_ty == TY_BOOLEAN || self.optional_boolean(right_ty))
             && self.member_guard_value(left, right).is_some();
-        let preserve = member || (and && self.negated_member(right))
+        let preserve = mask_fallback || member || (and && self.negated_member(right))
             || self.is_in_condition(left) || self.is_in_condition(right)
             || !and && self.mask_with_boolean_fallback(left, right)
             || left_guard.is_some_and(|guard| guard.numeric_property || !and && guard.key.property != NONE
@@ -205,8 +206,8 @@ impl<'a> Checker<'a> {
         let right_pos = self.ast.first_token_start(right);
         let right_guard = right_guard.or_else(|| {
             if right_ty != TY_BOOLEAN { return None; }
-            // Plain variables use their existing capture and assignment flow.
-            let key = self.flow_key(right).filter(|key| key.property != NONE)?;
+            // A false guarded mask || flag also proves a plain flag falsy.
+            let key = self.flow_key(right).filter(|key| mask_fallback || key.property != NONE)?;
             // Without strict null checks a falsy boolean can also be nullish.
             let no = if self.opts.strict_null_checks { TY_FALSE } else { TY_BOOLEAN };
             Some(Guard::new(key, TY_TRUE, no, false))
