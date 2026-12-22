@@ -80,7 +80,9 @@ When checking a generic callback, TsRT skips the search for free type parameters
 
 An intersection can retain an overloaded member when both sides have structurally equal signatures in the same order, with the same overload grouping and invocation order. This includes callbacks on recursive types. Combining different overload sets remains unsupported.
 
-Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A bitmask with a boolean fallback stops Compiler at `utilities.ts:3213:52`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+When inference needs a constraint as a fallback, the checker now visits each type in the traversal once, even in recursive graphs with more than 512 types. It refuses unresolved arguments it encounters. It can miss one used only in a nested generic method's constraint and report an extra TS2345 at the call.
+
+Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A loop assignment that changes the type of `entity` stops Compiler at `parser.ts:2029:17`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

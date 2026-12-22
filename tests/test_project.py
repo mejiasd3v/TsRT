@@ -315,6 +315,22 @@ def check_strictness_overrides(compiler, oracles, directory):
         return native.stdout
 
     source = directory / "source.ts"
+    # Distinct object types take the walk beyond the former 512-type limit.
+    fields = "".join(f"  f{i}: {{ id: number }};\n" for i in range(513))
+    put(source, "interface Tree { root?: Tree;\n" + fields + "}\n"
+                "declare function choose<T extends Tree>(): T;\n"
+                "const result = choose();\n"
+                "const good: number = result.f0.id;\n"
+                "const bad: string = result.f512.id;\n")
+    assert DIAGNOSTIC.findall(check("base.json", 2)) == ["source.ts(519,7): error TS2322"]
+
+    # The walk visits the first field last. Its type parameter is still pending.
+    put(source, "interface Pending<T> { first: T;\n" + fields + "}\n"
+                "declare function choose<T extends Pending<T>>(): T;\n"
+                "const result = choose();\n")
+    pending = run(compiler, directory, "-p", "base.json", *FLAGS, libs=libraries)
+    assert pending.returncode == 1 and "unresolved type parameter in inference constraint" in pending.stderr, pending
+
     # Raw template CRLF cooks to LF. An escaped CR stays separate from a following LF.
     put(source, 'const one: "a\\nb" = `a\r\nb`;\n'
                 'const two: "a\\nb" = `a\r\n${"b"}`;\n'

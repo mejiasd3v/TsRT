@@ -6607,20 +6607,23 @@ impl<'a> Checker<'a> {
     }
 
     fn constraint_has_pending_arguments(&self, ty: u32, start: usize) -> bool {
-        if !self.bindings[start..].iter().any(|binding| binding.argument == TY_UNRESOLVED) {
+        if ty < TY_STRUCT_BASE || !self.bindings[start..].iter().any(|binding| binding.argument == TY_UNRESOLVED) {
             return false;
         }
         let mut pending = vec![ty];
-        let mut seen = Vec::new();
+        // Cycles revisit the same type. A wide graph alone is not evidence of a pending argument.
+        let mut seen = vec![0u64; (self.struct_types.len() + 63) / 64];
         while let Some(ty) = pending.pop() {
-            if ty < TY_STRUCT_BASE || seen.contains(&ty) {
+            if ty < TY_STRUCT_BASE {
                 continue;
             }
-            if seen.len() >= (MAX_STRUCT_DEPTH as usize) * 8 {
-                return true;
+            let index = (ty - TY_STRUCT_BASE) as usize;
+            let bit = 1u64 << (index % 64);
+            if seen[index / 64] & bit != 0 {
+                continue;
             }
-            seen.push(ty);
-            let slot = self.struct_types[(ty - TY_STRUCT_BASE) as usize];
+            seen[index / 64] |= bit;
+            let slot = self.struct_types[index];
             match slot.kind {
                 STRUCT_TYPE_PARAMETER => {
                     if self.matching_binding(ty, start).is_some_and(|i| self.bindings[i].argument == TY_UNRESOLVED) {
