@@ -410,7 +410,7 @@ impl<'a> Checker<'a> {
 
     // A comparison can supply the fallback for an object token. Exclude
     // empty shapes and boxed booleans, which can overlap the fallback.
-    fn comparison_operand(&mut self, ty: u32) -> bool {
+    pub(super) fn comparison_operand(&mut self, ty: u32) -> bool {
         self.is_struct_object(ty) && !self.is_assignable(ty, TY_TRUE)
             && !self.is_assignable_to_boxed(BOX_BOOLEAN, ty)
     }

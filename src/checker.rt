@@ -16036,7 +16036,17 @@ impl<'a> Checker<'a> {
             } else {
                 self.check_expr(right_id)?
             };
-            if (and || or) && !self.predicate_arguments.is_empty() {
+            // In a false branch of obj.field || test(), both the member
+            // and the call are falsy. Preserve their facts independently.
+            let object_fallback = if or && id == self.condition_root && right == TY_BOOLEAN
+                && self.ast.node(unwrap_parens(self.ast, right_id)).kind == NODE_CALL_EXPRESSION
+                && self.flow_key(left_id).is_some_and(|key| key.property != NONE)
+                && !self.flow_facts[flow_checkpoint..].iter().any(|fact| fact.assignment)
+            {
+                let primary = self.method_without_optional(left);
+                self.comparison_operand(primary).then_some(primary)
+            } else { None };
+            if (and || or) && object_fallback.is_none() && !self.predicate_arguments.is_empty() {
                 let compound = match self.condition_guard(right_id) {
                     Ok(right_guard) if left_guard.is_some_and(|g| g.predicate) || right_guard.is_some_and(|g| g.predicate) => {
                         Some(self.combine_predicate_conditions(id, left_guard, right_guard, and, flow_checkpoint))
@@ -16053,7 +16063,8 @@ impl<'a> Checker<'a> {
                 && self.ast.node(unwrap_parens(self.ast, right_id)).kind == Kind::Identifier as u16
                 && !left_guard.is_some_and(|guard| guard.predicate);
             if (and || or) && self.condition_guards.get(id as usize).is_none_or(|guard| guard.is_none()) {
-                self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint, mask_fallback)?;
+                let preserve_fallback = mask_fallback || object_fallback.is_some();
+                self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint, preserve_fallback)?;
             }
             let structural_and = if and {
                 self.check_structural_and(id, left_id, left, right_id, right, flow_checkpoint)?
@@ -16083,6 +16094,9 @@ impl<'a> Checker<'a> {
                 return Ok(TY_BOOLEAN);
             }
             if or {
+                if let Some(primary) = object_fallback {
+                    return Ok(if self.opts.strict_null_checks && left == primary { primary } else { self.union_of(primary, right) });
+                }
                 if mask_fallback {
                     return Ok(self.union_of(TY_NUMBER, right));
                 }

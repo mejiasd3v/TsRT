@@ -70,3 +70,16 @@ if ("kind" in namedResult) namedResult.kind = 1;
 if ("kind" in frozenResult) frozenResult.kind = 2;
 const writable: MutableDeclaration = frozen;
 writable.kind = 3;
+
+interface Entry { initializer?: Identifier; parent: Identifier | undefined; }
+declare function isName(value: Identifier | undefined): value is Identifier;
+function checkEntry(entry: Entry) {
+    if (entry.initializer || isName(entry.parent)) {
+        const optional: Identifier = entry.initializer;
+        const other: Identifier = entry.parent;
+        return;
+    }
+    const missing: undefined = entry.initializer;
+    const absent: undefined = entry.parent;
+    const wrong: Identifier = entry.parent;
+}

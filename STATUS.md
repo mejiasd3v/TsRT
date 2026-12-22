@@ -56,6 +56,8 @@ A predicate can narrow a two-property path such as `node.parent.parent`. Dot acc
 
 In `isNamed(node) && isIdentifier(node.name)`, both checks hold on the true branch. TsRT also keeps both facts after an early return on `!isNamed(node) || !isIdentifier(node.name)`. After a `for` or `while` loop, it combines the facts from reachable breaks and the condition exit. Comparing the whole logical expression to `true` or appending `&& false` does not narrow the object.
 
+If `entry.initializer || isName(entry.parent)` is false, TsRT can narrow both the optional object property and the predicate argument. This applies when the expression is the whole condition. The true branch alone does not tell which test succeeded. Nested property tests and writes inside call arguments can still cause an explicit refusal.
+
 Two predicates on separate variables can narrow both values on the true branch of `&&` or the false branch of `||`. For example, after `while (!isLeaf(a) || !isLeaf(b))` finishes by testing the condition, both values are leaves. Writes to a tested variable in the condition, larger groups of predicates, simultaneous narrowing of an intermediate property and its child, and non-null assertions on nested predicate receivers can still be unsupported.
 
 A loop body can replace an object when the narrowing starts inside the loop. For a `while` body consisting of a single assignment such as `node = node.parent`, the checker also drops earlier property narrowings before testing the condition. This requires the variable to retain its declared object type. More complex loops can still stop when a write changes the type at loop entry.
@@ -102,7 +104,7 @@ An intersection can retain an overloaded member when both sides have structurall
 
 When inference needs a constraint as a fallback, the checker now visits each type in the traversal once, even in recursive graphs with more than 512 types. It refuses unresolved arguments it encounters. It can miss one used only in a nested generic method's constraint and report an extra TS2345 at the call.
 
-Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A condition combining an optional property with a predicate call stops Compiler at `binder.ts:1352:34`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A captured boolean guarding a bitmask stops Compiler at `binder.ts:1857:30`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 
