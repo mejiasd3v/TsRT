@@ -26,6 +26,8 @@ The checker also supports selected optional callback guards and defaults, string
 
 The checker allows selected direct assignments across exception boundaries to explicit `number`, `string` and `any` variables and to mutable strings inferred from string literals. With `strictNullChecks` off, a direct assignment like `App.settings = load()` can also update a namespace export with an explicit object type. The target must have no active flow facts. Even an earlier assignment that leaves its type unchanged can prevent another write. Boolean writes that can narrow to `true` or `false` across a try block remain unsupported.
 
+A string literal union or string enum can select a writable property for a plain assignment when every named property has the same type. A read through the same stable key can use the assigned type. Replacing the receiver clears that fact. Writes that require intersecting different property types remain unsupported. A single enum member or literal key can still give an extra TS2322 on a later read.
+
 A method can guard its own call in `target.record && target.record(value)` when the method returns `void` or `boolean`. An optional method can contribute `undefined` under strict null checks. After an argument count error on a single non-generic call signature, the checker keeps its declared return type so it can also check assignments of the result. A union of signatures can still lose the assignment diagnostic after TS2554.
 
 The checker allows computed loop writes on `any` receivers with no active flow facts. With `strictNullChecks` off, a method can guard a callback using `&&`.
@@ -112,7 +114,7 @@ An intersection can retain an overloaded member when both sides have structurall
 
 When inference needs a constraint as a fallback, the checker now visits each type in the traversal once, even in recursive graphs with more than 512 types. It refuses unresolved arguments it encounters. It can miss one used only in a nested generic method's constraint and report an extra TS2345 at the call.
 
-Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. An assignment through two string enum keys stops Compiler at `checker.ts:5370:23`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A numeric enum guarding an object fallback stops Compiler at `checker.ts:1000:33`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

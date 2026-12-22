@@ -2446,8 +2446,62 @@ impl<'a> Checker<'a> {
         (key.property != NONE).then_some(FlowKey { receiver: key.property, property, ..key })
     }
 
+    fn is_index_decl(&self, id: u32) -> bool {
+        matches!(self.ast.node(id).kind, NODE_PARAMETER | NODE_VARIABLE_DECLARATION)
+    }
+
+    // A write to obj[key] narrows a later read through the same stable
+    // key. Use the declaration node to distinguish it from obj.key and
+    // from a shadowing variable with the same spelling.
+    fn element_reference_key(&mut self, id: u32, writing: bool) -> Option<FlowKey> {
+        if let Some(key) = self.reference_key(id) { return Some(key); }
+        let base = self.ast.node(id).first_child;
+        let object = self.flow_key(base)?;
+        if object.property != NONE || !writing && !self.has_active_flow(object.symbol) { return None; }
+        let index = unwrap_parens(self.ast, self.ast.node(base).next_sibling);
+        if self.ast.node(index).kind != Kind::Identifier as u16 { return None; }
+        let symbol = self.flow_key(index)?.symbol;
+        let sym = &self.bound.symbols[symbol as usize];
+        if sym.value_decl == NONE || !self.is_index_decl(sym.value_decl) { return None; }
+        let key = FlowKey { property: sym.value_decl, ..object };
+        // Only a write creates a fact. Validate the entire declared key
+        // union even if control flow selected one property at this write.
+        if writing {
+            let scope = sym.scope_id;
+            self.indexed_flow_type(key)?;
+            if self.sym_flags_ext[symbol as usize] & EXT_IS_CONST == 0
+                && self.references_symbol(self.bound.scopes[scope as usize].node_id, scope, symbol, Some(0))
+            {
+                return None;
+            }
+        }
+        Some(key)
+    }
+
+    fn indexed_receiver_type(&mut self, symbol: u32) -> Option<u32> {
+        let base = self.sym_types.get(symbol as usize).copied()
+            .or_else(|| self.current_function_receiver().map(|r| r.ty))?;
+        // A guard can make an optional receiver available. Nullish arms
+        // have no properties and do not change the common write type.
+        Some(self.without_nullish(base))
+    }
+
+    fn indexed_flow_type(&mut self, key: FlowKey) -> Option<u32> {
+        let symbol = self.bound.symbol_of_decl(key.property)?;
+        let (start, end) = self.union_range(self.sym_types[symbol as usize])?;
+        let base = self.indexed_receiver_type(key.symbol)?;
+        self.uniform_named_write(base, start, end)
+    }
+
+    fn flow_property_type(&mut self, ty: u32, key: FlowKey) -> Option<u32> {
+        if self.is_index_decl(key.property) { return self.indexed_flow_type(key); }
+        let name = self.flow_property_name(key.property);
+        self.read_named_access(ty, &name, hash_bytes(&name), None)
+    }
+
     fn same_property(&self, a: u32, b: u32) -> bool {
-        a == b || a != NONE && b != NONE && self.flow_property_name(a) == self.flow_property_name(b)
+        a == b || a != NONE && b != NONE && !self.is_index_decl(a) && !self.is_index_decl(b)
+            && self.flow_property_name(a) == self.flow_property_name(b)
     }
 
     fn same_flow_key(&self, a: FlowKey, b: FlowKey) -> bool {
@@ -2604,8 +2658,7 @@ impl<'a> Checker<'a> {
         if key.property != NONE {
             let outer = FlowKey { property: key.receiver, receiver: NONE, ..key };
             let ty = self.guard_value_type_before(outer, pos, ceiling)?;
-            let name = self.flow_property_name(key.property);
-            let prop = self.read_named_access(ty, &name, hash_bytes(&name), None)?;
+            let prop = self.flow_property_type(ty, key)?;
             let fact = self.flow_fact_index_before(key, self.flow_floor, ceiling);
             return Some(if fact == NONE { prop } else { self.flow_facts[fact as usize].ty });
         }
@@ -14757,6 +14810,29 @@ impl<'a> Checker<'a> {
         Self::index_for_kind(indexes, kind)
     }
 
+    fn string_index_name(&self, index: u32) -> Option<&'a [u8]> {
+        self.string_literal_bytes(self.enum_member_type(index).map_or(index, |member| member.prop_start))
+    }
+
+    fn uniform_named_write(&mut self, base: u32, start: usize, end: usize) -> Option<u32> {
+        // A union of keys is safe to write only when the value fits
+        // every target. Leave differing property types and union receivers
+        // unsupported until we can compute their write intersection.
+        if self.union_range(base).is_some() || self.is_type_parameter(base) { return None; }
+        let mut common = None;
+        for i in start..end {
+            let arm = self.type_list[i];
+            let name = self.string_index_name(arm)?;
+            let hash = hash_bytes(name);
+            let ty = self.read_property(base, name, hash)?;
+            if self.has_readonly_property(base, name, hash) || common.is_some_and(|prev| prev != ty) {
+                return None;
+            }
+            common = Some(ty);
+        }
+        common
+    }
+
     fn uniform_index_write(&self, base: u32, start: usize, end: usize) -> Option<usize> {
         let indexes = self.indexes(self.effective_constraint(base));
         let first = Self::index_kind(self.type_list[start])?;
@@ -14999,7 +15075,7 @@ impl<'a> Checker<'a> {
         if self.effective_constraint(index) == TY_SYMBOL {
             return self.read_index_access(base, SYMBOL_INDEX, change);
         }
-        if let Some(key) = self.string_literal_bytes(index) {
+        if let Some(key) = self.string_index_name(index) {
             return self.read_element_name(base, key, change);
         }
         if let Some(key) = self.generated_string_bytes(index) {
@@ -15120,6 +15196,16 @@ impl<'a> Checker<'a> {
         }
         if writing {
             if let Some((start, end)) = self.union_range(idx_ty) {
+                // Only accept a receiver whose declared properties can
+                // also be recovered when a branch joins or the object changes.
+                if !modifying && self.flow_key(base_id).filter(|key| key.property == NONE)
+                    .and_then(|key| self.indexed_receiver_type(key.symbol)) == Some(base_ty)
+                {
+                    if let Some(ty) = self.uniform_named_write(base_ty, start, end) {
+                        self.guard_pending_class_method(ty, idx_pos)?;
+                        return Ok(ty);
+                    }
+                }
                 let kind = self.uniform_index_write(base_ty, start, end)
                     .ok_or(CheckError { pos: idx_pos, reason: "assignment through a union index" })?;
                 let change = self.access_change(mode, base_id, base_pos, idx_pos);
@@ -15139,7 +15225,7 @@ impl<'a> Checker<'a> {
         if let Some(ty) = known {
             self.guard_pending_class_method(ty, idx_pos)?;
             if !writing && !self.flow_heads.is_empty() {
-                if let Some(key) = self.reference_key(access_id) {
+                if let Some(key) = self.element_reference_key(access_id, false) {
                     return Ok(self.flow_type(key, ty));
                 }
             }
@@ -15449,7 +15535,7 @@ impl<'a> Checker<'a> {
             ty
         } else if node.kind == NODE_ELEMENT_ACCESS_EXPRESSION {
             let ty = self.check_element_access_mode(lhs, AccessMode::assignment(modifying), Some(&mut element_receiver))?;
-            flow = self.reference_key(lhs);
+            flow = self.element_reference_key(lhs, true);
             // A rejected write clears the narrowing, but the recovery type
             // does not become the new type of the array element.
             if matches!(ty, TY_ERROR | TY_ANY) && self.is_struct_array(element_receiver)
@@ -17175,8 +17261,7 @@ impl<'a> Checker<'a> {
                         let name = self.flow_property_name(fact.key.receiver);
                         self.read_property(ty, &name, hash_bytes(&name)).unwrap_or(TY_ERROR)
                     } else { ty };
-                    let name = self.flow_property_name(fact.key.property);
-                    let declared = self.read_named_access(base, &name, hash_bytes(&name), None).unwrap_or(TY_ERROR);
+                    let declared = self.flow_property_type(base, fact.key).unwrap_or(TY_ERROR);
                     self.record_flow_fact(fact.key, declared, true);
                 }
                 i = fact.previous;

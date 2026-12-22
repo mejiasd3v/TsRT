@@ -20,3 +20,34 @@ interface WordsOnly { [key: string]: number; }
 declare const wordMap: WordsOnly;
 const wrongSymbol = wordMap[anySymbol];
 type InvalidSymbol = WordsOnly[symbol];
+
+declare enum Resolution { Members = "members", Exports = "exports" }
+interface Symbols { count: number; }
+interface SymbolLinks {
+    members?: Symbols;
+    exports?: Symbols;
+}
+function resolve(links: SymbolLinks | undefined, field: Resolution, early?: Symbols) {
+    if (!links) return;
+    links[field] = early || { count: 0 };
+    const found: Symbols = links[field];
+    const wrong: undefined = links[field];
+    links[field] = undefined;
+    const cleared: undefined = links[field];
+    const absent: Symbols = links[field];
+    links[field] = { count: "late" };
+    links[field] = 1;
+}
+function recordCount(values: { hits: number; misses: number }, key: "hits" | "misses") {
+    values[key] = 1;
+    values[key] = "incorrect";
+}
+interface MixedFields { text?: string; count?: number; }
+function replaceFields(data: MixedFields, other: MixedFields, field: "text" | "count") {
+    if (field === "text") {
+        data[field] = "ok";
+        data = other;
+        const wrong: number = data[field];
+    }
+    const mixed: string = data[field];
+}

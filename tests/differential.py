@@ -148,6 +148,8 @@ def main():
                 "declare const u: { a: number; b: number } | { a: number; c: number }; const s: string = (p || u).b;",
                 "interface Box<T> { value: T; } declare const g: new <K, A extends any[]>(x: K, ...r: A) => Box<A>; "
                 "const t: new (x: number) => Box<[string]> = g;",
+                'function write(obj: { a?: string; b?: string } | number, key: "a" | "b") { '
+                'if (typeof obj !== "number") { obj[key] = "ok"; const s: string = obj[key]; } }',
             )
             for snippet in unsupported:
                 source.write_text("const ok = 0;\n" + snippet)
