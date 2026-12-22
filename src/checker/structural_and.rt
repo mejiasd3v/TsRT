@@ -513,10 +513,12 @@ impl<'a> Checker<'a> {
     }
 
     fn logical_test_operand(&self, id: u32, ty: u32) -> bool {
-        if self.is_logical_or(id) {
-            return self.union_range(ty).is_some_and(|(start, end)| self.type_list[start..end].iter()
+        if self.numeric_enum(ty) && self.flow_key(id).is_some() { return true; }
+        let and = self.binary_operator(id).is_some_and(|op| op.kind == Kind::AmpersandAmpersandToken as u16);
+        if self.is_logical_or(id) || and && self.union_range(ty).is_some() {
+            return self.truthy_object(ty) || self.union_range(ty).is_some_and(|(start, end)| self.type_list[start..end].iter()
                 .all(|&arm| matches!(arm, TY_UNDEFINED | TY_TRUE | TY_FALSE | TY_BOOLEAN | TY_NUMBER)
-                    || self.truthy_object(arm)));
+                    || self.truthy_object(arm) || self.enum_member_type(arm).is_some_and(|m| m.table_mask == TY_NUMBER)));
         }
         if ty == TY_NUMBER {
             return self.guarded_number(id, ty) || self.binary_operator(id).is_some_and(|op| op_category(op.kind) == 5);
@@ -531,10 +533,15 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn chained_condition(&self, or: bool, left_id: u32, left: u32, right_id: u32, right: u32) -> bool {
-        // Keep plain boolean predicates on their existing path. For &&
-        // handle a guarded fallback or a masked flag testing a member.
+        // Keep plain boolean predicates on their existing path. A group
+        // of masks can guard a comparison, as in (n & 1 || n & 2) && n > 0.
         if left == TY_BOOLEAN && right == TY_BOOLEAN { return false; }
-        let fallback = (left == TY_BOOLEAN || self.is_logical_or(left_id)) && self.is_logical_or(right_id);
+        if !or && self.is_logical_or(left_id) && left == TY_NUMBER && self.is_comparison(right_id) {
+            return true;
+        }
+        let fallback = (left == TY_BOOLEAN || self.numeric_enum(left) || self.is_logical_or(left_id)
+            || self.flow_key(left_id).is_some() && self.truthy_object(self.method_without_optional(left)))
+            && self.is_logical_or(right_id);
         let flag = self.guarded_number(left_id, left) && self.flow_key(right_id).is_some();
         (or || fallback || flag) && self.logical_test_operand(left_id, left) && self.logical_test_operand(right_id, right)
     }

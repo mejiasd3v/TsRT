@@ -3009,7 +3009,8 @@ impl<'a> Checker<'a> {
             let scratch = self.union_scratch.len();
             for i in start..end {
                 let arm = self.type_list[i];
-                if arm != TY_VOID && !self.is_definitely_falsy(arm) {
+                let value = if logical_test { self.enum_member_type(arm).map_or(arm, |m| m.prop_start) } else { arm };
+                if value != TY_VOID && !self.is_definitely_falsy(value) {
                     self.push_union_arm(if arm == TY_BOOLEAN { TY_TRUE } else { arm });
                 }
             }
@@ -17403,10 +17404,16 @@ impl<'a> Checker<'a> {
     }
 
     fn check_condition(&mut self, cond: u32) -> Result<u16, CheckError> {
-        // Only truthiness is observed here and in the operands of
-        // short-circuit conditions. Other nested expressions supply values.
+        // Leading negations preserve the truthiness context. Other nested
+        // expressions may supply values, so leave their operands alone.
         let saved = self.condition_root;
-        self.condition_root = unwrap_parens(self.ast, cond);
+        let mut test = unwrap_parens(self.ast, cond);
+        while self.ast.node(test).kind == NODE_PREFIX_UNARY_EXPRESSION
+            && self.ast.node(test).flags == Kind::ExclamationToken as u16
+        {
+            test = unwrap_parens(self.ast, self.ast.node(test).first_child);
+        }
+        self.condition_root = test;
         let checked = self.check_expr(cond);
         self.condition_root = saved;
         let cond_ty = checked?;

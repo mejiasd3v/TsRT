@@ -293,3 +293,27 @@ function maskAfterWrite(flag: boolean, flags: number, other: boolean) {
     while (nextFlag()) flag = nextFlag();
     const changed: true = flag;
 }
+
+declare enum ModuleKind { None = 0, Common = 1, Modern = 2 }
+function checkMode(mode: ModuleKind, current: Entry, other: Entry, bits: number, entry?: Entry) {
+    if (mode && (current || other)) {
+        const on: ModuleKind.Common | ModuleKind.Modern = mode;
+        const off: ModuleKind.None = mode;
+    }
+    if (mode && (entry || other) || bits & 1) {
+        const any: ModuleKind = mode;
+        const maybeOff: ModuleKind.Common | ModuleKind.Modern = mode;
+    }
+    if (entry && (bits & 4 || ((bits & 1 || bits & 2) && (bits & 3) === 3))) {
+        const inside: Entry = entry;
+        const invalid: string = entry.pos;
+    }
+    const outside: Entry = entry;
+}
+
+declare function isCurrent(entry: Entry): boolean;
+function requireCurrent(entry?: Entry) {
+    if (!(entry && entry.pos & 1 && isCurrent(entry))) return;
+    const pos: number = entry.pos;
+    const invalid: undefined = entry;
+}
