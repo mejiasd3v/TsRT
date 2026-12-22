@@ -145,7 +145,7 @@ impl<'a> Checker<'a> {
             }
             if resolved == TY_STRING {
                 if let Some(init) = self.unannotated_const_initializer(symbol) {
-                    return Ok(self.template_literal(init).unwrap_or(resolved));
+                    return Ok(self.computed_literal(init).unwrap_or(resolved));
                 }
             }
             return Ok(resolved);

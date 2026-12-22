@@ -21,3 +21,24 @@ if (isBits((box as Box)["value"])) {
 if (isBits(box.value)) {
     const n: number = box.value.mask;
 }
+
+declare function absent(): undefined;
+declare function present(): 1 | 2;
+type NonNullValue = {};
+declare function nonNull(): NonNullValue;
+declare function key(): symbol;
+declare const flags: number;
+const guarded: false | number = !ready() && (flags & 4);
+const missingFalse: number = !(ready()) && (42 & 4);
+const always: number = !absent() && (42 & 4);
+const skipped: false = !present() && (42 & 4);
+const ambiguous: false = !nonNull();
+const symbolFalse: false = !key();
+let missing = !present();
+missing = true;
+let shortCircuit = !present() && (flags & 4);
+shortCircuit = true;
+declare const maybe: Bits | undefined;
+if (!present() && maybe) {
+    const mask: number = maybe.mask;
+}

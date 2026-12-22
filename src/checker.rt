@@ -1980,7 +1980,7 @@ struct Checker<'a> {
     has_string_mappings: bool,
     has_no_infer: bool,
     generated_strings: Vec<String>,
-    template_literals: Vec<(u32, u32)>,
+    computed_literals: Vec<(u32, u32)>,
     box_symbols: [u32; 4],
     has_box_augmentations: bool,
     lib_signatures: [u32; LIB_SIGNATURE_COUNT],
@@ -2142,7 +2142,7 @@ impl<'a> Checker<'a> {
             has_string_mappings: false,
             has_no_infer: false,
             generated_strings: Vec::new(),
-            template_literals: Vec::new(),
+            computed_literals: Vec::new(),
             box_symbols: [NONE; 4],
             has_box_augmentations: false,
             lib_signatures: [TY_UNRESOLVED; LIB_SIGNATURE_COUNT],
@@ -3370,8 +3370,10 @@ impl<'a> Checker<'a> {
         }
         let id = self.literal_origin(expr);
         let kind = self.ast.node(id).kind;
-        if kind == NODE_TEMPLATE_EXPRESSION || kind == Kind::Identifier as u16 && got == TY_STRING {
-            return Ok(self.template_literal(id).unwrap_or(got));
+        if kind == NODE_TEMPLATE_EXPRESSION || kind == Kind::Identifier as u16 && matches!(got, TY_STRING | TY_BOOLEAN)
+            || matches!(kind, NODE_PREFIX_UNARY_EXPRESSION | NODE_BINARY_EXPRESSION) && got == TY_BOOLEAN
+        {
+            return Ok(self.computed_literal(id).unwrap_or(got));
         }
         if enum_literal && (kind == Kind::NumericLiteral as u16 || kind == NODE_PREFIX_UNARY_EXPRESSION) {
             if let Some(value) = self.try_enum_integer(id) {
@@ -15532,8 +15534,8 @@ impl<'a> Checker<'a> {
 
     // As with quoted strings, ordinary inference uses string. Recover the
     // exact value for a literal context without rechecking substitutions.
-    fn template_literal(&self, id: u32) -> Option<u32> {
-        self.template_literals.iter().rev().find(|&&(node, _)| node == id).map(|&(_, ty)| ty)
+    fn computed_literal(&self, id: u32) -> Option<u32> {
+        self.computed_literals.iter().rev().find(|&&(node, _)| node == id).map(|&(_, ty)| ty)
     }
 
     fn check_template_expression(&mut self, id: u32, context: u32) -> Result<u32, CheckError> {
@@ -15553,8 +15555,8 @@ impl<'a> Checker<'a> {
             }
             let literal = self.literal_origin(expression);
             let kind = self.ast.node(literal).kind;
-            let nested = if kind == NODE_TEMPLATE_EXPRESSION || kind == Kind::Identifier as u16 {
-                self.template_literal(literal)
+            let nested = if kind == NODE_TEMPLATE_EXPRESSION || kind == Kind::Identifier as u16 && ty == TY_STRING {
+                self.computed_literal(literal)
             } else {
                 None
             };
@@ -15596,7 +15598,7 @@ impl<'a> Checker<'a> {
             bytes.extend_from_slice(&fragment);
             let value = String::from_utf8(bytes).map_err(|_| unsupported)?;
             let literal = self.intern_generated_string(value);
-            self.template_literals.push((id, literal));
+            self.computed_literals.push((id, literal));
         }
         Ok(TY_STRING)
     }
@@ -15781,7 +15783,7 @@ impl<'a> Checker<'a> {
                 self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint)?;
             }
             let structural_and = if and {
-                self.check_structural_and(left_id, left, right_id, right, flow_checkpoint)?
+                self.check_structural_and(id, left_id, left, right_id, right, flow_checkpoint)?
             } else {
                 None
             };
@@ -15970,13 +15972,23 @@ impl<'a> Checker<'a> {
             let op_pos = self.ast.first_token_start(operand);
             let operand_ty = self.check_expr(operand)?;
             if op_kind == Kind::ExclamationToken as u16 {
+                let call = self.ast.node(unwrap_parens(self.ast, operand)).kind == NODE_CALL_EXPRESSION;
                 self.report_regexp_truthiness(operand, DIAG_ALWAYS_TRUTHY);
                 if operand_ty == TY_VOID {
                     self.error_at(op_pos, DIAG_VOID_TRUTHINESS);
                 } else if !self.opts.reject_extended_syntax
                     && (operand_ty == TY_NULL || operand_ty == TY_UNDEFINED)
+                    && !call
                 {
                     self.error_at(op_pos, DIAG_ALWAYS_FALSY);
+                }
+                if call {
+                    // Inference widens a fresh boolean literal. Keep its exact
+                    // value for literal contexts and short-circuit results.
+                    let literal = self.negate_call_result(operand_ty);
+                    if literal != TY_BOOLEAN {
+                        self.computed_literals.push((id, literal));
+                    }
                 }
                 return Ok(TY_BOOLEAN);
             }
@@ -16034,7 +16046,7 @@ impl<'a> Checker<'a> {
         {
             return self.intern_literal(literal);
         }
-        Ok(ty)
+        Ok(if ty == TY_BOOLEAN { self.computed_literal(literal).unwrap_or(ty) } else { ty })
     }
 
     fn implied_binding_type(&mut self, pattern: u32, depth: u32) -> Result<u32, CheckError> {
@@ -16444,11 +16456,11 @@ impl<'a> Checker<'a> {
 
     fn check_inferred_initializer(&mut self, id: u32, pos: u32, symbol: u32, in_order: bool) -> Result<u32, CheckError> {
         let ty = self.check_initializer_expression(id, pos)?;
-        if ty == TY_STRING && !self.template_literals.is_empty() && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0 {
+        if matches!(ty, TY_STRING | TY_BOOLEAN) && !self.computed_literals.is_empty() && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0 {
             let source = unwrap_non_null(self.ast, id);
             if self.ast.node(source).kind == Kind::Identifier as u16 {
-                if let Some(literal) = self.template_literal(self.literal_origin(source)) {
-                    self.template_literals.push((source, literal));
+                if let Some(literal) = self.computed_literal(self.literal_origin(source)) {
+                    self.computed_literals.push((source, literal));
                 }
             }
         }
