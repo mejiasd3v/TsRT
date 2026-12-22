@@ -161,6 +161,7 @@ const WIDENING_NULLISH_MASK: u32 = (1 << TY_WIDENING_NULL) | (1 << TY_WIDENING_U
 const STRUCT_OBJECT: u8 = 0;
 const STRUCT_ARRAY: u8 = 1;
 const STRUCT_UNION: u8 = 2;
+const UNION_FRESH_BOOLEAN: u32 = 1;
 const STRUCT_LITERAL: u8 = 3;
 const STRUCT_TYPE_PARAMETER: u8 = 4;
 const STRUCT_TUPLE: u8 = 5;
@@ -530,7 +531,7 @@ pub struct StructType {
     pub prop_start: u32,
     pub prop_count: u32,
     pub table_offset: u32,
-    // Object lookup mask, callable flags, or the intersection's combined object view.
+    // Object lookup mask, callable or union flags, or an intersection's object view.
     pub table_mask: u32,
     pub type_sym_id: u32,
 }
@@ -2080,6 +2081,7 @@ struct Checker<'a> {
     relation: TypeRelation,
     predicate_arguments: Vec<Option<PredicateArgument>>,
     condition_guards: Vec<Option<Result<Guard, CheckError>>>,
+    condition_root: u32,
 }
 
 impl<'a> Checker<'a> {
@@ -2245,6 +2247,7 @@ impl<'a> Checker<'a> {
             relation: TypeRelation::Assignment,
             predicate_arguments: Vec::new(),
             condition_guards: Vec::new(),
+            condition_root: NONE,
         }
     }
 
@@ -2895,7 +2898,13 @@ impl<'a> Checker<'a> {
                     return Some(Ok(guard));
                 }
             }
-            let (start, end) = self.union_range(ty)?;
+            let (start, end) = match self.union_range(ty) {
+                Some(range) => range,
+                None if key.property != NONE && self.negate_value(ty) == TY_FALSE => {
+                    return Some(Ok(Guard::new(key, ty, TY_NEVER, false)));
+                }
+                None => return None,
+            };
             let scratch = self.union_scratch.len();
             for i in start..end {
                 let arm = self.type_list[i];
@@ -2906,7 +2915,9 @@ impl<'a> Checker<'a> {
             let when_true = self.finish_union(scratch);
             for i in start..end {
                 let arm = self.type_list[i];
-                if !matches!(arm, TY_TRUE | TY_SYMBOL) {
+                if !matches!(arm, TY_TRUE | TY_SYMBOL)
+                    && (key.property == NONE || self.negate_value(arm) != TY_FALSE)
+                {
                     self.push_union_arm(if arm == TY_BOOLEAN { TY_FALSE } else { arm });
                 }
             }
@@ -4497,6 +4508,17 @@ impl<'a> Checker<'a> {
         if a == TY_EMPTY_ARRAY && self.is_struct_array(b) {
             return b;
         }
+        let fresh_a = self.has_fresh_boolean(a);
+        let fresh_b = self.has_fresh_boolean(b);
+        if fresh_a || fresh_b {
+            // An explicitly typed literal wins over the same fresh literal.
+            let fresh = (fresh_a || !self.has_literal_arm(a, TY_BOOLEAN))
+                && (fresh_b || !self.has_literal_arm(b, TY_BOOLEAN));
+            let start = self.union_scratch.len();
+            self.push_union_arm(a);
+            self.push_union_arm(b);
+            return self.finish_union_with_flags(start, if fresh { UNION_FRESH_BOOLEAN } else { 0 });
+        }
         if self.types_structurally_equal(a, b) {
             return a;
         }
@@ -4720,6 +4742,15 @@ impl<'a> Checker<'a> {
 
     // The arm IDs serve as the key. Store one flat, sorted range per distinct union.
     fn finish_union(&mut self, start: usize) -> u32 {
+        self.finish_union_with_flags(start, 0)
+    }
+
+    fn finish_filtered_union(&mut self, start: usize, source: u32) -> u32 {
+        let flags = if self.has_fresh_boolean(source) { UNION_FRESH_BOOLEAN } else { 0 };
+        self.finish_union_with_flags(start, flags)
+    }
+
+    fn finish_union_with_flags(&mut self, start: usize, flags: u32) -> u32 {
         let mut mask = 0u32;
         let mut i = start;
         while i < self.union_scratch.len() {
@@ -4783,7 +4814,8 @@ impl<'a> Checker<'a> {
         } else if len == start + 1 {
             self.union_scratch[start]
         } else {
-            let ty = self.intern_type_list(STRUCT_UNION, start, len, hash, 0, NONE);
+            let flags = if mask & boolean_literals == 0 || mask & (1 << TY_BOOLEAN) != 0 { 0 } else { flags };
+            let ty = self.intern_type_list(STRUCT_UNION, start, len, hash, flags, NONE);
             if !self.opts.strict_null_checks && self.union_scratch[start..len].iter().any(|&arm| self.needs_widening(arm)) {
                 self.mark_widening(ty);
             }
@@ -4791,6 +4823,17 @@ impl<'a> Checker<'a> {
         };
         self.union_scratch.truncate(start);
         ty
+    }
+
+    // A computed boolean in a short-circuit union retains its literal type
+    // through consts and function returns. Mutable storage widens only that
+    // arm, leaving the short-circuit zero and explicitly typed unions intact.
+    fn has_fresh_boolean(&self, ty: u32) -> bool {
+        self.union_range(ty).is_some() && self.struct_types[(ty - TY_STRUCT_BASE) as usize].table_mask & UNION_FRESH_BOOLEAN != 0
+    }
+
+    fn widen_fresh_boolean(&mut self, ty: u32) -> u32 {
+        if self.has_fresh_boolean(ty) { self.union_of(ty, TY_BOOLEAN) } else { ty }
     }
 
     fn ensure_type_slots(&mut self) {
@@ -10945,7 +10988,18 @@ impl<'a> Checker<'a> {
         } else {
             declared
         };
-        self.variable_flow_value(sym_id, fallback, pos)
+        let value = self.variable_flow_value(sym_id, fallback, pos)?;
+        // Flow joins rebuild the arms, including when a closure captures
+        // a narrowed const. Freshness comes from its inferred declaration.
+        if value != fallback && self.has_fresh_boolean(fallback) && self.has_literal_arm(value, TY_BOOLEAN) {
+            if matches!(value, TY_TRUE | TY_FALSE) {
+                return Err(CheckError { pos, reason: "narrowing a computed boolean union to a literal" });
+            }
+            let start = self.union_scratch.len();
+            self.push_union_arm(value);
+            return Ok(self.finish_filtered_union(start, fallback));
+        }
+        Ok(value)
     }
 
     fn variable_flow_value(&self, sym_id: u32, fallback: u32, pos: u32) -> Result<u32, CheckError> {
@@ -11136,6 +11190,7 @@ impl<'a> Checker<'a> {
         let declared = self.sym_types[param.sym_id as usize];
         let (body, initial) = if !param.known_parameter_type {
             let ty = self.check_expr(initializer)?;
+            let ty = self.widen_fresh_boolean(ty);
             let ty = self.widen_inferred(ty, pos, DIAG_IMPLICIT_ANY_PARAM)?;
             let widened = if ty == TY_EMPTY_ARRAY { self.get_or_create_array_type(TY_NEVER) } else { ty };
             (widened, widened)
@@ -13291,7 +13346,7 @@ impl<'a> Checker<'a> {
                 let init_ty = if expected != TY_UNRESOLVED {
                     self.contextual_literal(init_id, init_ty, expected)?
                 } else {
-                    init_ty
+                    self.widen_fresh_boolean(init_ty)
                 };
                 if let Some(prev_idx) = self.find_prop_in_scratch(
                     scratch_start,
@@ -13314,6 +13369,7 @@ impl<'a> Checker<'a> {
                 let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
                 let phash = hash_bytes(name_bytes);
                 let val_ty = self.resolve_shorthand_value(name_bytes, nn.data)?;
+                let val_ty = if context == TY_UNRESOLVED { self.widen_fresh_boolean(val_ty) } else { val_ty };
                 if let Some(prev_idx) = self.find_prop_in_scratch(
                     scratch_start,
                     self.prop_scratch.len(),
@@ -13722,6 +13778,7 @@ impl<'a> Checker<'a> {
                 let pos = self.ast.first_token_start(elem);
                 self.check_expr_assignable_to(elem, elem_context, pos, DIAG_NOT_ASSIGNABLE)?
             };
+            let next_ty = if elem_context == TY_UNRESOLVED { self.widen_fresh_boolean(next_ty) } else { next_ty };
             elem_ty = self.join_inferred(elem_ty, next_ty);
             elem = self.ast.node(elem).next_sibling;
         }
@@ -16173,20 +16230,21 @@ impl<'a> Checker<'a> {
             let op_pos = self.ast.first_token_start(operand);
             let operand_ty = self.check_expr(operand)?;
             if op_kind == Kind::ExclamationToken as u16 {
-                let call = self.ast.node(unwrap_parens(self.ast, operand)).kind == NODE_CALL_EXPRESSION;
+                let operand_kind = self.ast.node(unwrap_parens(self.ast, operand)).kind;
+                let computed = matches!(operand_kind, NODE_CALL_EXPRESSION | NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION);
                 self.report_regexp_truthiness(operand, DIAG_ALWAYS_TRUTHY);
                 if operand_ty == TY_VOID {
                     self.error_at(op_pos, DIAG_VOID_TRUTHINESS);
                 } else if !self.opts.reject_extended_syntax
                     && (operand_ty == TY_NULL || operand_ty == TY_UNDEFINED)
-                    && !call
+                    && !computed
                 {
                     self.error_at(op_pos, DIAG_ALWAYS_FALSY);
                 }
-                if call {
+                if computed {
                     // Inference widens a fresh boolean literal. Keep its exact
                     // value for literal contexts and short-circuit results.
-                    let literal = self.negate_call_result(operand_ty);
+                    let literal = self.negate_value(operand_ty);
                     if literal != TY_BOOLEAN {
                         self.computed_literals.push((id, literal));
                     }
@@ -16414,7 +16472,10 @@ impl<'a> Checker<'a> {
         if self.bound.symbols[symbol as usize].decl_count > 1 {
             return Err(CheckError { pos, reason: "merged binding declaration" });
         }
-        let declared = if typed { ty } else { self.widen_inferred(ty, pos, DIAG_IMPLICIT_ANY_BINDING)? };
+        let declared = if typed { ty } else {
+            let ty = self.widen_fresh_boolean(ty);
+            self.widen_inferred(ty, pos, DIAG_IMPLICIT_ANY_BINDING)?
+        };
         self.sym_types[symbol as usize] = declared;
         self.sym_flags_ext[symbol as usize] |= EXT_FIRST_DECL_CHECKED | EXT_VAR_SEEN_IN_SCOPE;
         if is_const {
@@ -16657,6 +16718,16 @@ impl<'a> Checker<'a> {
 
     fn check_inferred_initializer(&mut self, id: u32, pos: u32, symbol: u32, in_order: bool) -> Result<u32, CheckError> {
         let ty = self.check_initializer_expression(id, pos)?;
+        if self.sym_flags_ext[symbol as usize] & EXT_IS_CONST == 0 {
+            let widened = self.widen_fresh_boolean(ty);
+            if widened != ty {
+                if in_order {
+                    let initial = self.assigned_flow_type(widened, ty);
+                    self.record_flow(FlowKey::root(symbol), initial);
+                }
+                return Ok(widened);
+            }
+        }
         if matches!(ty, TY_STRING | TY_BOOLEAN) && !self.computed_literals.is_empty() && self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0 {
             let source = unwrap_non_null(self.ast, id);
             if self.ast.node(source).kind == Kind::Identifier as u16 {
@@ -17089,7 +17160,13 @@ impl<'a> Checker<'a> {
     }
 
     fn check_condition(&mut self, cond: u32) -> Result<u16, CheckError> {
-        let cond_ty = self.check_expr(cond)?;
+        // Only this outer expression has its result consumed solely for
+        // truthiness. A nested expression may also supply a value.
+        let saved = self.condition_root;
+        self.condition_root = unwrap_parens(self.ast, cond);
+        let checked = self.check_expr(cond);
+        self.condition_root = saved;
+        let cond_ty = checked?;
         let cond_kind = self.ast.node(unwrap_parens(self.ast, cond)).kind;
         if cond_ty == TY_VOID {
             self.error_at(self.ast.first_token_start(cond), DIAG_VOID_TRUTHINESS);
@@ -17147,6 +17224,16 @@ impl<'a> Checker<'a> {
                     && self.indexes(library)[NUMBER_INDEX].readonly
                 {
                     return Ok(library);
+                }
+            }
+        }
+        // A matching boolean literal in the other branch keeps the same
+        // short-circuit union, even without an enclosing annotation.
+        for (union, branch, ty) in [(yes, otherwise, no), (no, then, yes)] {
+            if ty == TY_BOOLEAN && self.has_fresh_boolean(union) {
+                let literal = self.contextual_literal(branch, ty, union)?;
+                if literal != TY_BOOLEAN && self.includes_type(union, literal) {
+                    return Ok(union);
                 }
             }
         }

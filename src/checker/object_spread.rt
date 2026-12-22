@@ -116,6 +116,9 @@ impl<'a> Checker<'a> {
                     };
                     property.ty = self.contextual_literal(value, ty, expected)?;
                 }
+                if expected == TY_UNRESOLVED {
+                    property.ty = self.widen_fresh_boolean(property.ty);
+                }
                 let origin = explicit.len();
                 explicit.push(ExplicitProperty { property, pos, overwritten: false, duplicate });
                 self.merge_spread_property(property, Some(origin), scratch, &mut origins);

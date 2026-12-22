@@ -118,8 +118,17 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn numeric_comparison(&self, right: u32) -> bool {
-        if self.is_comparison(right) { return true; }
+    pub(super) fn negated_member(&self, right: u32) -> bool {
+        let expr = self.ast.node(unwrap_parens(self.ast, right));
+        if expr.kind == NODE_PREFIX_UNARY_EXPRESSION && expr.flags == Kind::ExclamationToken as u16 {
+            let operand = self.ast.node(unwrap_parens(self.ast, expr.first_child));
+            return matches!(operand.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION);
+        }
+        false
+    }
+
+    fn numeric_guard_test(&self, right: u32) -> bool {
+        if self.is_comparison(right) || self.negated_member(right) { return true; }
         let mut id = unwrap_parens(self.ast, right);
         while let Some(op) = self.binary_operator(id) {
             if op.kind != Kind::BarBarToken as u16 { return self.computed_comparison(id); }
@@ -193,7 +202,8 @@ impl<'a> Checker<'a> {
                 }
             } else if (arm == TY_NUMBER || self.number_literal_value(arm) == Some(0.0))
                 && right == TY_BOOLEAN && self.numeric_guard(left_node)
-                && self.numeric_comparison(right_id)
+                && (self.numeric_guard_test(right_id) || self.condition_root == id
+                    && self.binary_operator(right_id).is_some_and(|op| op.kind == Kind::BarBarToken as u16))
             {
                 zero = true;
                 truthy |= arm == TY_NUMBER;
@@ -291,14 +301,16 @@ impl<'a> Checker<'a> {
                 self.push_union_arm(empty);
             }
         }
+        let literal = if zero && truthy { self.computed_literal(unwrap_parens(self.ast, right_id)) } else { None };
         if truthy {
-            self.push_union_arm(right);
+            self.push_union_arm(literal.unwrap_or(right));
         }
-        let ty = self.finish_union(scratch);
+        let flags = if literal.is_some() { UNION_FRESH_BOOLEAN } else { 0 };
+        let ty = self.finish_union_with_flags(scratch, flags);
         Ok(Some(StructuralAnd { ty, evaluation }))
     }
 
-    pub(super) fn negate_call_result(&self, ty: u32) -> u32 {
+    pub(super) fn negate_value(&self, ty: u32) -> u32 {
         let range = self.union_range(ty);
         let (start, end) = range.unwrap_or((0, 1));
         let mut result = None;

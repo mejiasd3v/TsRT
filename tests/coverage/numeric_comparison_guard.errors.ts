@@ -129,3 +129,51 @@ function checkIndexIdentity(lines: string[]) {
         const stale: "a" = lines[0];
     }
 }
+
+interface Table { size: number; }
+interface SymbolRecord { exports?: Table; members: Table; }
+function updateTable(flags: Flags, target: SymbolRecord, declarations: Entry[] | undefined, enabled: boolean) {
+    if (flags & Flags.Public && !target.exports) {
+        const absent: undefined = target.exports;
+        target.exports = { size: 0 };
+    }
+    const test = flags & Flags.Private && !target.members;
+    const precise: 0 | false = test;
+    const wrong: 0 | true = test;
+    let mutable = test;
+    const initial: 0 | false = mutable;
+    let copy = mutable;
+    copy = true;
+    const snapshot = { mutable };
+    snapshot.mutable = true;
+    mutable = true;
+    mutable = 5;
+    let asserted = test!;
+    asserted = true;
+    let mixed = enabled ? test : 1;
+    mixed = true;
+    const choice = enabled ? test : "off";
+    if (typeof choice === "string") {
+        const label: string = choice;
+    }
+    let joined = choice;
+    joined = true;
+    let [item] = [test];
+    item = true;
+    const stored = { test, value: flags & Flags.Private && !target.members };
+    stored.test = true;
+    stored.value = true;
+    const spread = { ...target, test };
+    spread.test = true;
+    const results = [test];
+    results.push(true);
+    if (declarations && declarations.length && (enabled || (flags === Flags.None && !target.exports))) {
+        const first: Entry = declarations[0];
+        const maybe: Table = target.exports;
+    }
+}
+
+function setDefault(row: SymbolRecord, flags: Flags, value = flags & Flags.Public && !row.members) {
+    value = true;
+}
+setDefault({ members: { size: 1 } }, Flags.Private, true);
