@@ -50,7 +50,7 @@ In `isNamed(node) && isIdentifier(node.name)`, both checks hold on the true bran
 
 A loop body can replace an object when the narrowing starts inside the loop. For a `while` body consisting of a single assignment such as `node = node.parent`, the checker also drops earlier property narrowings before testing the condition. This requires the variable to retain its declared object type. More complex loops can still stop when a write changes the type at loop entry.
 
-For a local variable narrowed to one of two object types, a reachable final assignment such as `name = qualify(name)` can establish the other type for the next iteration. The checker uses the full union at the `while` condition, including the first test. This requires a direct call to a non-generic function with one signature and an explicit return type.
+For a local variable narrowed to one of two object types, a reachable final assignment such as `name = qualify(name)` can establish the other type for the next iteration. The checker uses the full union at the `while` condition, including the first test. The call must be direct, with one signature and an explicit return type. For a generic function such as `finish<T extends Node>(node: T, end?: number): T`, TsRT can infer the other type from one argument, a `const` with a named object type annotation that satisfies the constraint.
 
 TsRT refuses this widening when a tracked property is missing on one arm, the condition assigns the variable, or a reachable `continue` can skip the final assignment. A call returning `never` or a compound condition that is always false can still make an unreachable assignment look reachable and cause extra type errors.
 
@@ -86,7 +86,7 @@ An intersection can retain an overloaded member when both sides have structurall
 
 When inference needs a constraint as a fallback, the checker now visits each type in the traversal once, even in recursive graphs with more than 512 types. It refuses unresolved arguments it encounters. It can miss one used only in a nested generic method's constraint and report an extra TS2345 at the call.
 
-Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. A loop that assigns the result of a generic function to a narrowed union stops Compiler at `parser.ts:4175:17`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
+Both builds passed 220 fixtures and the project CLI tests against TypeScript 7.1.2. The four upstream suites had 94 exact matches and 93 explicit unsupported results. The three new matches are one input, `genericTypeAliases.ts`, present in three suites. All previous matches were retained. Both public projects still exit 1 after matching all 101 AST occurrences. An object followed by two comparisons joined with `||` stops Compiler at `parser.ts:4525:31`. An assignment to a captured boolean inside a `try` block stops Compiler-Unions at `utilities.ts:67:13`. Neither qualifies for whole-project timing. The [earlier recursive project measurements](bench/RECURSIVE.md) use a separate synthetic workload.
 
 ## Checked scope
 

@@ -17758,6 +17758,43 @@ impl<'a> Checker<'a> {
         Some(key.symbol)
     }
 
+    // A generic function returning its first parameter's type can preserve
+    // the annotated type of a local constant. Do not evaluate the call here.
+    fn loop_call_result(&mut self, callee: u32, arg: u32, scope: u32) -> Option<u32> {
+        let function = self.functions.get(self.sym_fn_id[callee as usize] as usize)?;
+        if function.ret_type_node == NONE { return None; }
+        let count = function.signature_flags & CALLABLE_TYPE_COUNT_MASK;
+        if count == 0 { return Some(function.ret_ty); }
+        if count != 1 || CallArity::new(function.param_count, function.signature_flags).required != 1
+            || !self.is_type_parameter(function.ret_ty)
+            || self.struct_types[(function.ret_ty - TY_STRUCT_BASE) as usize].table_offset != function.first_type_parameter
+            || self.params[function.param_start as usize].ty != function.ret_ty
+            || arg == NONE || self.ast.node(arg).kind != Kind::Identifier as u16 || self.ast.node(arg).next_sibling != NONE
+        {
+            return None;
+        }
+        let variable = self.bound.resolve(self.bytes, scope, self.node_bytes(arg))?;
+        let symbol = &self.bound.symbols[variable as usize];
+        let decl = symbol.value_decl;
+        if decl == NONE || self.ast.node(decl).kind != NODE_VARIABLE_DECLARATION
+            || self.sym_flags_ext[variable as usize] & EXT_IS_CONST == 0
+        {
+            return None;
+        }
+        let (_, annotation, init) = split_var_decl(self.ast, decl);
+        if annotation == NONE || init == NONE || self.ast.node(annotation).kind != parser::NODE_TYPE_REFERENCE { return None; }
+        let name = self.ast.node(annotation).first_child;
+        if name == NONE || self.ast.node(name).kind != Kind::Identifier as u16 || self.ast.node(name).next_sibling != NONE { return None; }
+        let decl_scope = self.bound.declaration_scope(decl, symbol.scope_id);
+        let target = self.bound.resolve_type(self.bytes, decl_scope, self.node_bytes(name))?;
+        let ty = self.type_sym_types[target as usize];
+        let constraint = self.type_parameter_constraint(function.ret_ty);
+        if !self.is_struct_object(ty) || constraint != TY_UNRESOLVED && !self.is_assignable(constraint, ty) {
+            return None;
+        }
+        Some(ty)
+    }
+
     // At the first test the variable holds its initial object. On the
     // back edge the final call supplies the other member of the union.
     fn widen_loop_union(&mut self, body: u32) -> Option<u32> {
@@ -17788,10 +17825,8 @@ impl<'a> Checker<'a> {
         if self.bound.symbols[callee as usize].flags & SYMBOL_FUNCTION == 0 || self.function_overload_group(callee).is_some() {
             return None;
         }
-        let function = self.functions.get(self.sym_fn_id[callee as usize] as usize)?;
-        if function.ret_type_node == NONE || function.signature_flags & CALLABLE_TYPE_COUNT_MASK != 0 || function.ret_ty == current
-            || !self.type_list[start..end].contains(&current) || !self.type_list[start..end].contains(&function.ret_ty)
-        {
+        let result = self.loop_call_result(callee, self.ast.node(call.first_child).next_sibling, scope)?;
+        if result == current || !self.type_list[start..end].contains(&current) || !self.type_list[start..end].contains(&result) {
             return None;
         }
         let checkpoint = self.flow_facts.len();

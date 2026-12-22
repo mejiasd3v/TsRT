@@ -43,3 +43,15 @@ function readName(first: SimpleName): ParsedName {
     const after: SimpleName = name;
     return name;
 }
+
+declare function finish<T extends ParsedName>(node: T, end?: number): T;
+function finishName(first: SimpleName): ParsedName {
+    let name: ParsedName = first;
+    while (more()) {
+        const part: QualifiedName = { tag: "qualified", left: name };
+        const before: SimpleName = name;
+        name = finish(part);
+    }
+    const zeroIterations: QualifiedName = name;
+    return name;
+}
