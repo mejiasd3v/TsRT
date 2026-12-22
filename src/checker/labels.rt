@@ -59,7 +59,7 @@ impl<'a> Checker<'a> {
         if frame.exit != Reach::Dead {
             self.rewind_flow(frame.flow_start);
             for fact in frame.exits {
-                self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+                self.push_flow_fact(fact);
             }
             self.reachable = frame.exit;
         }

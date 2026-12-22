@@ -234,3 +234,62 @@ function modeChecker() {
     }
     return check;
 }
+
+declare function useTrue(value: true): number;
+function checkUnreachable(flag: boolean, value: Value | undefined, flags: number) {
+    const report = !flag && !(flags & 4) && (value === undefined || flags & 8 || find());
+    const measured: boolean | number | Value | undefined = report;
+    const wrong: boolean = report;
+    if (value === undefined || flags & 8 || find()) return;
+    const found: Value = value;
+    const missing: undefined = value;
+    if (flag && (flags > 0 || useTrue(flag) & 8 || find())) {
+        const bad: false = flag;
+    }
+    flag = true;
+    const later = () => useTrue(flag);
+    flag = false;
+    const reset: false = flag;
+    const stable = (): false => flag;
+}
+
+function writeFlag(flag: boolean, other: boolean) {
+    while (flag) flag = false;
+    if (other) flag = true;
+    else flag = true;
+    const exact: true = flag;
+    const inferred = () => flag;
+    const widened: true = inferred();
+    const values = [flag];
+    const array: true[] = values;
+    return flag;
+}
+const returned: true = writeFlag(false, true);
+
+declare function nextFlag(): boolean;
+declare function identity<T>(arg: T): T;
+declare function choose<T>(first: T, second: T): T;
+function maskAfterWrite(flag: boolean, flags: number, other: boolean) {
+    flag = true;
+    const r = flag && (flags > 0 || useTrue(flag) & 8 || find());
+    const report: true | number | Value | undefined = r;
+    const skipped: false = !flag && (flags > 0 || flags & 8 || find());
+    if (!flag) {
+        const unreachable: never = flag;
+    }
+    let conditional = nextFlag() ? flag : 0;
+    conditional = false;
+    let copy = identity(flag);
+    copy = false;
+    other = nextFlag() ? flag : flag;
+    const narrowed: true = other;
+    let mutable = other;
+    mutable = false;
+    const values = [nextFlag() ? flag : 1];
+    values[0] = false;
+    const literal: true = true;
+    let fixed = choose(flag, literal);
+    fixed = false;
+    while (nextFlag()) flag = nextFlag();
+    const changed: true = flag;
+}

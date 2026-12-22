@@ -1538,6 +1538,7 @@ struct FlowFact {
     ty: u32,
     previous: u32,
     assignment: bool,
+    fresh_boolean: bool,
     loop_exit: bool,
 }
 
@@ -2260,6 +2261,25 @@ impl<'a> Checker<'a> {
         self.flow_fact_index_before(key, floor, self.flow_facts.len())
     }
 
+    fn fresh_boolean_before(&self, key: FlowKey, end: usize) -> bool {
+        let fact = self.flow_fact_index_before(key, 0, end);
+        fact != NONE && self.flow_facts[fact as usize].fresh_boolean
+    }
+
+    fn fresh_boolean_read(&self, id: u32, ty: u32) -> bool {
+        if !matches!(ty, TY_TRUE | TY_FALSE) { return false; }
+        let source = unwrap_non_null(self.ast, id);
+        if matches!(self.ast.node(source).kind, NODE_CALL_EXPRESSION | NODE_CONDITIONAL_EXPRESSION) {
+            return self.computed_literal(source) == Some(ty);
+        }
+        self.flow_key(source).is_some_and(|key| self.fresh_boolean_before(key, self.flow_facts.len()))
+    }
+
+    fn check_inferred_value(&mut self, id: u32) -> Result<u32, CheckError> {
+        let ty = self.check_expr(id)?;
+        Ok(if self.fresh_boolean_read(id, ty) { TY_BOOLEAN } else { ty })
+    }
+
     fn has_active_flow(&self, symbol: u32) -> bool {
         self.flow_heads.get(symbol as usize).is_some_and(|&head| head != NONE && head as usize >= self.flow_floor)
     }
@@ -2290,6 +2310,11 @@ impl<'a> Checker<'a> {
     }
 
     fn record_flow_fact(&mut self, key: FlowKey, ty: u32, assignment: bool) {
+        self.push_flow_fact(FlowFact { key, ty, previous: NONE, assignment, fresh_boolean: false, loop_exit: false });
+    }
+
+    fn push_flow_fact(&mut self, fact: FlowFact) {
+        let FlowFact { key, ty, assignment, .. } = fact;
         if ty == TY_UNRESOLVED || (!assignment && self.flow_type(key, TY_UNRESOLVED) == ty) {
             return;
         }
@@ -2299,7 +2324,7 @@ impl<'a> Checker<'a> {
         }
         let previous = self.flow_heads[symbol];
         self.flow_heads[key.symbol as usize] = self.flow_facts.len() as u32;
-        self.flow_facts.push(FlowFact { key, ty, previous, assignment, loop_exit: false });
+        self.flow_facts.push(FlowFact { previous, loop_exit: false, ..fact });
         self.has_property_flow |= key.property != NONE;
     }
 
@@ -2883,6 +2908,13 @@ impl<'a> Checker<'a> {
         }))
     }
 
+    fn is_local_parameter(&self, key: FlowKey) -> bool {
+        if key.property != NONE || key.symbol as usize >= self.bound.symbols.len() { return false; }
+        let sym = &self.bound.symbols[key.symbol as usize];
+        sym.value_decl != NONE && self.ast.node(sym.value_decl).kind == NODE_PARAMETER
+            && self.is_same_function_scope(self.current_scope, sym.scope_id)
+    }
+
     fn value_condition_guard(&mut self, id: u32, n: parser::Node) -> Option<Result<Guard, CheckError>> {
         if n.kind != NODE_BINARY_EXPRESSION {
             if !matches!(n.kind, NODE_PROPERTY_ACCESS_EXPRESSION | NODE_ELEMENT_ACCESS_EXPRESSION)
@@ -2893,6 +2925,11 @@ impl<'a> Checker<'a> {
             let key = self.flow_key(id)?;
             let pos = self.ast.first_token_start(id);
             let ty = self.guard_value_type(key, pos)?;
+            if matches!(ty, TY_BOOLEAN | TY_TRUE | TY_FALSE) && self.is_local_parameter(key) {
+                let yes = if ty == TY_FALSE { TY_NEVER } else { TY_TRUE };
+                let no = if !self.opts.strict_null_checks { ty } else if ty == TY_TRUE { TY_NEVER } else { TY_FALSE };
+                return Some(Ok(Guard::new(key, yes, no, false)));
+            }
             if ty == TY_BOOLEAN && key.property != NONE && self.flow_fact_index(key, self.flow_floor) == NONE {
                 if let Some(guard) = self.boolean_discriminant_guard(key, pos) {
                     return Some(Ok(guard));
@@ -3031,7 +3068,7 @@ impl<'a> Checker<'a> {
         let mut members = left.members_for(and);
         if let Some(other) = secondary {
             let ty = if and { other.when_true } else { other.when_false };
-            self.guard_members.push(FlowFact { key: other.key, ty, previous: members, assignment: false, loop_exit: false });
+            self.guard_members.push(FlowFact { key: other.key, ty, previous: members, assignment: false, fresh_boolean: false, loop_exit: false });
             members = (self.guard_members.len() - 1) as u32;
         } else if let Some(other) = right.filter(|g| g.members_for(and) != NONE) {
             if members != NONE {
@@ -3514,7 +3551,8 @@ impl<'a> Checker<'a> {
         let id = self.literal_origin(expr);
         let kind = self.ast.node(id).kind;
         if kind == NODE_TEMPLATE_EXPRESSION || kind == Kind::Identifier as u16 && matches!(got, TY_STRING | TY_BOOLEAN)
-            || matches!(kind, NODE_PREFIX_UNARY_EXPRESSION | NODE_BINARY_EXPRESSION) && got == TY_BOOLEAN
+            || got == TY_BOOLEAN && matches!(kind, NODE_PREFIX_UNARY_EXPRESSION | NODE_BINARY_EXPRESSION
+                | NODE_CALL_EXPRESSION | NODE_CONDITIONAL_EXPRESSION)
         {
             return Ok(self.computed_literal(id).unwrap_or(got));
         }
@@ -4508,8 +4546,12 @@ impl<'a> Checker<'a> {
         if a == TY_EMPTY_ARRAY && self.is_struct_array(b) {
             return b;
         }
-        let fresh_a = self.has_fresh_boolean(a);
-        let fresh_b = self.has_fresh_boolean(b);
+        self.join_inferred_branches(a, b, false, false)
+    }
+
+    fn join_inferred_branches(&mut self, a: u32, b: u32, a_literal: bool, b_literal: bool) -> u32 {
+        let fresh_a = a_literal || self.has_fresh_boolean(a);
+        let fresh_b = b_literal || self.has_fresh_boolean(b);
         if fresh_a || fresh_b {
             // An explicitly typed literal wins over the same fresh literal.
             let fresh = (fresh_a || !self.has_literal_arm(a, TY_BOOLEAN))
@@ -11026,12 +11068,14 @@ impl<'a> Checker<'a> {
                 let owner = self.bound.symbols[sym_id as usize].scope_id;
                 if captured != fallback && !self.is_same_function_scope(self.current_scope, owner) {
                     if self.sym_flags_ext[sym_id as usize] & EXT_IS_CONST == 0 {
-                        // A local let can retain its member after the last write.
-                        // A deferred read of a global uses the declared enum.
-                        if self.bound.symbols[sym_id as usize].flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
-                            && self.numeric_enum(fallback)
+                        // Local enums and boolean parameters retain their
+                        // narrowing in closures created after the last write.
+                        let symbol = &self.bound.symbols[sym_id as usize];
+                        if symbol.flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 && self.numeric_enum(fallback)
+                            || fallback == TY_BOOLEAN && symbol.value_decl != NONE
+                                && self.ast.node(symbol.value_decl).kind == NODE_PARAMETER
                         {
-                            return Ok(if self.enum_capture_widens(sym_id, pos) { fallback } else { captured });
+                            return Ok(if self.capture_widens(sym_id, pos) { fallback } else { captured });
                         }
                         return Err(CheckError { pos, reason: "flow narrowing of a mutable captured variable" });
                     }
@@ -11200,7 +11244,7 @@ impl<'a> Checker<'a> {
         self.default_param = index as u32;
         let declared = self.sym_types[param.sym_id as usize];
         let (body, initial) = if !param.known_parameter_type {
-            let ty = self.check_expr(initializer)?;
+            let ty = self.check_inferred_value(initializer)?;
             let ty = self.widen_fresh_boolean(ty);
             let ty = self.widen_inferred(ty, pos, DIAG_IMPLICIT_ANY_PARAM)?;
             let widened = if ty == TY_EMPTY_ARRAY { self.get_or_create_array_type(TY_NEVER) } else { ty };
@@ -12001,7 +12045,7 @@ impl<'a> Checker<'a> {
         }
         self.reachable = self.reachable.min(after_callee);
         for fact in pending {
-            self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+            self.push_flow_fact(fact);
         }
         self.require_reduced_conditional(result, outer_callee_pos)
     }
@@ -12531,6 +12575,8 @@ impl<'a> Checker<'a> {
         } else {
             self.bind_type_arguments(params.type_start, arg, params.type_count, type_arg_count)?;
         }
+        let mut fresh_return = None;
+        let mut exact_return = false;
         if type_arg_count == 0 {
             if let Some((required, actual)) = receiver {
                 let bare_parameter = self.is_type_parameter(required)
@@ -12589,7 +12635,18 @@ impl<'a> Checker<'a> {
                     self.check_expr(arg)?
                 };
                 let inference_result = predicate.map_or(ret, |p| p.asserted);
-                let inferred = if (is_string_literal_expression(k) || k == Kind::NumericLiteral as u16
+                // A declared literal wins when fresh and regular
+                // arguments both infer the same type parameter.
+                let fresh = self.fresh_boolean_read(arg, value);
+                exact_return |= !fresh && pattern == ret && matches!(value, TY_TRUE | TY_FALSE);
+                let inferred = if fresh && self.is_type_parameter(pattern)
+                    && !self.preserve_inferred_literal(pattern, TY_UNRESOLVED, TY_BOOLEAN)
+                {
+                    if pattern == inference_result {
+                        fresh_return = Some(value);
+                        value
+                    } else { TY_BOOLEAN }
+                } else if (is_string_literal_expression(k) || k == Kind::NumericLiteral as u16
                     || k == Kind::TrueKeyword as u16 || k == Kind::FalseKeyword as u16
                     || (k == NODE_PREFIX_UNARY_EXPRESSION && self.numeric_literal_number(inner).is_some()))
                     && self.preserve_inferred_literal(pattern, inference_result, value)
@@ -12682,6 +12739,9 @@ impl<'a> Checker<'a> {
         }
         let result = self.substitute_type(ret, start, pos, 0)?;
         if self.diagnostics.len() == before {
+            if !exact_return && fresh_return == Some(result) && call != NONE {
+                self.computed_literals.push((call, result));
+            }
             let predicate = self.substitute_predicate(predicate, start, pos, 0)?;
             self.record_predicate_argument(call, predicate, nodes, supplied);
         }
@@ -13356,6 +13416,8 @@ impl<'a> Checker<'a> {
                 };
                 let init_ty = if expected != TY_UNRESOLVED {
                     self.contextual_literal(init_id, init_ty, expected)?
+                } else if self.fresh_boolean_read(init_id, init_ty) {
+                    TY_BOOLEAN
                 } else {
                     self.widen_fresh_boolean(init_ty)
                 };
@@ -13380,7 +13442,11 @@ impl<'a> Checker<'a> {
                 let name_bytes = &self.bytes[nn.data as usize..nn.end as usize];
                 let phash = hash_bytes(name_bytes);
                 let val_ty = self.resolve_shorthand_value(name_bytes, nn.data)?;
-                let val_ty = if context == TY_UNRESOLVED { self.widen_fresh_boolean(val_ty) } else { val_ty };
+                let val_ty = if context != TY_UNRESOLVED {
+                    val_ty
+                } else if self.fresh_boolean_read(name_id, val_ty) {
+                    TY_BOOLEAN
+                } else { self.widen_fresh_boolean(val_ty) };
                 if let Some(prev_idx) = self.find_prop_in_scratch(
                     scratch_start,
                     self.prop_scratch.len(),
@@ -13784,7 +13850,7 @@ impl<'a> Checker<'a> {
             let next_ty = if has_spread && self.ast.node(elem).kind == NODE_SPREAD_ELEMENT {
                 self.check_array_spread_element(elem)?.0
             } else if elem_context == TY_UNRESOLVED {
-                self.check_expr(elem)?
+                self.check_inferred_value(elem)?
             } else {
                 let pos = self.ast.first_token_start(elem);
                 self.check_expr_assignable_to(elem, elem_context, pos, DIAG_NOT_ASSIGNABLE)?
@@ -15430,6 +15496,19 @@ impl<'a> Checker<'a> {
         let (want, _, flow) = self.assignment_target(left_id, false)?;
         let before = self.diagnostics.len();
         let got = self.check_expr_assignable_to(right_id, want, pos, DIAG_NOT_ASSIGNABLE)?;
+        // A declared literal stays exact during inference. A fresh value
+        // keeps its freshness when copied between parameters.
+        if want == TY_BOOLEAN && before == self.diagnostics.len() && !self.active_loop() {
+            if let Some(key) = flow.filter(|&key| self.is_local_parameter(key)) {
+                let assigned = self.contextual_literal(right_id, got, TY_TRUE)?;
+                if matches!(assigned, TY_TRUE | TY_FALSE) {
+                    let fresh = got == TY_BOOLEAN || self.fresh_boolean_read(right_id, got);
+                    self.record_assignment_flow(key, assigned);
+                    self.flow_facts.last_mut().unwrap().fresh_boolean = fresh;
+                    return Ok(got);
+                }
+            }
+        }
         self.finish_assignment(flow, want, got, pos, before == self.diagnostics.len())?;
         Ok(got)
     }
@@ -15484,7 +15563,7 @@ impl<'a> Checker<'a> {
             member = node.next_sibling;
         }
         for fact in rhs_facts {
-            self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+            self.push_flow_fact(fact);
         }
         for (flow, want, value, pos, valid) in writes {
             self.finish_assignment(flow, want, value, pos, valid)?;
@@ -16062,12 +16141,15 @@ impl<'a> Checker<'a> {
                     self.store_condition_guard(id, compound);
                 }
             }
+            let comparison_mask = if or && !self.flow_facts[flow_checkpoint..].iter().any(|fact| fact.assignment) {
+                self.comparison_mask_fallback(left_id, left, right_id, right)
+            } else { None };
             let mask_fallback = or && id == self.condition_root && self.guarded_number(left_id, left)
                 && (right == TY_BOOLEAN || self.optional_boolean(right))
                 && self.ast.node(unwrap_parens(self.ast, right_id)).kind == Kind::Identifier as u16
                 && !left_guard.is_some_and(|guard| guard.predicate);
             if (and || or) && self.condition_guards.get(id as usize).is_none_or(|guard| guard.is_none()) {
-                let preserve_fallback = mask_fallback || object_fallback.is_some();
+                let preserve_fallback = mask_fallback || object_fallback.is_some() || comparison_mask.is_some();
                 self.preserve_logical_guard(id, left_id, right_id, right, left_guard, and, flow_checkpoint, preserve_fallback)?;
             }
             let structural_and = if and {
@@ -16098,6 +16180,7 @@ impl<'a> Checker<'a> {
                 return Ok(TY_BOOLEAN);
             }
             if or {
+                if let Some(ty) = comparison_mask { return Ok(ty); }
                 if let Some(primary) = object_fallback {
                     return Ok(if self.opts.strict_null_checks && left == primary { primary } else { self.union_of(primary, right) });
                 }
@@ -16285,6 +16368,8 @@ impl<'a> Checker<'a> {
                 }
                 let nested = if operand_kind == NODE_PREFIX_UNARY_EXPRESSION {
                     self.computed_literal(unwrap_parens(self.ast, operand))
+                } else if operand_kind == Kind::Identifier as u16 && matches!(operand_ty, TY_TRUE | TY_FALSE) {
+                    Some(operand_ty)
                 } else { None };
                 if computed || nested.is_some() {
                     // Inference widens a fresh boolean literal. Keep its exact
@@ -16763,6 +16848,14 @@ impl<'a> Checker<'a> {
 
     fn check_inferred_initializer(&mut self, id: u32, pos: u32, symbol: u32, in_order: bool) -> Result<u32, CheckError> {
         let ty = self.check_initializer_expression(id, pos)?;
+        if self.fresh_boolean_read(id, ty) {
+            if self.sym_flags_ext[symbol as usize] & EXT_IS_CONST != 0
+                && self.ast.node(unwrap_non_null(self.ast, id)).kind == Kind::Identifier as u16
+            {
+                self.computed_literals.push((unwrap_non_null(self.ast, id), ty));
+            }
+            return Ok(TY_BOOLEAN);
+        }
         if self.sym_flags_ext[symbol as usize] & EXT_IS_CONST == 0 {
             let widened = self.widen_fresh_boolean(ty);
             if widened != ty {
@@ -17098,6 +17191,7 @@ impl<'a> Checker<'a> {
             let mut fact = self.flow_facts[i];
             if fact.assignment && self.flow_fact_index(fact.key, checkpoint) == i as u32 {
                 if !always_rhs {
+                    fact.fresh_boolean = fact.fresh_boolean && self.fresh_boolean_before(fact.key, checkpoint);
                     // The path that skips an || assignment already has a truthy left value.
                     let incoming = if let Some(g) = guard.filter(|g| or && self.flow_fact_index(g.key, checkpoint) == i as u32) {
                         g.when_true
@@ -17114,7 +17208,7 @@ impl<'a> Checker<'a> {
         let mut j = joins;
         while j < self.flow_joins.len() {
             let fact = self.flow_joins[j];
-            self.record_flow_fact(fact.key, fact.ty, true);
+            self.push_flow_fact(fact);
             j += 1;
         }
         self.flow_joins.truncate(joins);
@@ -17186,7 +17280,7 @@ impl<'a> Checker<'a> {
         }
         let context = self.functions[self.current_fn_id as usize].contextual_return;
         let val_ty = if context == TY_UNRESOLVED || context == TY_VOID {
-            self.check_expr(expr_id)?
+            self.check_inferred_value(expr_id)?
         } else {
             self.check_conditional_value(expr_id, context)?
         };
@@ -17252,6 +17346,7 @@ impl<'a> Checker<'a> {
         self.reachable = was_reachable.when(cond_kind != Kind::FalseKeyword as u16);
         self.apply_condition_guard(cond, guard, true);
         let yes = check_branch(self, then)?;
+        let yes_fresh = self.fresh_boolean_read(then, yes);
         let then_reaches = self.reachable;
         if then_reaches == Reach::Live {
             self.save_branch_facts(start);
@@ -17260,6 +17355,7 @@ impl<'a> Checker<'a> {
         self.reachable = was_reachable.when(cond_kind != Kind::TrueKeyword as u16);
         self.apply_guard(guard, false);
         let no = check_branch(self, otherwise)?;
+        let no_fresh = self.fresh_boolean_read(otherwise, no);
         self.join_branch_facts(cond, start, joins_start, then_reaches);
         // A mutable T[] is a subtype of the library ReadonlyArray<T>.
         // Keep the readonly view for overloads and mutable array diagnostics.
@@ -17282,7 +17378,16 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let result = self.join_inferred(yes, no);
+        // A boolean target can retain a literal in flow. A later mutable
+        // copy must still widen if both branches supplied a fresh literal.
+        if yes == no && yes_fresh && no_fresh {
+            self.computed_literals.push((id, yes));
+        }
+        let result = if context == TY_UNRESOLVED && (yes_fresh || no_fresh) {
+            self.join_inferred_branches(yes, no, yes_fresh, no_fresh)
+        } else {
+            self.join_inferred(yes, no)
+        };
         if !returning && context != TY_UNRESOLVED && self.is_assignable(context, result) {
             let view = if self.has_intersections {
                 self.intersection_object_context(context).unwrap_or(context)
@@ -17390,6 +17495,7 @@ impl<'a> Checker<'a> {
                     let other = self.flow_fact_index(fact.key, start);
                     self.flow_joins[i].ty = if other == NONE {
                         if fact.assignment {
+                            self.flow_joins[i].fresh_boolean = fact.fresh_boolean && self.fresh_boolean_before(fact.key, start);
                             let incoming = self.guard_value_type_before(fact.key, pos, start).unwrap_or(TY_ERROR);
                             self.union_of(fact.ty, incoming)
                         } else {
@@ -17398,6 +17504,7 @@ impl<'a> Checker<'a> {
                     } else {
                         let other_fact = self.flow_facts[other as usize];
                         self.flow_joins[i].assignment |= other_fact.assignment;
+                        self.flow_joins[i].fresh_boolean &= other_fact.fresh_boolean;
                         if self.has_intersections && !self.flow_joins[i].assignment {
                             self.join_narrowed_intersections(fact.ty, other_fact.ty)
                         } else {
@@ -17415,6 +17522,7 @@ impl<'a> Checker<'a> {
                         })
                     {
                         let incoming = self.guard_value_type_before(fact.key, pos, start).unwrap_or(TY_ERROR);
+                        fact.fresh_boolean = fact.fresh_boolean && self.fresh_boolean_before(fact.key, start);
                         fact.ty = self.union_of(fact.ty, incoming);
                         self.flow_joins.push(fact);
                     }
@@ -17425,7 +17533,7 @@ impl<'a> Checker<'a> {
             let mut i = joins_start;
             while i < self.flow_joins.len() {
                 let fact = self.flow_joins[i];
-                self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+                self.push_flow_fact(fact);
                 i += 1;
             }
         } else if else_reaches != Reach::Live {
@@ -17622,8 +17730,10 @@ impl<'a> Checker<'a> {
                     exits[i].ty = TY_UNRESOLVED;
                     continue;
                 };
+                exits[i].fresh_boolean = previous.fresh_boolean && self.fresh_boolean_before(previous.key, flow_start);
                 incoming
             } else {
+                exits[i].fresh_boolean &= self.flow_facts[found as usize].fresh_boolean;
                 exits[i].assignment |= self.flow_facts[found as usize].assignment;
                 self.flow_facts[found as usize].ty
             };
@@ -17640,6 +17750,7 @@ impl<'a> Checker<'a> {
             }
             if prior == self.reachable {
                 let Some(incoming) = self.guard_value_type_before(fact.key, pos, flow_start) else { continue; };
+                fact.fresh_boolean = fact.fresh_boolean && self.fresh_boolean_before(fact.key, flow_start);
                 fact.ty = self.union_of(fact.ty, incoming);
             }
             exits.push(fact);
@@ -17757,7 +17868,7 @@ impl<'a> Checker<'a> {
         let frame = self.switch_frames.pop().unwrap();
         for i in exits..self.switch_exits.len() {
             let fact = self.switch_exits[i];
-            self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+            self.push_flow_fact(fact);
         }
         self.switch_exits.truncate(exits);
         self.reachable = frame.exit;
@@ -18278,6 +18389,18 @@ impl<'a> Checker<'a> {
         if scope != NONE {
             self.current_scope = scope;
         }
+        // A later iteration can see the parameter's assigned value.
+        // Leave the entry fact intact if the loop only reads the parameter.
+        for i in self.flow_floor..self.flow_facts.len() {
+            let fact = self.flow_facts[i];
+            if matches!(fact.ty, TY_TRUE | TY_FALSE) && self.is_local_parameter(fact.key)
+                && self.sym_types[fact.key.symbol as usize] == TY_BOOLEAN
+                && self.flow_fact_index(fact.key, self.flow_floor) == i as u32
+                && self.references_symbol(id, self.current_scope, fact.key.symbol, Some(0))
+            {
+                self.record_flow(fact.key, TY_BOOLEAN);
+            }
+        }
         let is_do = node.kind == NODE_DO_STATEMENT;
         let (condition, increment) = match node.kind {
             NODE_FOR_STATEMENT => {
@@ -18416,7 +18539,7 @@ impl<'a> Checker<'a> {
                 self.rewind_flow(start);
             }
             for fact in frame.exits {
-                self.record_flow_fact(fact.key, fact.ty, fact.assignment);
+                self.push_flow_fact(fact);
             }
         }
         self.current_scope = save_scope;
@@ -18585,7 +18708,7 @@ impl<'a> Checker<'a> {
         false
     }
 
-    fn enum_capture_widens(&self, symbol: u32, pos: u32) -> bool {
+    fn capture_widens(&self, symbol: u32, pos: u32) -> bool {
         let owner = self.bound.symbols[symbol as usize].scope_id;
         let scope = &self.bound.scopes[owner as usize];
         self.captured_by_hoisted_function(owner) || scope.kind == parser::NODE_SOURCE_FILE
@@ -18876,7 +18999,7 @@ impl<'a> Checker<'a> {
             let value = if is_inferred {
                 let context = self.functions[fn_id].contextual_return;
                 if context == TY_UNRESOLVED || context == TY_VOID {
-                    self.check_expr(body_id)?
+                    self.check_inferred_value(body_id)?
                 } else {
                     self.check_conditional_value(body_id, context)?
                 }

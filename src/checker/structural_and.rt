@@ -194,7 +194,9 @@ impl<'a> Checker<'a> {
         let left = match left_kind {
             k if k == Kind::TrueKeyword as u16 => TY_TRUE,
             k if k == Kind::FalseKeyword as u16 => TY_FALSE,
-            _ if negated_call => self.computed_literal(left_node).unwrap_or(left),
+            _ if left_kind == NODE_PREFIX_UNARY_EXPRESSION && lhs.flags == Kind::ExclamationToken as u16 => {
+                self.computed_literal(left_node).unwrap_or(left)
+            }
             _ => self.resolved_member_union(left),
         };
         // A failed comparison yields false. A successful one yields
@@ -487,6 +489,24 @@ impl<'a> Checker<'a> {
         let scratch = self.union_scratch.len();
         for arm in parts { self.push_union_arm(arm); }
         Some(self.finish_union(scratch))
+    }
+
+    pub(super) fn comparison_mask_fallback(&mut self, left_id: u32, left: u32, right_id: u32, right: u32) -> Option<u32> {
+        if left == TY_BOOLEAN && self.is_comparison(left_id) && right == TY_NUMBER
+            && self.binary_operator(right_id).is_some_and(|op| op_category(op.kind) == 5)
+        {
+            return Some(self.union_of(TY_TRUE, TY_NUMBER));
+        }
+        let (start, end) = self.union_range(left)?;
+        let arms = &self.type_list[start..end];
+        if arms.len() == 2 && arms.contains(&TY_TRUE) && arms.contains(&TY_NUMBER)
+            && self.binary_operator(left_id)?.kind == Kind::BarBarToken as u16
+            && self.ast.node(unwrap_parens(self.ast, right_id)).kind == NODE_CALL_EXPRESSION
+            && self.comparison_operand(self.method_without_optional(right))
+        {
+            return Some(self.union_of(left, right));
+        }
+        None
     }
 
     pub(super) fn logical_fallback_type(

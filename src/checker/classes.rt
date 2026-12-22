@@ -196,7 +196,7 @@ impl<'a> Checker<'a> {
                 let symbol = fact.key.symbol as usize;
                 if fact.key.property == NONE && self.sym_types.get(symbol).is_some_and(|&ty| ty != fact.ty && self.numeric_enum(ty))
                     && self.flow_heads[symbol] == i as u32 && self.bound.symbols[symbol].flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0
-                    && self.references_symbol(class, scope, fact.key.symbol, None) && !self.enum_capture_widens(fact.key.symbol, position)
+                    && self.references_symbol(class, scope, fact.key.symbol, None) && !self.capture_widens(fact.key.symbol, position)
                 {
                     self.class_enum_captures.push((scope, fact.key, fact.ty));
                 }

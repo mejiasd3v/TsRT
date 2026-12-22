@@ -137,7 +137,7 @@ impl<'a> Checker<'a> {
                     }) {
                         return Ok(self.flow_type(FlowKey::root(symbol), resolved));
                     }
-                    if self.enum_capture_widens(symbol, pos) {
+                    if self.capture_widens(symbol, pos) {
                         return Ok(resolved);
                     }
                 }
