@@ -408,7 +408,7 @@ impl<'a> Usage<'a> {
                     if self.infer_declarations.binary_search(&decl).is_ok()
                         && self.referenced_infers.binary_search(&decl).is_err() && !self.name(name).starts_with(b"_")
                     {
-                        diagnostics.push(CheckDiagnostic { pos: self.ast.node(name).data, code: DIAG_UNUSED_TYPE });
+                        diagnostics.push(CheckDiagnostic::at(self.ast.node(name).data, DIAG_UNUSED_TYPE));
                     }
                 } else {
                     self.report_type_parameters(id, diagnostics);
@@ -489,7 +489,7 @@ impl<'a> Usage<'a> {
         }
         let n = self.ast.node(id);
         if usage & READ_BINDING == 0 && self.ast.node(n.first_child).next_sibling != NONE {
-            diagnostics.push(CheckDiagnostic { pos: n.data, code });
+            diagnostics.push(CheckDiagnostic::at(n.data, code));
             return;
         }
         let mut current = n.first_child;
@@ -508,7 +508,7 @@ impl<'a> Usage<'a> {
         if matches!(n.kind, NODE_ARRAY_BINDING_PATTERN | NODE_OBJECT_BINDING_PATTERN) {
             self.report_binding_group(name, DIAG_UNUSED_BINDINGS, diagnostics);
         } else {
-            diagnostics.push(CheckDiagnostic { pos: n.data, code: DIAG_UNUSED_VALUE });
+            diagnostics.push(CheckDiagnostic::at(n.data, DIAG_UNUSED_VALUE));
         }
     }
 
@@ -529,7 +529,7 @@ impl<'a> Usage<'a> {
             DIAG_UNUSED_VALUE
         };
         let name = binder::declaration_head(self.ast, id);
-        diagnostics.push(CheckDiagnostic { pos: self.ast.node(name).data, code });
+        diagnostics.push(CheckDiagnostic::at(self.ast.node(name).data, code));
     }
 
     fn type_parameter_is_unused(&self, id: u32) -> bool {
@@ -576,14 +576,14 @@ impl<'a> Usage<'a> {
             current = self.ast.node(current).next_sibling;
         }
         if count > 1 && all_unused {
-            diagnostics.push(CheckDiagnostic { pos: self.ast.node(first).pos - 1, code: DIAG_UNUSED_TYPE_PARAMETERS });
+            diagnostics.push(CheckDiagnostic::at(self.ast.node(first).pos - 1, DIAG_UNUSED_TYPE_PARAMETERS));
             return;
         }
         current = first;
         while current != NONE && self.ast.node(current).kind == NODE_TYPE_PARAMETER {
             if self.type_parameter_is_unused(current) {
                 let name = self.ast.node(current).first_child;
-                diagnostics.push(CheckDiagnostic { pos: self.ast.node(name).data, code: DIAG_UNUSED_TYPE });
+                diagnostics.push(CheckDiagnostic::at(self.ast.node(name).data, DIAG_UNUSED_TYPE));
             }
             current = self.ast.node(current).next_sibling;
         }

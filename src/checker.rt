@@ -13,7 +13,7 @@
 //   unannotated functions) and forward-referenced variable declarations with cycle
 //   detection (`TAG_RESOLVING` -> `TS7023` for circular unannotated returns).
 // - Stores diagnostic byte offsets during checking so valid programs perform zero
-//   line/column scans; formatting sorts/deduplicates by `(line, column, code)`.
+//   line/column scans; formatting sorts/deduplicates by `(line, column, end, code)`.
 
 mod classes;
 mod conditionals;
@@ -443,6 +443,15 @@ pub struct CheckError {
 pub struct CheckDiagnostic {
     pub pos: u32,
     pub code: u32,
+    // A chain can report the same error on x and x.parent at the same start.
+    // Position-only diagnostics sort before (pos) or after (NONE) these spans.
+    pub end: u32,
+}
+
+impl CheckDiagnostic {
+    fn at(pos: u32, code: u32) -> Self {
+        Self { pos, code, end: pos }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1079,16 +1088,16 @@ impl CheckedProgram {
         if self.diagnostics.is_empty() {
             return;
         }
-        let mut entries: Vec<(usize, usize, u32)> = Vec::with_capacity(self.diagnostics.len());
+        let mut entries: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(self.diagnostics.len());
         let mut i = 0usize;
         while i < self.diagnostics.len() {
             let d = self.diagnostics[i];
             let (line, col) = scanner::line_and_column(bytes, d.pos as usize);
-            entries.push((line, col, d.code));
+            entries.push((line, col, d.end, d.code));
             i += 1;
         }
         entries.sort();
-        let mut prev: Option<(usize, usize, u32)> = None;
+        let mut prev: Option<(usize, usize, u32, u32)> = None;
         let mut j = 0usize;
         while j < entries.len() {
             let e = entries[j];
@@ -1096,7 +1105,7 @@ impl CheckedProgram {
                 prev = Some(e);
                 if check_cli_format {
                     out.push_str("TS");
-                    push_u64(out, e.2 as u64);
+                    push_u64(out, e.3 as u64);
                     out.push(' ');
                     push_u64(out, e.0 as u64);
                     out.push(' ');
@@ -1107,7 +1116,7 @@ impl CheckedProgram {
                     out.push(':');
                     push_u64(out, e.1 as u64);
                     out.push_str(" TS");
-                    push_u64(out, e.2 as u64);
+                    push_u64(out, e.3 as u64);
                     out.push('\n');
                 }
             }
@@ -1967,6 +1976,7 @@ struct Checker<'a> {
     type_list: Vec<u32>,
     union_scratch: Vec<u32>,
     intersection_scratch: Vec<u32>,
+    active_intersections: Vec<(u32, bool)>,
     has_intersections: bool,
     has_generic_interface_refs: bool,
     comparing_assertion: bool,
@@ -2129,6 +2139,7 @@ impl<'a> Checker<'a> {
             type_list: Vec::new(),
             union_scratch: Vec::new(),
             intersection_scratch: Vec::new(),
+            active_intersections: Vec::new(),
             has_intersections: false,
             has_generic_interface_refs: false,
             comparing_assertion: false,
@@ -2239,7 +2250,7 @@ impl<'a> Checker<'a> {
 
     #[inline(always)]
     fn error_at(&mut self, pos: u32, code: u32) {
-        self.diagnostics.push(CheckDiagnostic { pos, code });
+        self.diagnostics.push(CheckDiagnostic::at(pos, code));
     }
 
     fn flow_fact_index(&self, key: FlowKey, floor: usize) -> u32 {
@@ -3643,13 +3654,26 @@ impl<'a> Checker<'a> {
             return Err(CheckError { pos, reason: "intersection type limit" });
         }
         if self.has_generic_interface_refs {
-            for index in start..end {
+            // A deferred alias can reveal an intersection after its parts
+            // were collected. Flatten it in place, keeping sequence order.
+            for index in (start..end).rev() {
                 let part = self.intersection_scratch[index];
                 if self.has_generic_interface_ref(part) {
-                    self.intersection_scratch[index] = self.materialize_interface_alias(part, pos)?;
+                    let actual = self.materialize_interface_alias(part, pos)?;
+                    if let Some(slot) = self.intersection(actual) {
+                        let first = slot.prop_start as usize;
+                        let parts = &self.type_list[first..first + slot.prop_count as usize];
+                        if self.intersection_scratch.len() - start - 1 + parts.len() > MAX_INTERSECTION_PARTS {
+                            return Err(CheckError { pos, reason: "intersection type limit" });
+                        }
+                        self.intersection_scratch.splice(index..=index, parts.iter().copied());
+                    } else {
+                        self.intersection_scratch[index] = actual;
+                    }
                 }
             }
         }
+        let end = self.intersection_scratch.len();
         if end - start == 2 {
             let a = self.intersection_scratch[start];
             let b = self.intersection_scratch[start + 1];
@@ -3791,10 +3815,22 @@ impl<'a> Checker<'a> {
         let index = (ty - TY_STRUCT_BASE) as usize;
         let slot = self.struct_types[index];
         if slot.table_mask == NONE {
+            // A recursive property can point back to this same interned
+            // intersection. Its member view will be ready on return.
+            if let Some((_, used)) = self.active_intersections.iter_mut().find(|(t, _)| *t == ty) {
+                *used = true;
+                return Ok(ty);
+            }
+            self.active_intersections.push((ty, false));
             self.struct_depth += 1;
             let view = self.combine_intersection_properties(slot, pos);
             self.struct_depth -= 1;
-            self.struct_types[index].table_mask = view?;
+            let (_, used) = self.active_intersections.pop().unwrap();
+            let view = view?;
+            if used && view == TY_NEVER {
+                return Err(CheckError { pos, reason: "recursive intersection with incompatible tags" });
+            }
+            self.struct_types[index].table_mask = view;
         }
         Ok(if self.struct_types[index].table_mask == TY_NEVER { TY_NEVER } else { ty })
     }
@@ -3929,8 +3965,7 @@ impl<'a> Checker<'a> {
                     let common = old.decl_node & property.decl_node & (OPTIONAL_PROP | READONLY_PROP);
                     if ty == TY_NEVER && old.ty != TY_NEVER && property.ty != TY_NEVER
                         && common & OPTIONAL_PROP == 0
-                        && (self.literal_base(old.ty) != old.ty || self.literal_base(property.ty) != property.ty
-                            || self.enum_member_type(old.ty).is_some() || self.enum_member_type(property.ty).is_some())
+                        && (self.is_intersection_tag(old.ty) || self.is_intersection_tag(property.ty))
                     {
                         // A conflicting required tag rules out the entire object arm.
                         return Ok(false);
@@ -3966,6 +4001,15 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(true)
+    }
+
+    fn is_intersection_tag(&self, ty: u32) -> bool {
+        let literal = |part| part == TY_BOOLEAN || is_nullish(part)
+            || self.literal_base(part) != part || self.enum_member_type(part).is_some();
+        if let Some((start, end)) = self.union_range(ty) {
+            return self.type_list[start..end].iter().copied().all(literal);
+        }
+        literal(ty)
     }
 
     fn intersect_property_types(&mut self, a: u32, b: u32, pos: u32) -> Result<u32, CheckError> {
@@ -4648,7 +4692,12 @@ impl<'a> Checker<'a> {
             return false;
         }
         let node = self.ast.node(id);
-        let named = node.kind == Kind::Identifier as u16 || node.kind == NODE_PROPERTY_ACCESS_EXPRESSION;
+        // Only a dotted name rooted in an identifier is an entity name.
+        let mut root = node;
+        while root.kind == NODE_PROPERTY_ACCESS_EXPRESSION {
+            root = self.ast.node(root.first_child);
+        }
+        let named = root.kind == Kind::Identifier as u16;
         let code = if node.kind == Kind::NullKeyword as u16
             || (node.kind == Kind::Identifier as u16 && self.node_bytes(id) == b"undefined"
                 && non_widening_nullish(ty) == TY_UNDEFINED)
@@ -4665,7 +4714,7 @@ impl<'a> Checker<'a> {
         } else {
             DIAG_OBJECT_POSSIBLY_UNDEFINED
         };
-        self.error_at(self.ast.first_token_start(id), code);
+        self.diagnostics.push(CheckDiagnostic { pos: self.ast.first_token_start(id), code, end: node.end });
         true
     }
 
@@ -8379,7 +8428,9 @@ impl<'a> Checker<'a> {
 
     fn resolve_property_type(&mut self, id: u32, optional: u32, literal: u32) -> Result<u32, CheckError> {
         let ty = if id == NONE { TY_ANY } else { self.resolve_interface_member_annotation(id, literal)? };
-        Ok(if optional != 0 { self.union_of(ty, TY_UNDEFINED) } else { ty })
+        // Without strict null checks, adding undefined would turn an
+        // optional never into a discriminant that can collapse an intersection.
+        Ok(if optional != 0 && self.opts.strict_null_checks { self.union_of(ty, TY_UNDEFINED) } else { ty })
     }
 
     fn resolve_interface_member_annotation(&mut self, id: u32, literal: u32) -> Result<u32, CheckError> {
@@ -15635,10 +15686,10 @@ impl<'a> Checker<'a> {
             if matches!(left, TY_NUMBER | TY_NEVER) && matches!(right, TY_NUMBER | TY_NEVER) {
                 return TY_NUMBER;
             }
+            if left == TY_STRING || right == TY_STRING {
+                return TY_STRING;
+            }
             if (is_nullish(left) || is_nullish(right)) && !self.opts.strict_null_checks {
-                if left == TY_STRING || right == TY_STRING {
-                    return TY_STRING;
-                }
                 if !matches!(left, TY_ANY | TY_ERROR) && !matches!(right, TY_ANY | TY_ERROR) {
                     self.error_at(left_pos, DIAG_OPERATOR_TYPES);
                 }
@@ -15648,9 +15699,6 @@ impl<'a> Checker<'a> {
             let right_nullish = self.report_nullish_operand(right_id, right);
             if left_nullish || right_nullish {
                 return TY_ERROR;
-            }
-            if left == TY_STRING || right == TY_STRING {
-                return TY_STRING;
             }
             if left == TY_UNKNOWN || right == TY_UNKNOWN {
                 if left == TY_UNKNOWN {
@@ -18867,6 +18915,20 @@ impl<'a> Checker<'a> {
                 &self.conditionals.references, &mut self.diagnostics);
         }
         let conformance_type_exclusions = self.conformance_type_exclusions();
+        // The checker visits the identifier, then its operands from inside
+        // out, then the enclosing argument or operation. Keep position-only
+        // errors on the correct side of the operand spans at a shared start.
+        if self.diagnostics.iter().any(|d| d.end != d.pos) {
+            self.diagnostics.sort_by_key(|d| d.pos);
+            let mut operand_pos = NONE;
+            for d in &mut self.diagnostics {
+                if d.end != d.pos {
+                    operand_pos = d.pos;
+                } else if d.pos == operand_pos {
+                    d.end = NONE;
+                }
+            }
+        }
         Ok(CheckedProgram {
             declared_function_receivers: self.declared_function_receivers,
             conformance_parameter_types: self.conformance_parameter_types,

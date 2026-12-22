@@ -92,7 +92,7 @@ fn check_literal(
             if target_year < since { FLAG_REQUIRES_NEWER_TARGET } else { 0 }
         };
         if code != 0 {
-            diagnostics.push(CheckDiagnostic { pos: flag_start + index as u32, code });
+            diagnostics.push(CheckDiagnostic::at(flag_start + index as u32, code));
         }
     }
     if seen & 64 != 0 {
@@ -139,7 +139,7 @@ impl Pattern<'_, '_> {
     }
 
     fn error(&mut self, index: usize, code: u32) {
-        self.diagnostics.push(CheckDiagnostic { pos: self.start + index as u32, code });
+        self.diagnostics.push(CheckDiagnostic::at(self.start + index as u32, code));
     }
 
     fn unsupported(&self, index: usize, reason: &'static str) -> CheckError {
