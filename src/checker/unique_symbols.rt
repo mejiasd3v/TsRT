@@ -143,6 +143,17 @@ impl<'a> Checker<'a> {
                 }
                 return self.variable_flow_value(symbol, resolved, pos);
             }
+            // A type query fixes the literal arms even when the inferred
+            // value would have widened in mutable storage.
+            if self.has_fresh_boolean(resolved) {
+                let ty = if self.in_signature_type { resolved } else {
+                    self.variable_flow_value(symbol, resolved, pos)?
+                };
+                if !self.has_fresh_boolean(ty) { return Ok(ty); }
+                let start = self.union_scratch.len();
+                self.push_union_arm(ty);
+                return Ok(self.finish_union(start));
+            }
             if resolved == TY_STRING {
                 if let Some(init) = self.unannotated_const_initializer(symbol) {
                     return Ok(self.computed_literal(init).unwrap_or(resolved));

@@ -139,6 +139,12 @@ function updateTable(flags: Flags, target: SymbolRecord, declarations: Entry[] |
     }
     const test = flags & Flags.Private && !target.members;
     const precise: 0 | false = test;
+    let fixed = test as typeof test;
+    fixed = true;
+    if (typeof test === "number") {
+        const zero: typeof test = 0;
+        const invalid: typeof test = false;
+    }
     const wrong: 0 | true = test;
     let mutable = test;
     const initial: 0 | false = mutable;
